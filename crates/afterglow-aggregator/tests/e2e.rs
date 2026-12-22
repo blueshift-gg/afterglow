@@ -17,6 +17,7 @@ use afterglow_core::bundle::{Bundle, verify_bundle};
 use afterglow_core::crypto::AttestationSigner;
 use afterglow_core::message::Attestation;
 use afterglow_core::registration::Registration;
+use afterglow_core::token::ApiToken;
 use afterglow_plugin::sender::{Sender, SenderConfig};
 use mockito::{Matcher, Server, ServerGuard};
 use object_store::{ObjectStore, memory::InMemory};
@@ -138,11 +139,12 @@ async fn e2e_plugin_to_bundle(db: PgPool) {
     let keys: Vec<AttestationSigner> = (0..4u8)
         .map(|i| AttestationSigner::from_seed([i + 1; 32]))
         .collect();
-    for (kp, key) in kps.iter().zip(&keys) {
+    for (i, (kp, key)) in kps.iter().zip(&keys).enumerate() {
         let reg = Registration {
             genesis_hash: GENESIS,
             identity: kp.pubkey().to_bytes(),
             mldsa44_public_key: key.public_key(),
+            api_token_sha256: ApiToken::from_seed(&[i as u8 + 1; 32]).sha256(),
             timestamp: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()

@@ -27,6 +27,7 @@ fn entry(index: u32, kp: &Keypair, seed: u8) -> RegistryEntry {
         genesis_hash: GENESIS,
         identity,
         mldsa44_public_key: signer.public_key(),
+        api_token_sha256: [0; 32],
         timestamp: 1_766_400_000,
     };
     let msg = reg.to_message();

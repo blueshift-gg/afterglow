@@ -12,6 +12,7 @@ use afterglow_aggregator::{
 use afterglow_core::crypto::AttestationSigner;
 use afterglow_core::message::Attestation;
 use afterglow_core::registration::Registration;
+use afterglow_core::token::ApiToken;
 use object_store::{ObjectStore, ObjectStoreExt, memory::InMemory};
 use sha2::{Digest, Sha256};
 use solana_keypair::Keypair;
@@ -78,6 +79,7 @@ pub async fn register(
         genesis_hash: GENESIS,
         identity: kp.pubkey().to_bytes(),
         mldsa44_public_key: key.public_key(),
+        api_token_sha256: ApiToken::from_seed(&[seed; 32]).sha256(),
         timestamp: 1_700_000_000 + u64::from(seed),
     };
     let msg = reg.to_message();

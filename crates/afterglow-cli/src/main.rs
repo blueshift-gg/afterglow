@@ -12,6 +12,7 @@ use afterglow_core::{
     encoding::{decode_b58, decode_b58_32},
     keyfile,
     registration::{self, Registration},
+    token::ApiToken,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use clap::Parser;
@@ -53,9 +54,12 @@ enum Cli {
     },
 }
 
+fn load_seed(key: &Path) -> Result<[u8; 32], String> {
+    keyfile::load(key).map_err(|e| format!("{}: {e}", key.display()))
+}
+
 fn public_key(key: &Path) -> Result<Vec<u8>, String> {
-    let seed = keyfile::load(key).map_err(|e| format!("{}: {e}", key.display()))?;
-    Ok(AttestationSigner::from_seed(seed).public_key())
+    Ok(AttestationSigner::from_seed(load_seed(key)?).public_key())
 }
 
 fn run(cli: Cli) -> Result<(), String> {
@@ -83,10 +87,12 @@ fn run(cli: Cli) -> Result<(), String> {
                     .map(|d| d.as_secs())
                     .unwrap_or(0)
             });
+            let seed = load_seed(&key)?;
             let r = Registration {
                 genesis_hash,
                 identity,
-                mldsa44_public_key: public_key(&key)?,
+                mldsa44_public_key: AttestationSigner::from_seed(seed).public_key(),
+                api_token_sha256: ApiToken::from_seed(&seed).sha256(),
                 timestamp,
             };
             // No trailing newline: the output is exactly the text to sign.

@@ -7,3 +7,4 @@ pub mod keyfile;
 pub mod message;
 pub mod registration;
 pub mod registry;
+pub mod token;

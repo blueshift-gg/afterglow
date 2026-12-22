@@ -11,6 +11,7 @@ use afterglow_aggregator::{
 use afterglow_core::api::{ErrorBody, RegistrationAccepted, RegistrationRequest};
 use afterglow_core::crypto::AttestationSigner;
 use afterglow_core::registration::Registration;
+use afterglow_core::token::ApiToken;
 use axum::{
     body::Body,
     http::{Request, StatusCode},
@@ -72,6 +73,7 @@ fn reg_for(kp: &Keypair, seed: u8, genesis: [u8; 32], ts: u64) -> Registration {
         genesis_hash: genesis,
         identity: kp.pubkey().to_bytes(),
         mldsa44_public_key: AttestationSigner::from_seed([seed; 32]).public_key(),
+        api_token_sha256: ApiToken::from_seed(&[seed; 32]).sha256(),
         timestamp: ts,
     }
 }
@@ -196,7 +198,7 @@ async fn rejections(db: PgPool) {
     expect_err(&st, &short, StatusCode::BAD_REQUEST, "bad_public_key").await;
 
     let mut edited = signed(&kp, 1, now());
-    edited.message = edited.message.replace("afterglow-registration v1", "x");
+    edited.message = edited.message.replace("afterglow-registration v2", "x");
     expect_err(&st, &edited, StatusCode::BAD_REQUEST, "bad_registration").await;
 
     let too_big = sign(&kp, &reg_for(&kp, 1, GENESIS, i64::MAX as u64 + 1));

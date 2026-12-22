@@ -6,13 +6,15 @@ use solana_offchain_message::OffchainMessage;
 use solana_pubkey::Pubkey;
 use solana_signature::Signature;
 
-const HEADER: &str = "afterglow-registration v1";
+const HEADER: &str = "afterglow-registration v2";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Registration {
     pub genesis_hash: [u8; 32],
     pub identity: [u8; 32],
     pub mldsa44_public_key: Vec<u8>,
+    /// SHA-256 of the ingest API token (see `crate::token`).
+    pub api_token_sha256: [u8; 32],
     pub timestamp: u64,
 }
 
@@ -38,10 +40,11 @@ impl std::error::Error for RegistrationError {}
 impl Registration {
     pub fn to_message(&self) -> String {
         format!(
-            "{HEADER}\ngenesis: {}\nidentity: {}\nmldsa44-sha256: {}\ntimestamp: {}",
+            "{HEADER}\ngenesis: {}\nidentity: {}\nmldsa44-sha256: {}\napi-token-sha256: {}\ntimestamp: {}",
             bs58::encode(self.genesis_hash).into_string(),
             bs58::encode(self.identity).into_string(),
             hex::encode(Sha256::digest(&self.mldsa44_public_key)),
+            hex::encode(self.api_token_sha256),
             self.timestamp,
         )
     }
@@ -56,8 +59,8 @@ pub fn parse(
     mldsa44_public_key: Vec<u8>,
 ) -> Result<Registration, RegistrationError> {
     let lines: Vec<&str> = message.split('\n').collect();
-    let [header, genesis, identity, hash, timestamp] = lines[..] else {
-        return Err(RegistrationError::Malformed("expected 5 lines"));
+    let [header, genesis, identity, hash, api_token, timestamp] = lines[..] else {
+        return Err(RegistrationError::Malformed("expected 6 lines"));
     };
     if header != HEADER {
         return Err(RegistrationError::Malformed("unknown header"));
@@ -75,6 +78,11 @@ pub fn parse(
     let hash = hash
         .strip_prefix("mldsa44-sha256: ")
         .ok_or(RegistrationError::Malformed("hash line"))?;
+    let api_token_sha256: [u8; 32] = api_token
+        .strip_prefix("api-token-sha256: ")
+        .and_then(|h| hex::decode(h).ok())
+        .and_then(|b| b.try_into().ok())
+        .ok_or(RegistrationError::Malformed("api-token line"))?;
     let timestamp = timestamp
         .strip_prefix("timestamp: ")
         .and_then(|t| t.parse::<u64>().ok())
@@ -86,6 +94,7 @@ pub fn parse(
         genesis_hash,
         identity,
         mldsa44_public_key,
+        api_token_sha256,
         timestamp,
     };
     // Reject non-canonical encodings (e.g. leading zeros, uppercase hex).
@@ -118,6 +127,7 @@ mod tests {
             genesis_hash: [1; 32],
             identity: [2; 32],
             mldsa44_public_key: vec![3; 1312],
+            api_token_sha256: [4; 32],
             timestamp: 1766400000,
         }
     }
@@ -125,10 +135,11 @@ mod tests {
     #[test]
     fn message_text_exact() {
         let expected = format!(
-            "afterglow-registration v1\ngenesis: {}\nidentity: {}\nmldsa44-sha256: {}\ntimestamp: 1766400000",
+            "afterglow-registration v2\ngenesis: {}\nidentity: {}\nmldsa44-sha256: {}\napi-token-sha256: {}\ntimestamp: 1766400000",
             bs58::encode([1u8; 32]).into_string(),
             bs58::encode([2u8; 32]).into_string(),
             hex::encode(<sha2::Sha256 as sha2::Digest>::digest(vec![3u8; 1312])),
+            hex::encode([4u8; 32]),
         );
         assert_eq!(reg().to_message(), expected);
         assert!(reg().to_message().len() < 1212);
@@ -154,11 +165,30 @@ mod tests {
     }
 
     #[test]
-    fn parse_rejects_unknown_header() {
+    fn parse_rejects_v1_header() {
         let m = reg()
             .to_message()
-            .replace("afterglow-registration v1", "afterglow-registration v2");
-        assert!(parse(&m, vec![3; 1312]).is_err());
+            .replace("afterglow-registration v2", "afterglow-registration v1");
+        assert_eq!(
+            parse(&m, vec![3; 1312]),
+            Err(RegistrationError::Malformed("unknown header"))
+        );
+    }
+
+    #[test]
+    fn parse_rejects_uppercase_token_hash() {
+        let m = reg().to_message();
+        let lower = hex::encode([0xabu8; 32]);
+        let r = Registration {
+            api_token_sha256: [0xab; 32],
+            ..reg()
+        };
+        let m2 = r.to_message().replace(&lower, &lower.to_uppercase());
+        assert_ne!(m, m2);
+        assert_eq!(
+            parse(&m2, vec![3; 1312]),
+            Err(RegistrationError::Malformed("non-canonical encoding"))
+        );
     }
 
     #[test]

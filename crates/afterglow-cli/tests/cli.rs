@@ -3,6 +3,7 @@ use afterglow_core::{
     crypto::AttestationSigner,
     keyfile,
     registration::Registration,
+    token::ApiToken,
 };
 use assert_cmd::Command;
 use solana_keypair::Keypair;
@@ -47,11 +48,18 @@ fn setup() -> (tempfile::TempDir, std::path::PathBuf, Vec<u8>) {
     (d, p, AttestationSigner::from_seed(seed).public_key())
 }
 
-fn message_for(pk: &[u8], identity: &Keypair, genesis: [u8; 32], ts: u64) -> String {
+fn message_for(
+    pk: &[u8],
+    api_token_sha256: [u8; 32],
+    identity: &Keypair,
+    genesis: [u8; 32],
+    ts: u64,
+) -> String {
     Registration {
         genesis_hash: genesis,
         identity: identity.pubkey().to_bytes(),
         mldsa44_public_key: pk.to_vec(),
+        api_token_sha256,
         timestamp: ts,
     }
     .to_message()
@@ -77,8 +85,17 @@ fn registration_message_matches_core() {
         .get_output()
         .stdout
         .clone();
-    let expected = message_for(&pk, &id, [7; 32], 1766400000);
-    assert_eq!(String::from_utf8(out).unwrap(), expected);
+    let token_sha = ApiToken::from_seed(&keyfile::load(&p).unwrap()).sha256();
+    let expected = message_for(&pk, token_sha, &id, [7; 32], 1766400000);
+    let out = String::from_utf8(out).unwrap();
+    assert!(out.contains(&format!(
+            "\napi-token-sha256: {}\n",
+            token_sha
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        )));
+    assert_eq!(out, expected);
 }
 
 fn sign(id: &Keypair, msg: &str) -> String {
@@ -90,7 +107,7 @@ fn sign(id: &Keypair, msg: &str) -> String {
 fn register_rejects_bad_signature_without_network() {
     let (d, p, pk) = setup();
     let id = Keypair::new();
-    let msg = message_for(&pk, &id, [7; 32], 1);
+    let msg = message_for(&pk, [0; 32], &id, [7; 32], 1);
     let mf = d.path().join("m.txt");
     std::fs::write(&mf, &msg).unwrap();
     let other = Keypair::new();
@@ -116,7 +133,7 @@ fn register_rejects_bad_signature_without_network() {
 fn register_rejects_key_mismatch_without_network() {
     let (d, p, _pk) = setup();
     let id = Keypair::new();
-    let msg = message_for(&[1, 2, 3], &id, [7; 32], 1);
+    let msg = message_for(&[1, 2, 3], [0; 32], &id, [7; 32], 1);
     let mf = d.path().join("m.txt");
     std::fs::write(&mf, &msg).unwrap();
     let mut server = mockito::Server::new();
@@ -141,7 +158,7 @@ fn register_rejects_key_mismatch_without_network() {
 fn register_posts_request() {
     let (d, p, pk) = setup();
     let id = Keypair::new();
-    let msg = message_for(&pk, &id, [7; 32], 42);
+    let msg = message_for(&pk, [0; 32], &id, [7; 32], 42);
     let mf = d.path().join("m.txt");
     // A trailing newline from an editor is tolerated.
     std::fs::write(&mf, format!("{msg}\n")).unwrap();
@@ -180,7 +197,7 @@ fn register_posts_request() {
 fn register_non_2xx_exits_1_with_body_on_stderr() {
     let (d, p, pk) = setup();
     let id = Keypair::new();
-    let msg = message_for(&pk, &id, [7; 32], 42);
+    let msg = message_for(&pk, [0; 32], &id, [7; 32], 42);
     let mf = d.path().join("m.txt");
     std::fs::write(&mf, &msg).unwrap();
     let mut server = mockito::Server::new();

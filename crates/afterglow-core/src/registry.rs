@@ -142,6 +142,7 @@ mod tests {
             genesis_hash: genesis,
             identity,
             mldsa44_public_key: pk.clone(),
+            api_token_sha256: [0; 32],
             timestamp: 1,
         }
         .to_message();
@@ -244,6 +245,7 @@ mod tests {
             genesis_hash: g,
             identity: e.identity,
             mldsa44_public_key: pk.clone(),
+            api_token_sha256: [0; 32],
             timestamp: 1,
         }
         .to_message();
