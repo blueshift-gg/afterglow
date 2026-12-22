@@ -173,8 +173,42 @@ fn shutdown_is_prompt() {
     }
     let _ = wait_for(&s, |st| st.retries >= 1);
     let t = Instant::now();
-    s.shutdown(Duration::from_secs(5));
+    assert!(s.shutdown(Duration::from_secs(5)));
     assert!(t.elapsed() < Duration::from_millis(5500));
+}
+
+#[test]
+fn shutdown_joins_with_unresolvable_host() {
+    // `.invalid` never resolves (RFC 6761). Resolution is async (hickory) and
+    // bounded by the request timeout, so shutdown returns and the worker is
+    // joined (shutdown never detaches).
+    let mut c = cfg("http://afterglow-test.invalid:9/");
+    c.flush_interval = Duration::from_millis(1);
+    c.backoff_min = Duration::from_millis(1);
+    c.backoff_max = Duration::from_millis(1);
+    let s = Sender::spawn(c).unwrap();
+    for i in 0..3 {
+        s.submit(wire(i));
+    }
+    // Resolution failed at least once, and requests keep being attempted.
+    let st = wait_for(&s, |st| st.retries >= 1);
+    assert!(st.retries >= 1, "{st:?}");
+    let t = Instant::now();
+    s.shutdown(Duration::from_secs(5));
+    assert!(t.elapsed() < Duration::from_secs(15), "{:?}", t.elapsed());
+}
+
+#[test]
+fn drop_without_shutdown_joins_worker() {
+    let mut c = cfg("http://127.0.0.1:1");
+    c.backoff_min = Duration::from_secs(60);
+    c.backoff_max = Duration::from_secs(60);
+    let s = Sender::spawn(c).unwrap();
+    s.submit(wire(0));
+    let _ = wait_for(&s, |st| st.retries >= 1);
+    let t = Instant::now();
+    drop(s);
+    assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
 }
 
 

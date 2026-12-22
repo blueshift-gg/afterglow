@@ -33,7 +33,8 @@ use crate::{
 
 /// How long the worker waits for an event before ticking the pairer.
 const TICK: Duration = Duration::from_secs(1);
-/// How long the sender gets to stop on unload (its request timeout is 4 s).
+/// How long the sender gets to stop on unload before an error is logged (its
+/// request timeout is 4 s). It is joined regardless: no thread outlives unload.
 const SENDER_SHUTDOWN: Duration = Duration::from_secs(5);
 /// Certificates seen but no root for this long: warn about `--rpc-port`.
 pub const MISSING_ROOTS_WARN_AFTER: Duration = Duration::from_secs(60);

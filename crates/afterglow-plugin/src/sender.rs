@@ -148,22 +148,50 @@ impl Sender {
         self.shared.lock().stats
     }
 
-    /// Stop the worker, waiting up to `deadline` for it to exit. Undelivered
-    /// items are discarded. If the worker is stuck past the deadline it is
-    /// detached.
-    pub fn shutdown(mut self, deadline: Duration) {
+    /// Stop the worker and join it. Undelivered items are discarded.
+    ///
+    /// The thread is always joined before this returns: a geyser plugin's
+    /// threads must not outlive `on_unload`. In-flight requests are bounded by
+    /// the request timeout (DNS included, via the async hickory resolver), so
+    /// the join is bounded too. If the worker has not exited by `deadline`
+    /// an error is logged and the join continues. Returns false in that case.
+    pub fn shutdown(mut self, deadline: Duration) -> bool {
+        self.stop(Some(deadline))
+    }
+
+    fn stop(&mut self, deadline: Option<Duration>) -> bool {
+        let Some(handle) = self.handle.take() else {
+            return true;
+        };
         self.shared.lock().shutdown = true;
         self.shared.cv.notify_all();
-        if self.done.recv_timeout(deadline).is_ok() {
-            if let Some(h) = self.handle.take() {
-                let _ = h.join();
-            }
+        let mut prompt = true;
+        if let Some(deadline) = deadline
+            && let Err(mpsc::RecvTimeoutError::Timeout) = self.done.recv_timeout(deadline)
+        {
+            prompt = false;
+            log::error!(
+                "afterglow sender: worker did not stop within {deadline:?}; \
+                 waiting for its in-flight request to time out"
+            );
         }
+        let _ = handle.join();
+        prompt
+    }
+}
+
+impl Drop for Sender {
+    /// Joins the worker if `shutdown` was not called, so no path leaks it.
+    fn drop(&mut self) {
+        self.stop(None);
     }
 }
 
 fn run(shared: &Shared, cfg: &SenderConfig) {
     let client = match reqwest::blocking::Client::builder()
+        // Async DNS: resolution is cancelled by the request timeout instead of
+        // blocking in an uncancellable getaddrinfo call.
+        .hickory_dns(true)
         .timeout(cfg.request_timeout)
         .connect_timeout(cfg.connect_timeout)
         .build()
