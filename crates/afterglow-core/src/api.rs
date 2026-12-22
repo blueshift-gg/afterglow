@@ -85,9 +85,24 @@ pub struct AttestationBatch {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct AttestationBatchResponse {
     pub queued: u32,
+}
+
+/// Error body returned by every non-2xx aggregator response.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ErrorBody {
+    pub error: String,
+    pub message: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegistrationAccepted {
+    /// base58 on the wire
+    #[serde(with = "b58_32")]
+    pub identity: [u8; 32],
+    pub registration_id: i64,
+    pub replaced: bool,
 }
 
 #[cfg(test)]
@@ -138,9 +153,22 @@ mod tests {
         let back: AttestationBatch =
             serde_json::from_value(serde_json::to_value(&b).unwrap()).unwrap();
         assert_eq!(back, b);
-        assert!(
+        assert_eq!(
             serde_json::from_value::<AttestationBatchResponse>(json!({"queued": 1, "x": 2}))
-                .is_err()
+                .unwrap(),
+            AttestationBatchResponse { queued: 1 }
+        );
+        let e: ErrorBody =
+            serde_json::from_value(json!({"error":"a","message":"b","extra":1})).unwrap();
+        assert_eq!(e.error, "a");
+        let acc = RegistrationAccepted {
+            identity: [4; 32],
+            registration_id: 5,
+            replaced: false,
+        };
+        assert_eq!(
+            serde_json::to_value(&acc).unwrap(),
+            json!({"identity": bs58::encode([4u8; 32]).into_string(), "registration_id": 5, "replaced": false})
         );
         assert_eq!(PATH_REGISTRATIONS, "/v1/registrations");
         assert_eq!(PATH_ATTESTATIONS, "/v1/attestations");

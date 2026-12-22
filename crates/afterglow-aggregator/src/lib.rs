@@ -1,6 +1,9 @@
 pub mod config;
 pub mod db;
 pub mod epoch;
+pub mod http;
+pub mod registrations;
 pub mod registry;
 pub mod rpc;
 pub mod stakes;
+pub mod state;
