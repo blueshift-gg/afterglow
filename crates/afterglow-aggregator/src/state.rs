@@ -50,6 +50,8 @@ impl Inner {
 pub struct CurrentKey {
     pub registration_id: i64,
     pub public_key: Arc<Vec<u8>>,
+    /// SHA-256 of the validator's API token, from its registration message.
+    pub api_token_sha256: [u8; 32],
 }
 
 /// In-memory view of registered ML-DSA keys. Locks are never held across `.await`.
@@ -66,18 +68,20 @@ impl KeyCache {
 
     /// Load every registration from the database.
     pub async fn load(db: &PgPool) -> anyhow::Result<KeyCache> {
-        let rows: Vec<(Vec<u8>, i64, Vec<u8>)> = sqlx::query_as(
-            "SELECT identity, id, mldsa44_public_key FROM registrations ORDER BY id",
+        let rows: Vec<(Vec<u8>, i64, Vec<u8>, String)> = sqlx::query_as(
+            "SELECT identity, id, mldsa44_public_key, message FROM registrations ORDER BY id",
         )
         .fetch_all(db)
         .await?;
         let cache = KeyCache::new();
         // Ascending id: the last row per identity wins as current.
-        for (identity, id, pk) in rows {
+        for (identity, id, pk, message) in rows {
             let identity: [u8; 32] = identity
                 .try_into()
                 .map_err(|_| anyhow::anyhow!("stored identity is not 32 bytes"))?;
-            cache.insert(identity, id, Arc::new(pk));
+            let reg = afterglow_core::registration::parse(&message, pk.clone())
+                .map_err(|e| anyhow::anyhow!("stored registration {id} does not parse: {e}"))?;
+            cache.insert(identity, id, Arc::new(pk), reg.api_token_sha256);
         }
         Ok(cache)
     }
@@ -92,7 +96,13 @@ impl KeyCache {
 
     /// Record a registration. It becomes the identity's current key unless the
     /// cache already holds a newer (higher id) registration for that identity.
-    pub fn insert(&self, identity: [u8; 32], registration_id: i64, public_key: Arc<Vec<u8>>) {
+    pub fn insert(
+        &self,
+        identity: [u8; 32],
+        registration_id: i64,
+        public_key: Arc<Vec<u8>>,
+        api_token_sha256: [u8; 32],
+    ) {
         self.insert_by_id(registration_id, public_key.clone());
         let mut current = self.current.write().unwrap();
         let newer = current
@@ -104,6 +114,7 @@ impl KeyCache {
                 CurrentKey {
                     registration_id,
                     public_key,
+                    api_token_sha256,
                 },
             );
         }
@@ -127,19 +138,67 @@ mod tests {
     fn key_cache_insert_never_regresses() {
         let c = KeyCache::new();
         let id = [1u8; 32];
-        c.insert(id, 5, Arc::new(vec![5]));
-        c.insert(id, 3, Arc::new(vec![3]));
+        c.insert(id, 5, Arc::new(vec![5]), [5; 32]);
+        c.insert(id, 3, Arc::new(vec![3]), [3; 32]);
         let cur = c.current(&id).unwrap();
         assert_eq!(cur.registration_id, 5);
         assert_eq!(*cur.public_key, vec![5]);
+        assert_eq!(cur.api_token_sha256, [5; 32]);
         // The older key is still available by id.
         assert_eq!(c.key_for(3).as_deref(), Some(&vec![3]));
-        c.insert(id, 5, Arc::new(vec![5]));
+        c.insert(id, 5, Arc::new(vec![5]), [5; 32]);
         assert_eq!(c.current(&id).unwrap().registration_id, 5);
-        c.insert(id, 7, Arc::new(vec![7]));
+        c.insert(id, 7, Arc::new(vec![7]), [7; 32]);
         assert_eq!(c.current(&id).unwrap().registration_id, 7);
         c.insert_by_id(9, Arc::new(vec![9]));
         assert_eq!(c.current(&id).unwrap().registration_id, 7);
         assert_eq!(c.key_for(9).as_deref(), Some(&vec![9]));
+    }
+
+    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
+    async fn load_recovers_token_hash_from_message(db: PgPool) {
+        use afterglow_core::crypto::AttestationSigner;
+        use afterglow_core::registration::Registration;
+        use afterglow_core::token::ApiToken;
+
+        let key = AttestationSigner::from_seed([4; 32]);
+        let token = ApiToken::from_seed(&[4; 32]);
+        let reg = Registration {
+            genesis_hash: [9; 32],
+            identity: [3; 32],
+            mldsa44_public_key: key.public_key(),
+            api_token_sha256: token.sha256(),
+            timestamp: 1_700_000_000,
+        };
+        let id: i64 = sqlx::query_scalar(
+            "INSERT INTO registrations (identity, mldsa44_public_key, message, identity_signature, timestamp)
+             VALUES ($1, $2, $3, $4, $5) RETURNING id",
+        )
+        .bind(reg.identity.to_vec())
+        .bind(key.public_key())
+        .bind(reg.to_message())
+        .bind(vec![0u8; 64])
+        .bind(reg.timestamp as i64)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        let cache = KeyCache::load(&db).await.unwrap();
+        let cur = cache.current(&reg.identity).unwrap();
+        assert_eq!(cur.registration_id, id);
+        assert_eq!(cur.api_token_sha256, token.sha256());
+
+        // An unparseable stored message is a load error naming the registration.
+        let bad: i64 = sqlx::query_scalar(
+            "INSERT INTO registrations (identity, mldsa44_public_key, message, identity_signature, timestamp)
+             VALUES ($1, $2, 'garbage', $3, 2) RETURNING id",
+        )
+        .bind([5u8; 32].to_vec())
+        .bind(key.public_key())
+        .bind(vec![0u8; 64])
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        let err = KeyCache::load(&db).await.err().unwrap().to_string();
+        assert!(err.contains(&bad.to_string()), "{err}");
     }
 }

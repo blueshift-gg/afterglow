@@ -1,9 +1,13 @@
 //! `POST /v1/attestations`.
 //!
-//! Every item is checked against the identity's current ML-DSA key before it is
-//! durably enqueued, so a third party cannot store rows (or spend rate-limit
-//! budget) under an identity it does not hold the key for. The workers verify
-//! again after the rows are committed, as defense in depth.
+//! The caller must present the identity's current API token as a bearer token
+//! before any per-item work is done. Every item is then checked against the
+//! identity's current ML-DSA key before it is durably enqueued, so a third party
+//! cannot store rows under an identity it does not hold the key for. The workers
+//! verify again after the rows are committed, as defense in depth.
+//!
+//! The rate limiter charges one token per item that reaches ML-DSA verification,
+//! whether it passes or fails, so a token holder cannot send junk for free.
 
 use std::collections::HashMap;
 use std::time::Instant;
@@ -11,7 +15,13 @@ use std::time::Instant;
 use afterglow_core::api::{AttestationBatch, AttestationBatchResponse, Rejected};
 use afterglow_core::crypto::verify_attestation;
 use afterglow_core::message::Attestation;
-use axum::{Json, body::Bytes, extract::State, http::StatusCode};
+use afterglow_core::token::{parse_bearer, token_sha256};
+use axum::{
+    Json,
+    body::Bytes,
+    extract::State,
+    http::{HeaderMap, StatusCode, header},
+};
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 
@@ -28,6 +38,7 @@ struct Survivor {
 
 pub async fn ingest(
     State(st): State<AppState>,
+    headers: HeaderMap,
     body: Bytes,
 ) -> Result<(StatusCode, Json<AttestationBatchResponse>), ApiError> {
     let batch: AttestationBatch = serde_json::from_slice(&body)
@@ -52,6 +63,20 @@ pub async fn ingest(
             "identity is not registered",
         )
     })?;
+    let authorized = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(parse_bearer)
+        .is_some_and(|raw| token_sha256(&raw) == key.api_token_sha256);
+    if !authorized {
+        metrics::counter!("afterglow_attestations_rejected_total", "reason" => "unauthorized")
+            .increment(n as u64);
+        return Err(ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            "missing or invalid API token",
+        ));
+    }
     let current = st.chain.current().ok_or_else(|| {
         ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -60,8 +85,7 @@ pub async fn ingest(
         )
     })?;
     // Refuse before any work if the identity's bucket is empty. The bucket is
-    // charged below only for rows actually stored, so batches that a third party
-    // sends under this identity (which fail verification) cost it nothing.
+    // charged below for every item that reaches ML-DSA verification.
     if !st.limiter.has_tokens(&batch.identity, Instant::now()) {
         metrics::counter!("afterglow_attestations_rejected_total", "reason" => "rate_limited")
             .increment(n as u64);
@@ -156,6 +180,8 @@ pub async fn ingest(
         })
         .await
         .map_err(ApiError::internal)?;
+        st.limiter
+            .charge(&batch.identity, items.len() as u64, Instant::now());
         for (s, ok) in items.into_iter().zip(ok) {
             if ok {
                 accepted.push(s);
@@ -183,7 +209,7 @@ pub async fn ingest(
             sig_hashes.push(Sha256::digest(&s.sig).to_vec());
             sigs.push(s.sig.clone());
         }
-        let stored = sqlx::query(
+        sqlx::query(
             "INSERT INTO attestations
                (identity, registration_id, slot, epoch, block_id, bank_hash, signature, sig_sha256)
              SELECT * FROM UNNEST($1::bytea[], $2::bigint[], $3::bigint[], $4::bigint[],
@@ -200,10 +226,7 @@ pub async fn ingest(
         .bind(&sig_hashes)
         .execute(&st.db)
         .await
-        .map_err(ApiError::internal)?
-        .rows_affected();
-        // Replays of already-stored signatures cost nothing.
-        st.limiter.charge(&batch.identity, stored, Instant::now());
+        .map_err(ApiError::internal)?;
     }
 
     metrics::counter!("afterglow_attestations_enqueued_total").increment(accepted.len() as u64);

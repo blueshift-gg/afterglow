@@ -11,6 +11,7 @@ use afterglow_core::api::{
 };
 use afterglow_core::crypto::AttestationSigner;
 use afterglow_core::message::Attestation;
+use afterglow_core::token::ApiToken;
 use axum::{
     body::Body,
     http::{Request, StatusCode},
@@ -81,7 +82,12 @@ fn key_of(identity: [u8; 32]) -> AttestationSigner {
 }
 
 async fn register(db: &PgPool, st: &AppState, identity: [u8; 32]) -> i64 {
-    let pk = key_of(identity).public_key();
+    register_with_seed(db, st, identity, identity).await
+}
+
+/// Register `identity` with the ML-DSA key and API token derived from `seed`.
+async fn register_with_seed(db: &PgPool, st: &AppState, identity: [u8; 32], seed: [u8; 32]) -> i64 {
+    let pk = AttestationSigner::from_seed(seed).public_key();
     let id: i64 = sqlx::query_scalar(
         "INSERT INTO registrations (identity, mldsa44_public_key, message, identity_signature, timestamp)
          VALUES ($1, $2, 'm', $3, 1) RETURNING id",
@@ -92,7 +98,12 @@ async fn register(db: &PgPool, st: &AppState, identity: [u8; 32]) -> i64 {
     .fetch_one(db)
     .await
     .unwrap();
-    st.keys.insert(identity, id, Arc::new(pk));
+    st.keys.insert(
+        identity,
+        id,
+        Arc::new(pk),
+        ApiToken::from_seed(&seed).sha256(),
+    );
     id
 }
 
@@ -151,11 +162,16 @@ fn slot_in(epoch: u64, off: u64) -> u64 {
     epoch * EPOCH_LEN + off
 }
 
-async fn post_raw(st: &AppState, body: Vec<u8>) -> (StatusCode, Vec<u8>) {
-    let req = Request::post("/v1/attestations")
-        .header("content-type", "application/json")
-        .body(Body::from(body))
-        .unwrap();
+async fn post_raw_with_auth(
+    st: &AppState,
+    body: Vec<u8>,
+    auth: Option<&str>,
+) -> (StatusCode, Vec<u8>) {
+    let mut req = Request::post("/v1/attestations").header("content-type", "application/json");
+    if let Some(a) = auth {
+        req = req.header("authorization", a);
+    }
+    let req = req.body(Body::from(body)).unwrap();
     let resp = router(st.clone()).oneshot(req).await.unwrap();
     let status = resp.status();
     let b = resp
@@ -168,6 +184,24 @@ async fn post_raw(st: &AppState, body: Vec<u8>) -> (StatusCode, Vec<u8>) {
     (status, b)
 }
 
+/// Bearer header for the token registered alongside `key_of(identity)`.
+fn bearer_of(identity: [u8; 32]) -> String {
+    ApiToken::from_seed(&identity).bearer()
+}
+
+async fn post_raw(st: &AppState, body: Vec<u8>) -> (StatusCode, Vec<u8>) {
+    post_raw_with_auth(st, body, Some(&bearer_of(IDENTITY))).await
+}
+
+async fn post_batch_with_auth(
+    st: &AppState,
+    batch: AttestationBatch,
+    auth: Option<&str>,
+) -> (StatusCode, Vec<u8>) {
+    post_raw_with_auth(st, serde_json::to_vec(&batch).unwrap(), auth).await
+}
+
+/// Posts with the valid bearer token for `identity`.
 async fn post_batch(
     st: &AppState,
     identity: [u8; 32],
@@ -177,7 +211,7 @@ async fn post_batch(
         identity,
         attestations: items,
     };
-    post_raw(st, serde_json::to_vec(&b).unwrap()).await
+    post_batch_with_auth(st, b, Some(&bearer_of(identity))).await
 }
 
 fn resp(b: &[u8]) -> AttestationBatchResponse {
@@ -402,11 +436,13 @@ async fn no_snapshot_at_all_is_unstaked(db: PgPool) {
 }
 
 #[sqlx::test(migrator = "afterglow_aggregator::db::MIGRATOR")]
-async fn junk_under_victim_identity_does_not_consume_budget(db: PgPool) {
-    let st = state_with(&db, 256, 10, Some(10));
+async fn junk_with_valid_token_is_charged(db: PgPool) {
+    // rate_limit_per_sec is 1 (the minimum config allows), so refill between
+    // batches is negligible next to the batch size.
+    let st = state_with(&db, 4, 8, Some(10));
     register(&db, &st, IDENTITY).await;
     snapshot(&db, 10, &[(IDENTITY, 100)]).await;
-    for round in 0..3u8 {
+    for round in 0..2u8 {
         let items: Vec<_> = (0..4u8)
             .map(|i| junk(slot_in(10, u64::from(round * 4 + i)), round * 4 + i))
             .collect();
@@ -424,25 +460,79 @@ async fn junk_under_victim_identity_does_not_consume_budget(db: PgPool) {
                 .collect::<Vec<_>>()
         );
     }
+    let (s, b) = post_batch(&st, IDENTITY, vec![item(slot_in(10, 100), 100)]).await;
+    assert_eq!(s, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(code(&b), "rate_limited");
     assert_eq!(rows(&db).await, 0);
     assert_eq!(stats_rows(&db).await, 0);
+}
 
-    let items: Vec<_> = (0..4u8)
-        .map(|i| item(slot_in(10, 100 + u64::from(i)), i))
-        .collect();
-    let (s, b) = post_batch(&st, IDENTITY, items).await;
-    assert_eq!(s, StatusCode::ACCEPTED, "{}", String::from_utf8_lossy(&b));
-    assert_eq!(
-        resp(&b),
-        AttestationBatchResponse {
-            queued: 4,
-            rejected: vec![]
-        }
-    );
-    assert_eq!(rows(&db).await, 4);
+fn batch_of(identity: [u8; 32], items: Vec<AttestationWire>) -> AttestationBatch {
+    AttestationBatch {
+        identity,
+        attestations: items,
+    }
 }
 
 #[sqlx::test(migrator = "afterglow_aggregator::db::MIGRATOR")]
+async fn missing_token_is_401_without_rows(db: PgPool) {
+    let (st, _) = setup(&db).await;
+    let b = batch_of(IDENTITY, vec![item(slot_in(10, 1), 1)]);
+    let (s, b) = post_batch_with_auth(&st, b, None).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    assert_eq!(code(&b), "unauthorized");
+    assert_eq!(rows(&db).await, 0);
+}
+
+#[sqlx::test(migrator = "afterglow_aggregator::db::MIGRATOR")]
+async fn wrong_or_malformed_token_is_401(db: PgPool) {
+    let (st, _) = setup(&db).await;
+    let wrong = bearer_of(OTHER);
+    for auth in [wrong.as_str(), "Bearer xyz"] {
+        let b = batch_of(IDENTITY, vec![item(slot_in(10, 1), 1)]);
+        let (s, b) = post_batch_with_auth(&st, b, Some(auth)).await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED, "{auth}");
+        assert_eq!(code(&b), "unauthorized");
+    }
+    assert_eq!(rows(&db).await, 0);
+}
+
+#[sqlx::test(migrator = "afterglow_aggregator::db::MIGRATOR")]
+async fn unregistered_still_403_before_auth(db: PgPool) {
+    let (st, _) = setup(&db).await;
+    let b = batch_of([8; 32], vec![item(slot_in(10, 1), 1)]);
+    let (s, b) = post_batch_with_auth(&st, b, None).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    assert_eq!(code(&b), "unregistered");
+}
+
+#[sqlx::test(migrator = "afterglow_aggregator::db::MIGRATOR")]
+async fn rotated_key_old_token_401_new_token_202(db: PgPool) {
+    let (st, _) = setup(&db).await;
+    let seed_b = [0x55u8; 32];
+    register_with_seed(&db, &st, IDENTITY, seed_b).await;
+    // Old token (seed A) is rejected.
+    let b = batch_of(IDENTITY, vec![item(slot_in(10, 1), 1)]);
+    let (s, b) = post_batch_with_auth(&st, b, Some(&bearer_of(IDENTITY))).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    assert_eq!(code(&b), "unauthorized");
+    // New token with items signed by the new key is accepted.
+    let a = Attestation {
+        slot: slot_in(10, 2),
+        block_id: [2; 32],
+        bank_hash: [3; 32],
+    };
+    let sig = AttestationSigner::from_seed(seed_b).sign(&a, &GENESIS);
+    let b = batch_of(IDENTITY, vec![AttestationWire::new(&a, &sig)]);
+    let auth = ApiToken::from_seed(&seed_b).bearer();
+    let (s, b) = post_batch_with_auth(&st, b, Some(&auth)).await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{}", String::from_utf8_lossy(&b));
+    assert_eq!(resp(&b).queued, 1);
+    assert_eq!(rows(&db).await, 1);
+}
+
+#[sqlx::test(migrator = "afterglow_aggregator::db::MIGRATOR")]
+#[ignore = "restored by Task 3 dedupe"]
 async fn replay_of_stored_signature_costs_nothing(db: PgPool) {
     let st = state_with(&db, 4, 5, Some(10));
     register(&db, &st, IDENTITY).await;

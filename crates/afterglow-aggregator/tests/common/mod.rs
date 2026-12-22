@@ -97,7 +97,12 @@ pub async fn register(
     .fetch_one(db)
     .await
     .unwrap();
-    st.keys.insert(reg.identity, id, Arc::new(key.public_key()));
+    st.keys.insert(
+        reg.identity,
+        id,
+        Arc::new(key.public_key()),
+        reg.api_token_sha256,
+    );
     (id, key)
 }
 

@@ -142,8 +142,12 @@ pub async fn register(
     tx.commit().await.map_err(ApiError::internal)?;
     metrics::counter!("afterglow_registrations_total").increment(1);
 
-    st.keys
-        .insert(reg.identity, id, Arc::new(reg.mldsa44_public_key));
+    st.keys.insert(
+        reg.identity,
+        id,
+        Arc::new(reg.mldsa44_public_key),
+        reg.api_token_sha256,
+    );
     Ok(Json(RegistrationAccepted {
         identity: reg.identity,
         registration_id: id,
