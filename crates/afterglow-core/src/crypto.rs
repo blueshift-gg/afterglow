@@ -1,7 +1,10 @@
 //! ML-DSA-44 signing and verification of attestations.
 
 use crate::message::{ATTESTATION_DOMAIN, Attestation};
-use ml_dsa::{Keypair, EncodedSignature, EncodedVerifyingKey, MlDsa44, Seed, Signature, SigningKey, VerifyingKey};
+use ml_dsa::{
+    EncodedSignature, EncodedVerifyingKey, Keypair, MlDsa44, Seed, Signature, SigningKey,
+    VerifyingKey,
+};
 
 pub struct AttestationSigner {
     key: SigningKey<MlDsa44>,
@@ -9,7 +12,9 @@ pub struct AttestationSigner {
 
 impl AttestationSigner {
     pub fn from_seed(seed: [u8; 32]) -> Self {
-        Self { key: SigningKey::<MlDsa44>::from_seed(&Seed::from(seed)) }
+        Self {
+            key: SigningKey::<MlDsa44>::from_seed(&Seed::from(seed)),
+        }
     }
 
     /// 1312-byte encoded verifying key.
@@ -29,7 +34,12 @@ impl AttestationSigner {
 }
 
 /// Returns false on any decode failure or signature mismatch.
-pub fn verify_attestation(public_key: &[u8], a: &Attestation, genesis: &[u8; 32], signature: &[u8]) -> bool {
+pub fn verify_attestation(
+    public_key: &[u8],
+    a: &Attestation,
+    genesis: &[u8; 32],
+    signature: &[u8],
+) -> bool {
     let Ok(pk) = EncodedVerifyingKey::<MlDsa44>::try_from(public_key) else {
         return false;
     };
@@ -39,7 +49,11 @@ pub fn verify_attestation(public_key: &[u8], a: &Attestation, genesis: &[u8; 32]
     let Some(sig) = Signature::<MlDsa44>::decode(&sig) else {
         return false;
     };
-    VerifyingKey::<MlDsa44>::decode(&pk).verify_with_context(&a.message_bytes(genesis), ATTESTATION_DOMAIN, &sig)
+    VerifyingKey::<MlDsa44>::decode(&pk).verify_with_context(
+        &a.message_bytes(genesis),
+        ATTESTATION_DOMAIN,
+        &sig,
+    )
 }
 
 #[cfg(test)]
@@ -48,7 +62,11 @@ mod tests {
     use crate::message::Attestation;
 
     fn att() -> Attestation {
-        Attestation { slot: 42, block_id: [5; 32], bank_hash: [6; 32] }
+        Attestation {
+            slot: 42,
+            block_id: [5; 32],
+            bank_hash: [6; 32],
+        }
     }
 
     #[test]

@@ -31,7 +31,11 @@ mod tests {
 
     #[test]
     fn message_layout_is_exact() {
-        let a = Attestation { slot: 0x0102030405060708, block_id: [0xBB; 32], bank_hash: [0xCC; 32] };
+        let a = Attestation {
+            slot: 0x0102030405060708,
+            block_id: [0xBB; 32],
+            bank_hash: [0xCC; 32],
+        };
         let m = a.message_bytes(&[0xAA; 32]);
         assert_eq!(&m[..21], b"afterglow-attestation");
         assert_eq!(m[21], 1);
@@ -43,7 +47,11 @@ mod tests {
 
     #[test]
     fn genesis_changes_message() {
-        let a = Attestation { slot: 1, block_id: [0; 32], bank_hash: [0; 32] };
+        let a = Attestation {
+            slot: 1,
+            block_id: [0; 32],
+            bank_hash: [0; 32],
+        };
         assert_ne!(a.message_bytes(&[1; 32]), a.message_bytes(&[2; 32]));
     }
 }

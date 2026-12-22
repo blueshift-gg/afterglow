@@ -18,7 +18,9 @@ pub enum DecodeError {
 impl std::fmt::Display for DecodeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::SignatureLength(n) => write!(f, "signature has {n} bytes, expected {SIGNATURE_LEN}"),
+            Self::SignatureLength(n) => {
+                write!(f, "signature has {n} bytes, expected {SIGNATURE_LEN}")
+            }
         }
     }
 }
@@ -52,7 +54,12 @@ pub struct AttestationWire {
 
 impl AttestationWire {
     pub fn new(a: &Attestation, sig: &[u8]) -> Self {
-        Self { slot: a.slot, block_id: a.block_id, bank_hash: a.bank_hash, signature: sig.to_vec() }
+        Self {
+            slot: a.slot,
+            block_id: a.block_id,
+            bank_hash: a.bank_hash,
+            signature: sig.to_vec(),
+        }
     }
 
     /// Fails if the signature is not 2420 bytes.
@@ -60,7 +67,11 @@ impl AttestationWire {
         if self.signature.len() != SIGNATURE_LEN {
             return Err(DecodeError::SignatureLength(self.signature.len()));
         }
-        let a = Attestation { slot: self.slot, block_id: self.block_id, bank_hash: self.bank_hash };
+        let a = Attestation {
+            slot: self.slot,
+            block_id: self.block_id,
+            bank_hash: self.bank_hash,
+        };
         Ok((a, self.signature.clone()))
     }
 }
@@ -85,7 +96,11 @@ mod tests {
     use serde_json::json;
 
     fn att() -> Attestation {
-        Attestation { slot: 77, block_id: [1; 32], bank_hash: [2; 32] }
+        Attestation {
+            slot: 77,
+            block_id: [1; 32],
+            bank_hash: [2; 32],
+        }
     }
 
     #[test]
@@ -120,16 +135,24 @@ mod tests {
                 }]
             })
         );
-        let back: AttestationBatch = serde_json::from_value(serde_json::to_value(&b).unwrap()).unwrap();
+        let back: AttestationBatch =
+            serde_json::from_value(serde_json::to_value(&b).unwrap()).unwrap();
         assert_eq!(back, b);
-        assert!(serde_json::from_value::<AttestationBatchResponse>(json!({"queued": 1, "x": 2})).is_err());
+        assert!(
+            serde_json::from_value::<AttestationBatchResponse>(json!({"queued": 1, "x": 2}))
+                .is_err()
+        );
         assert_eq!(PATH_REGISTRATIONS, "/v1/registrations");
         assert_eq!(PATH_ATTESTATIONS, "/v1/attestations");
     }
 
     #[test]
     fn registration_request_json_shape() {
-        let r = RegistrationRequest { message: "m".into(), identity_signature: [6; 64], mldsa44_public_key: vec![1, 2, 3] };
+        let r = RegistrationRequest {
+            message: "m".into(),
+            identity_signature: [6; 64],
+            mldsa44_public_key: vec![1, 2, 3],
+        };
         let v = serde_json::to_value(&r).unwrap();
         assert_eq!(
             v,

@@ -26,7 +26,9 @@ impl std::fmt::Display for RegistrationError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Malformed(w) => write!(f, "malformed registration message: {w}"),
-            Self::KeyHashMismatch => write!(f, "public key does not match mldsa44-sha256 in message"),
+            Self::KeyHashMismatch => {
+                write!(f, "public key does not match mldsa44-sha256 in message")
+            }
         }
     }
 }
@@ -49,7 +51,10 @@ fn b58_32(s: &str) -> Result<[u8; 32], RegistrationError> {
     decode_b58_32(s).ok_or(RegistrationError::Malformed("bad base58 32-byte value"))
 }
 
-pub fn parse(message: &str, mldsa44_public_key: Vec<u8>) -> Result<Registration, RegistrationError> {
+pub fn parse(
+    message: &str,
+    mldsa44_public_key: Vec<u8>,
+) -> Result<Registration, RegistrationError> {
     let lines: Vec<&str> = message.split('\n').collect();
     let [header, genesis, identity, hash, timestamp] = lines[..] else {
         return Err(RegistrationError::Malformed("expected 5 lines"));
@@ -57,9 +62,19 @@ pub fn parse(message: &str, mldsa44_public_key: Vec<u8>) -> Result<Registration,
     if header != HEADER {
         return Err(RegistrationError::Malformed("unknown header"));
     }
-    let genesis_hash = b58_32(genesis.strip_prefix("genesis: ").ok_or(RegistrationError::Malformed("genesis line"))?)?;
-    let identity = b58_32(identity.strip_prefix("identity: ").ok_or(RegistrationError::Malformed("identity line"))?)?;
-    let hash = hash.strip_prefix("mldsa44-sha256: ").ok_or(RegistrationError::Malformed("hash line"))?;
+    let genesis_hash = b58_32(
+        genesis
+            .strip_prefix("genesis: ")
+            .ok_or(RegistrationError::Malformed("genesis line"))?,
+    )?;
+    let identity = b58_32(
+        identity
+            .strip_prefix("identity: ")
+            .ok_or(RegistrationError::Malformed("identity line"))?,
+    )?;
+    let hash = hash
+        .strip_prefix("mldsa44-sha256: ")
+        .ok_or(RegistrationError::Malformed("hash line"))?;
     let timestamp = timestamp
         .strip_prefix("timestamp: ")
         .and_then(|t| t.parse::<u64>().ok())
@@ -67,7 +82,12 @@ pub fn parse(message: &str, mldsa44_public_key: Vec<u8>) -> Result<Registration,
     if hash != hex::encode(Sha256::digest(&mldsa44_public_key)) {
         return Err(RegistrationError::KeyHashMismatch);
     }
-    let r = Registration { genesis_hash, identity, mldsa44_public_key, timestamp };
+    let r = Registration {
+        genesis_hash,
+        identity,
+        mldsa44_public_key,
+        timestamp,
+    };
     // Reject non-canonical encodings (e.g. leading zeros, uppercase hex).
     if r.to_message() != message {
         return Err(RegistrationError::Malformed("non-canonical encoding"));
@@ -80,7 +100,11 @@ pub fn verify_identity_signature(message: &str, identity: &[u8; 32], signature: 
     let Ok(om) = OffchainMessage::new(0, message.as_bytes()) else {
         return false;
     };
-    om.verify(&Pubkey::new_from_array(*identity), &Signature::from(*signature)).unwrap_or(false)
+    om.verify(
+        &Pubkey::new_from_array(*identity),
+        &Signature::from(*signature),
+    )
+    .unwrap_or(false)
 }
 
 #[cfg(test)]
@@ -114,7 +138,10 @@ mod tests {
     #[test]
     fn parse_roundtrip() {
         let r = reg();
-        assert_eq!(parse(&r.to_message(), r.mldsa44_public_key.clone()).unwrap(), r);
+        assert_eq!(
+            parse(&r.to_message(), r.mldsa44_public_key.clone()).unwrap(),
+            r
+        );
     }
 
     #[test]
@@ -128,7 +155,9 @@ mod tests {
 
     #[test]
     fn parse_rejects_unknown_header() {
-        let m = reg().to_message().replace("afterglow-registration v1", "afterglow-registration v2");
+        let m = reg()
+            .to_message()
+            .replace("afterglow-registration v1", "afterglow-registration v2");
         assert!(parse(&m, vec![3; 1312]).is_err());
     }
 

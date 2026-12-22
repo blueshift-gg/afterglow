@@ -16,7 +16,10 @@ impl log::Log for Capture {
         true
     }
     fn log(&self, r: &log::Record) {
-        self.0.lock().unwrap().push(format!("{} {}", r.level(), r.args()));
+        self.0
+            .lock()
+            .unwrap()
+            .push(format!("{} {}", r.level(), r.args()));
     }
     fn flush(&self) {}
 }
@@ -60,7 +63,9 @@ fn setup_logger_routes_plugin_logs_to_host_logger() {
     );
     assert!(!lines.iter().any(|l| l.contains("hunter2")), "{lines:?}");
     assert!(
-        lines.iter().any(|l| l.starts_with("INFO afterglow: unloaded")),
+        lines
+            .iter()
+            .any(|l| l.starts_with("INFO afterglow: unloaded")),
         "{lines:?}"
     );
 }

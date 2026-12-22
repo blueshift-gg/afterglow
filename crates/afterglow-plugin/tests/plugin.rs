@@ -14,7 +14,8 @@ use afterglow_plugin::plugin::AfterglowPlugin;
 use agave_geyser_plugin_interface::{
     block_footer::{BlockFinalizationCert, BlockFooterV1, VersionedBlockFooter, VotesAggregate},
     geyser_plugin_interface::{
-        GeyserPlugin, GeyserPluginError, ReplicaBlockFooterInfo, ReplicaBlockFooterInfoVersions, Result, SlotStatus,
+        GeyserPlugin, GeyserPluginError, ReplicaBlockFooterInfo, ReplicaBlockFooterInfoVersions,
+        Result, SlotStatus,
     },
 };
 use mockito::Server;

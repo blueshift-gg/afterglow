@@ -62,30 +62,56 @@ fn run(cli: Cli) -> Result<(), String> {
     match cli {
         Cli::Keygen { out } => {
             let seed = keyfile::generate(&out).map_err(|e| format!("{}: {e}", out.display()))?;
-            println!("{}", STANDARD.encode(AttestationSigner::from_seed(seed).public_key()));
+            println!(
+                "{}",
+                STANDARD.encode(AttestationSigner::from_seed(seed).public_key())
+            );
         }
-        Cli::RegistrationMessage { key, identity, genesis, timestamp } => {
-            let identity = decode_b58_32(&identity).ok_or("--identity is not a base58 32-byte value")?;
-            let genesis_hash = decode_b58_32(&genesis).ok_or("--genesis is not a base58 32-byte value")?;
+        Cli::RegistrationMessage {
+            key,
+            identity,
+            genesis,
+            timestamp,
+        } => {
+            let identity =
+                decode_b58_32(&identity).ok_or("--identity is not a base58 32-byte value")?;
+            let genesis_hash =
+                decode_b58_32(&genesis).ok_or("--genesis is not a base58 32-byte value")?;
             let timestamp = timestamp.unwrap_or_else(|| {
-                SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0)
             });
-            let r = Registration { genesis_hash, identity, mldsa44_public_key: public_key(&key)?, timestamp };
+            let r = Registration {
+                genesis_hash,
+                identity,
+                mldsa44_public_key: public_key(&key)?,
+                timestamp,
+            };
             // No trailing newline: the output is exactly the text to sign.
             print!("{}", r.to_message());
         }
-        Cli::Register { key, message_file, signature, aggregator } => {
+        Cli::Register {
+            key,
+            message_file,
+            signature,
+            aggregator,
+        } => {
             let pk = public_key(&key)?;
-            let mut message =
-                std::fs::read_to_string(&message_file).map_err(|e| format!("{}: {e}", message_file.display()))?;
+            let mut message = std::fs::read_to_string(&message_file)
+                .map_err(|e| format!("{}: {e}", message_file.display()))?;
             // Tolerate a single trailing newline added by editors; it is not part of the signed text.
             if message.ends_with('\n') {
                 message.pop();
             }
             let reg = registration::parse(&message, pk.clone()).map_err(|e| e.to_string())?;
-            let sig: [u8; 64] = decode_b58::<64>(signature.trim()).ok_or("--signature is not a base58 64-byte value")?;
+            let sig: [u8; 64] = decode_b58::<64>(signature.trim())
+                .ok_or("--signature is not a base58 64-byte value")?;
             if !registration::verify_identity_signature(&message, &reg.identity, &sig) {
-                return Err("identity signature does not verify for this message; not submitting".into());
+                return Err(
+                    "identity signature does not verify for this message; not submitting".into(),
+                );
             }
             let body = serde_json::to_string(&RegistrationRequest {
                 message,

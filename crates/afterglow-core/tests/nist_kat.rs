@@ -13,12 +13,14 @@
 use afterglow_core::crypto::AttestationSigner;
 use ml_dsa::{
     EncodedSignature, EncodedVerifyingKey, ExpandedSigningKey, ExpandedSigningKeyBytes, Keypair,
-    MlDsa44,
-    Seed, Signature, SigningKey, VerifyingKey,
+    MlDsa44, Seed, Signature, SigningKey, VerifyingKey,
 };
 
 fn fixture(name: &str) -> Vec<u8> {
-    let path = format!("{}/tests/fixtures/nist/{name}.hex", env!("CARGO_MANIFEST_DIR"));
+    let path = format!(
+        "{}/tests/fixtures/nist/{name}.hex",
+        env!("CARGO_MANIFEST_DIR")
+    );
     hex::decode(std::fs::read_to_string(&path).unwrap().trim()).unwrap()
 }
 

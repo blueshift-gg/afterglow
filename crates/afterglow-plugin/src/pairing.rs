@@ -211,7 +211,16 @@ mod tests {
     fn root_then_cert_resolves_immediately() {
         let (mut p, t) = (pairer(), Instant::now());
         assert!(p.on_event(footer(10, 1, H1, None), t).is_empty());
-        assert!(p.on_event(Event::Rooted { slot: 10, bank_id: 1 }, t).is_empty());
+        assert!(
+            p.on_event(
+                Event::Rooted {
+                    slot: 10,
+                    bank_id: 1
+                },
+                t
+            )
+            .is_empty()
+        );
         let out = p.on_event(footer(12, 3, H2, Some((10, B))), t);
         assert_eq!(out, vec![ready(10, H1)]);
     }
@@ -221,14 +230,29 @@ mod tests {
         let (mut p, t) = (pairer(), Instant::now());
         p.on_event(footer(10, 1, H1, None), t);
         assert!(p.on_event(footer(12, 3, H2, Some((10, B))), t).is_empty());
-        let out = p.on_event(Event::Rooted { slot: 10, bank_id: 1 }, t);
+        let out = p.on_event(
+            Event::Rooted {
+                slot: 10,
+                bank_id: 1,
+            },
+            t,
+        );
         assert_eq!(out, vec![ready(10, H1)]);
     }
 
     #[test]
     fn footer_after_root_resolves() {
         let (mut p, t) = (pairer(), Instant::now());
-        assert!(p.on_event(Event::Rooted { slot: 10, bank_id: 1 }, t).is_empty());
+        assert!(
+            p.on_event(
+                Event::Rooted {
+                    slot: 10,
+                    bank_id: 1
+                },
+                t
+            )
+            .is_empty()
+        );
         assert!(p.on_event(footer(12, 3, H2, Some((10, B))), t).is_empty());
         let out = p.on_event(footer(10, 1, H1, None), t);
         assert_eq!(out, vec![ready(10, H1)]);
@@ -238,7 +262,13 @@ mod tests {
     fn duplicate_cert_signed_once() {
         let (mut p, t) = (pairer(), Instant::now());
         p.on_event(footer(10, 1, H1, None), t);
-        p.on_event(Event::Rooted { slot: 10, bank_id: 1 }, t);
+        p.on_event(
+            Event::Rooted {
+                slot: 10,
+                bank_id: 1,
+            },
+            t,
+        );
         let a = p.on_event(footer(12, 3, H2, Some((10, B))), t);
         let b = p.on_event(footer(13, 4, H2, Some((10, B))), t);
         assert_eq!(a, vec![ready(10, H1)]);
@@ -250,7 +280,13 @@ mod tests {
         let (mut p, t) = (pairer(), Instant::now());
         p.on_event(footer(10, 1, H1, None), t);
         p.on_event(footer(10, 2, H2, None), t);
-        p.on_event(Event::Rooted { slot: 10, bank_id: 2 }, t);
+        p.on_event(
+            Event::Rooted {
+                slot: 10,
+                bank_id: 2,
+            },
+            t,
+        );
         let out = p.on_event(footer(12, 3, H1, Some((10, B))), t);
         assert_eq!(out, vec![ready(10, H2)]);
     }
@@ -269,14 +305,26 @@ mod tests {
             }]
         );
         p.on_event(footer(10, 1, H1, None), t + Duration::from_secs(32));
-        let later = p.on_event(Event::Rooted { slot: 10, bank_id: 1 }, t + Duration::from_secs(32));
+        let later = p.on_event(
+            Event::Rooted {
+                slot: 10,
+                bank_id: 1,
+            },
+            t + Duration::from_secs(32),
+        );
         assert!(later.is_empty());
     }
 
     #[test]
     fn rooted_without_footer_times_out() {
         let (mut p, t) = (pairer(), Instant::now());
-        p.on_event(Event::Rooted { slot: 10, bank_id: 1 }, t);
+        p.on_event(
+            Event::Rooted {
+                slot: 10,
+                bank_id: 1,
+            },
+            t,
+        );
         assert!(p.on_event(footer(12, 3, H2, Some((10, B))), t).is_empty());
         let out = p.on_tick(t + Duration::from_secs(31));
         assert_eq!(
@@ -313,7 +361,13 @@ mod tests {
         });
         let t = Instant::now();
         p.on_event(footer(10, 10, H1, None), t);
-        p.on_event(Event::Rooted { slot: 10, bank_id: 10 }, t);
+        p.on_event(
+            Event::Rooted {
+                slot: 10,
+                bank_id: 10,
+            },
+            t,
+        );
         let out = p.on_event(footer(11, 11, H1, Some((10, B))), t);
         assert_eq!(out, vec![ready(10, H1)]);
         for s in 12..=16 {
@@ -326,7 +380,13 @@ mod tests {
         assert!(p.tracked_slots() < 6);
         let t2 = t + Duration::from_secs(32);
         let mut all = Vec::new();
-        all.extend(p.on_event(Event::Rooted { slot: 10, bank_id: 100 }, t2));
+        all.extend(p.on_event(
+            Event::Rooted {
+                slot: 10,
+                bank_id: 100,
+            },
+            t2,
+        ));
         all.extend(p.on_event(footer(10, 100, H2, None), t2));
         all.extend(p.on_event(footer(17, 17, H1, Some((10, B))), t2));
         assert!(all.is_empty(), "{all:?}");

@@ -18,8 +18,18 @@ fn cli() -> Command {
 fn keygen_creates_0600_file() {
     let d = tempfile::tempdir().unwrap();
     let p = d.path().join("k.key");
-    let out = cli().args(["keygen", "--out"]).arg(&p).assert().success().get_output().stdout.clone();
-    assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
+    let out = cli()
+        .args(["keygen", "--out"])
+        .arg(&p)
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    assert_eq!(
+        std::fs::metadata(&p).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
     let seed = keyfile::load(&p).unwrap();
     let expected = base64_std(&AttestationSigner::from_seed(seed).public_key());
     assert_eq!(String::from_utf8(out).unwrap().trim(), expected);
@@ -38,8 +48,13 @@ fn setup() -> (tempfile::TempDir, std::path::PathBuf, Vec<u8>) {
 }
 
 fn message_for(pk: &[u8], identity: &Keypair, genesis: [u8; 32], ts: u64) -> String {
-    Registration { genesis_hash: genesis, identity: identity.pubkey().to_bytes(), mldsa44_public_key: pk.to_vec(), timestamp: ts }
-        .to_message()
+    Registration {
+        genesis_hash: genesis,
+        identity: identity.pubkey().to_bytes(),
+        mldsa44_public_key: pk.to_vec(),
+        timestamp: ts,
+    }
+    .to_message()
 }
 
 #[test]
@@ -49,7 +64,14 @@ fn registration_message_matches_core() {
     let out = cli()
         .args(["registration-message", "--key"])
         .arg(&p)
-        .args(["--identity", &id.pubkey().to_string(), "--genesis", &bs58::encode([7u8; 32]).into_string(), "--timestamp", "1766400000"])
+        .args([
+            "--identity",
+            &id.pubkey().to_string(),
+            "--genesis",
+            &bs58::encode([7u8; 32]).into_string(),
+            "--timestamp",
+            "1766400000",
+        ])
         .assert()
         .success()
         .get_output()
@@ -79,7 +101,12 @@ fn register_rejects_bad_signature_without_network() {
         .arg(&p)
         .arg("--message-file")
         .arg(&mf)
-        .args(["--signature", &sign(&other, &msg), "--aggregator", &server.url()])
+        .args([
+            "--signature",
+            &sign(&other, &msg),
+            "--aggregator",
+            &server.url(),
+        ])
         .assert()
         .code(1);
     m.assert();
@@ -99,7 +126,12 @@ fn register_rejects_key_mismatch_without_network() {
         .arg(&p)
         .arg("--message-file")
         .arg(&mf)
-        .args(["--signature", &sign(&id, &msg), "--aggregator", &server.url()])
+        .args([
+            "--signature",
+            &sign(&id, &msg),
+            "--aggregator",
+            &server.url(),
+        ])
         .assert()
         .code(1);
     m.assert();
@@ -122,7 +154,9 @@ fn register_posts_request() {
     let mut server = mockito::Server::new();
     let m = server
         .mock("POST", PATH_REGISTRATIONS)
-        .match_body(mockito::Matcher::JsonString(serde_json::to_string(&req).unwrap()))
+        .match_body(mockito::Matcher::JsonString(
+            serde_json::to_string(&req).unwrap(),
+        ))
         .with_status(201)
         .with_body("{\"ok\":true}")
         .expect(1)
@@ -150,19 +184,32 @@ fn register_non_2xx_exits_1_with_body_on_stderr() {
     let mf = d.path().join("m.txt");
     std::fs::write(&mf, &msg).unwrap();
     let mut server = mockito::Server::new();
-    let _m = server.mock("POST", PATH_REGISTRATIONS).with_status(409).with_body("already registered").create();
+    let _m = server
+        .mock("POST", PATH_REGISTRATIONS)
+        .with_status(409)
+        .with_body("already registered")
+        .create();
     let out = cli()
         .args(["register", "--key"])
         .arg(&p)
         .arg("--message-file")
         .arg(&mf)
-        .args(["--signature", &sign(&id, &msg), "--aggregator", &server.url()])
+        .args([
+            "--signature",
+            &sign(&id, &msg),
+            "--aggregator",
+            &server.url(),
+        ])
         .assert()
         .code(1)
         .get_output()
         .stderr
         .clone();
-    assert!(String::from_utf8(out).unwrap().contains("already registered"));
+    assert!(
+        String::from_utf8(out)
+            .unwrap()
+            .contains("already registered")
+    );
 }
 
 /// Fixture produced with:
@@ -172,10 +219,17 @@ fn real_solana_cli_signature_verifies() {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
     let read = |n: &str| std::fs::read_to_string(dir.join(n)).unwrap();
     let message = read("solana_cli_message.txt");
-    let identity = afterglow_core::encoding::decode_b58_32(read("solana_cli_identity.txt").trim()).unwrap();
-    let sig: [u8; 64] = afterglow_core::encoding::decode_b58::<64>(read("solana_cli_signature.txt").trim()).unwrap();
-    assert!(afterglow_core::registration::verify_identity_signature(&message, &identity, &sig));
+    let identity =
+        afterglow_core::encoding::decode_b58_32(read("solana_cli_identity.txt").trim()).unwrap();
+    let sig: [u8; 64] =
+        afterglow_core::encoding::decode_b58::<64>(read("solana_cli_signature.txt").trim())
+            .unwrap();
+    assert!(afterglow_core::registration::verify_identity_signature(
+        &message, &identity, &sig
+    ));
     let mut tampered = message.clone();
     tampered.push('x');
-    assert!(!afterglow_core::registration::verify_identity_signature(&tampered, &identity, &sig));
+    assert!(!afterglow_core::registration::verify_identity_signature(
+        &tampered, &identity, &sig
+    ));
 }

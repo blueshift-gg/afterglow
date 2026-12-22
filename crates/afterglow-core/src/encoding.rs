@@ -69,10 +69,21 @@ mod tests {
 
     #[test]
     fn roundtrip_and_rejects() {
-        let t = T { a: [4; 32], c: [5; 64], b: vec![1, 2, 3] };
+        let t = T {
+            a: [4; 32],
+            c: [5; 64],
+            b: vec![1, 2, 3],
+        };
         let j = serde_json::to_string(&t).unwrap();
         assert_eq!(serde_json::from_str::<T>(&j).unwrap(), t);
         assert!(serde_json::from_str::<T>(r#"{"a":"abc","c":"abc","b":"AQID"}"#).is_err());
-        assert!(serde_json::from_str::<T>(&format!(r#"{{"a":"{}","c":"{}","b":"!!"}}"#, bs58::encode([4u8; 32]).into_string(), bs58::encode([5u8; 64]).into_string())).is_err());
+        assert!(
+            serde_json::from_str::<T>(&format!(
+                r#"{{"a":"{}","c":"{}","b":"!!"}}"#,
+                bs58::encode([4u8; 32]).into_string(),
+                bs58::encode([5u8; 64]).into_string()
+            ))
+            .is_err()
+        );
     }
 }

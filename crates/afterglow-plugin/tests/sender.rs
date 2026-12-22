@@ -90,7 +90,11 @@ fn flushes_partial_batch_on_interval() {
 #[test]
 fn retries_on_503_then_succeeds() {
     let mut server = Server::new();
-    let fail = server.mock("POST", PATH_ATTESTATIONS).with_status(503).expect(1).create();
+    let fail = server
+        .mock("POST", PATH_ATTESTATIONS)
+        .with_status(503)
+        .expect(1)
+        .create();
     let ok = server
         .mock("POST", PATH_ATTESTATIONS)
         .with_status(200)
@@ -136,7 +140,10 @@ fn drops_on_400() {
 #[test]
 fn overflow_drops_oldest() {
     let mut server = Server::new();
-    let fail = server.mock("POST", PATH_ATTESTATIONS).with_status(503).create();
+    let fail = server
+        .mock("POST", PATH_ATTESTATIONS)
+        .with_status(503)
+        .create();
     let mut c = cfg(&server.url());
     c.max_queued = 10;
     let s = Sender::spawn(c).unwrap();
@@ -211,7 +218,6 @@ fn drop_without_shutdown_joins_worker() {
     assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
 }
 
-
 #[test]
 fn submit_does_not_block_during_inflight_request() {
     let mut server = Server::new();
@@ -234,7 +240,10 @@ fn submit_does_not_block_during_inflight_request() {
     while !entered.load(std::sync::atomic::Ordering::SeqCst) && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(5));
     }
-    assert!(entered.load(std::sync::atomic::Ordering::SeqCst), "request never in flight");
+    assert!(
+        entered.load(std::sync::atomic::Ordering::SeqCst),
+        "request never in flight"
+    );
     let total = Instant::now();
     for i in 1..20 {
         let t = Instant::now();

@@ -67,7 +67,10 @@ impl PluginConfig {
         let positive = [
             ("pair_timeout_ms", self.pair_timeout_ms.map(|v| v as u128)),
             ("max_batch", self.max_batch.map(|v| v as u128)),
-            ("flush_interval_ms", self.flush_interval_ms.map(|v| v as u128)),
+            (
+                "flush_interval_ms",
+                self.flush_interval_ms.map(|v| v as u128),
+            ),
             (
                 "max_queued_attestations",
                 self.max_queued_attestations.map(|v| v as u128),

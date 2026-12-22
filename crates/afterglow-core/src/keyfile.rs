@@ -20,7 +20,9 @@ impl std::fmt::Display for KeyFileError {
         match self {
             Self::Io(e) => write!(f, "io error: {e}"),
             Self::WrongLength(n) => write!(f, "key file has {n} bytes, expected 32"),
-            Self::InsecurePermissions(m) => write!(f, "key file mode {m:o} is too permissive, expected 600"),
+            Self::InsecurePermissions(m) => {
+                write!(f, "key file mode {m:o} is too permissive, expected 600")
+            }
         }
     }
 }
@@ -37,7 +39,11 @@ impl From<io::Error> for KeyFileError {
 pub fn generate(path: &Path) -> io::Result<[u8; 32]> {
     let mut seed = [0u8; 32];
     OsRng.fill_bytes(&mut seed);
-    let mut f = OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)?;
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?;
     f.write_all(&seed)?;
     f.sync_all()?;
     Ok(seed)
@@ -51,7 +57,8 @@ pub fn load(path: &Path) -> Result<[u8; 32], KeyFileError> {
     }
     let mut buf = Vec::new();
     f.read_to_end(&mut buf)?;
-    buf.try_into().map_err(|v: Vec<u8>| KeyFileError::WrongLength(v.len()))
+    buf.try_into()
+        .map_err(|v: Vec<u8>| KeyFileError::WrongLength(v.len()))
 }
 
 #[cfg(test)]
@@ -64,7 +71,10 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let p = d.path().join("k");
         let seed = generate(&p).unwrap();
-        assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            std::fs::metadata(&p).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
         assert_eq!(load(&p).unwrap(), seed);
     }
 
@@ -73,7 +83,10 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let p = d.path().join("k");
         generate(&p).unwrap();
-        assert_eq!(generate(&p).unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(
+            generate(&p).unwrap_err().kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
     }
 
     #[test]
@@ -91,6 +104,9 @@ mod tests {
         let p = d.path().join("k");
         std::fs::write(&p, [1u8; 32]).unwrap();
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
-        assert!(matches!(load(&p), Err(KeyFileError::InsecurePermissions(0o644))));
+        assert!(matches!(
+            load(&p),
+            Err(KeyFileError::InsecurePermissions(0o644))
+        ));
     }
 }
