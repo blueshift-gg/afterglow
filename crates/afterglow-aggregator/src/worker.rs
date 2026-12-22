@@ -285,25 +285,80 @@ async fn process_slot(
     let (tallies, equivocators) = tally(&votes);
     write_tallies(tx, slot_i, &tallies, &equivocators).await?;
 
-    match decide(
+    let finalized = match decide(
         status,
         &tallies,
         total,
         state.config.threshold_bps,
         state.config.conflict_threshold_bps,
     ) {
-        Decision::Stay => {}
+        Decision::Stay => status == SlotStatus::Finalized,
         Decision::Conflict { reason } => {
             tracing::warn!(slot, reason, "slot is conflicting");
             set_status(tx, slot_i, SlotStatus::Conflicting, Some(reason)).await?;
+            false
         }
         Decision::Freeze { message } => {
             let t = tallies
                 .iter()
                 .find(|t| t.message == message)
                 .ok_or_else(|| anyhow!("frozen message has no tally"))?;
-            freeze(tx, state, slot, epoch, total, t, &equivocators).await?;
+            freeze(tx, state, slot, epoch, total, t, &equivocators).await?
         }
+    };
+    if finalized && !equivocators.is_empty() {
+        check_bundle_equivocation(tx, state, slot_i, total, &equivocators).await?;
+    }
+    Ok(())
+}
+
+/// A bundled signer that later equivocates no longer counts toward the threshold.
+/// If the remaining (honest) bundled stake falls below it, the slot stops being
+/// served. The object itself is never touched.
+async fn check_bundle_equivocation(
+    tx: &mut PgConnection,
+    state: &AppState,
+    slot: i64,
+    total: u64,
+    equivocators: &[[u8; 32]],
+) -> anyhow::Result<()> {
+    let rows: Vec<(Vec<u8>, i64)> = sqlx::query_as(
+        "SELECT a.identity, max(e.stake)
+         FROM attestations a
+         JOIN registry_entries e ON e.epoch = a.epoch AND e.idx = a.signer_index
+         WHERE a.slot = $1 AND a.in_bundle
+         GROUP BY a.identity",
+    )
+    .bind(slot)
+    .fetch_all(&mut *tx)
+    .await?;
+    let mut any_equivocated = false;
+    let mut honest: u128 = 0;
+    for (identity, stake) in rows {
+        if equivocators
+            .binary_search(&arr32(identity, "identity")?)
+            .is_ok()
+        {
+            any_equivocated = true;
+        } else {
+            honest += u128::from(to_u64(stake, "stake")?);
+        }
+    }
+    if any_equivocated
+        && honest * 10_000 < u128::from(total) * u128::from(state.config.threshold_bps)
+    {
+        tracing::warn!(
+            slot,
+            honest_stake = u64::try_from(honest).unwrap_or(u64::MAX),
+            "bundled signer equivocated; slot no longer meets threshold"
+        );
+        set_status(
+            tx,
+            slot,
+            SlotStatus::Conflicting,
+            Some("equivocation_after_finalization"),
+        )
+        .await?;
     }
     Ok(())
 }
@@ -385,6 +440,7 @@ async fn write_tallies(
 
 /// Build and store the bundle for `t.message`, then mark the slot finalized.
 /// If a different bundle already exists at the key, log and leave the slot pending.
+/// Returns whether the slot is now finalized.
 async fn freeze(
     tx: &mut PgConnection,
     state: &AppState,
@@ -393,7 +449,7 @@ async fn freeze(
     total: u64,
     t: &Tally,
     equivocators: &[[u8; 32]],
-) -> anyhow::Result<()> {
+) -> anyhow::Result<bool> {
     let bundle = build_bundle(tx, state, slot, epoch, total, t, equivocators).await?;
     let encoded = Bytes::from(bundle.encode());
     let key = blobs::bundle_key(slot);
@@ -411,11 +467,11 @@ async fn freeze(
                     existing_block_id = %bs58::encode(b.attestation.block_id).into_string(),
                     "existing bundle object is for a different message; leaving slot pending"
                 );
-                return Ok(());
+                return Ok(false);
             }
             Err(e) => {
                 tracing::error!(slot, error = %e, "existing bundle object does not decode; leaving slot pending");
-                return Ok(());
+                return Ok(false);
             }
         },
     };
@@ -455,7 +511,7 @@ async fn freeze(
     .execute(&mut *tx)
     .await?;
     tracing::info!(slot, signed_stake = frozen.signed_stake, "slot finalized");
-    Ok(())
+    Ok(true)
 }
 
 async fn build_bundle(

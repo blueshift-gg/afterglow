@@ -653,3 +653,50 @@ async fn run_processes_and_stops_on_shutdown(db: PgPool) {
         .expect("worker stops on shutdown")
         .unwrap();
 }
+
+#[sqlx::test(migrator = "afterglow_aggregator::db::MIGRATOR")]
+async fn equivocation_after_finalization_unserves(db: PgPool) {
+    let fx = fixture(&db).await;
+    let slot = slot_in(10, 11);
+    let x = fx.sign(0, slot, MSG_A).await;
+    fx.sign(1, slot, MSG_A).await;
+    fx.sign(3, slot, MSG_A).await;
+    worker::run_once(&fx.st).await.unwrap();
+    assert_eq!(slot_row(&db, slot).await.0, 1);
+    assert!(row_state(&db, x).await.unwrap().2);
+    let before = fx.bundle_bytes(slot).await.unwrap();
+
+    fx.sign(0, slot, MSG_B).await;
+    assert_eq!(worker::run_once(&fx.st).await.unwrap(), 1);
+    let row = slot_row(&db, slot).await;
+    assert_eq!(row.0, 2);
+    assert_eq!(row.1.as_deref(), Some("equivocation_after_finalization"));
+    assert_eq!(fx.bundle_bytes(slot).await.unwrap(), before);
+    assert_eq!(messages(&db, slot).await, vec![(MSG_A.0.to_vec(), 30, 2)]);
+}
+
+#[sqlx::test(migrator = "afterglow_aggregator::db::MIGRATOR")]
+async fn equivocation_after_finalization_with_enough_honest_stake_stays(db: PgPool) {
+    let fx = fixture(&db).await;
+    let slot = slot_in(10, 12);
+    let mut ids = Vec::new();
+    for i in [0, 1, 2, 3] {
+        ids.push(fx.sign(i, slot, MSG_A).await);
+    }
+    worker::run_once(&fx.st).await.unwrap();
+    let before = fx.bundle_bytes(slot).await.unwrap();
+    let b = Bundle::decode(&before).unwrap();
+    assert_eq!(b.signed_stake, 75);
+    for id in &ids {
+        assert!(row_state(&db, *id).await.unwrap().2);
+    }
+
+    // The 10-stake bundled signer equivocates: honest 65 >= 60.
+    fx.sign(3, slot, MSG_B).await;
+    worker::run_once(&fx.st).await.unwrap();
+    let row = slot_row(&db, slot).await;
+    assert_eq!(row.0, 1);
+    assert_eq!(row.1, None);
+    assert_eq!(fx.bundle_bytes(slot).await.unwrap(), before);
+    assert_eq!(messages(&db, slot).await, vec![(MSG_A.0.to_vec(), 65, 3)]);
+}
