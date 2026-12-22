@@ -137,6 +137,10 @@ Trigger chain:
    - The list is built only if `should_send_parents`, which is
      `geyser_plugin_service.is_some()` (`core/src/validator.rs:1334`).
    - Lines `:175-189` send `BankNotification::NewRootedChain(new_chain, oldest_parent)`.
+   - The send uses `nonblocking_send`, which drops a message when the channel is
+     full (`votor/src/common.rs:33-47`). The bank-notification channel is
+     `unbounded()`, though (`core/src/validator.rs:1215`). It is never full, so
+     nothing is dropped and "every rooted slot is notified" holds.
 6. `rpc/src/optimistically_confirmed_bank_tracker.rs:458-464, 266-287`
    (`notify_new_root_slots`): sorts the chain by slot and emits
    `SlotNotification::Root((slot, parent, bank_id))` for **each** slot newer than
@@ -224,10 +228,48 @@ both orders.**
   rooting S, so S's own footer is almost always delivered before Rooted(S). It is
   not formally guaranteed across the two threads.
 
-Design implication: the bounded wait-for-root with skip-on-timeout in the spec is
-needed. The plugin should also accept a Rooted that arrives *before* the
-certificate. That means keeping recent `(slot → rooted bank_id)` entries for a
-bounded window, so a later certificate can resolve immediately.
+### Design implication: how to pair
+
+Three inputs must meet:
+- the certificate for S (from some later footer F(S'));
+- Rooted(S, bank_id);
+- the footer of that `bank_id`, which supplies `bank_hash`.
+
+They can arrive in any order, so the pairing state must be symmetric:
+
+- **Key footers by `bank_id`.** Keep a bounded map of recent footers (`bank_id` →
+  slot, bank_hash). Store every footer, rooted or not, because its root may come
+  later.
+- **Keep recent Rooted entries.** Keep a bounded map (`slot` → rooted `bank_id`),
+  because Rooted can arrive before both the certificate and the footer.
+- **Keep pending certificates.** Keep a bounded set keyed by
+  `(slot, block_id)`.
+- **Try to resolve on every arrival.** Whenever any of the three inputs arrives,
+  check whether a pending certificate for S now has both pieces:
+  - a Rooted entry for S, and
+  - a footer for that rooted `bank_id`.
+
+  If so, sign it. If a pending certificate still lacks either piece after
+  `pair_timeout_ms`, drop it and log it as skipped.
+
+Covered orderings:
+- Rooted first, then footer: the usual case for S's own footer.
+- Footer first, then Rooted: the usual case.
+- Certificate before or after either of them.
+
+**Bank-hash source (explicit rule):**
+- The `bank_hash` signed for slot S is the `bank_hash` of the footer whose
+  `bank_id` was reported `Rooted` at S. Nothing else is used.
+- The plugin never falls back to an unrooted footer, not even when S has exactly
+  one footer.
+- A slot can have several footers or banks:
+  - duplicate blocks;
+  - a bank cleared by UpdateParent and replaced;
+  - banks whose footer was notified but which later died on a bank-hash mismatch
+    (see Q1).
+
+  In every such case only the footer of the rooted `bank_id` counts. The others
+  are ignored and age out of the bounded map.
 
 ## Gate (brief Step 3)
 
