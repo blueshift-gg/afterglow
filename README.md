@@ -388,7 +388,8 @@ snippet above).
   advisory lock `1`.
 - A slot is re-evaluated only when new signatures for it are processed; there
   is no background sweep. The pruner never deletes rows of a slot that can
-  still receive signatures (its epoch + 1 >= the current epoch), so every
+  still receive signatures (its epoch + 1 >= the current epoch), plus one
+  epoch of margin for signatures accepted just before the epoch turned, so every
   re-evaluation sees all of the slot's rows, and identities recorded as
   equivocators for a slot stay excluded even if their rows are gone. Once a
   slot's epoch is two or more behind the current one, ingest refuses it and

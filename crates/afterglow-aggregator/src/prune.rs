@@ -9,8 +9,10 @@
 //!
 //! Rows of a slot that can still receive rows (epoch + 1 >= current epoch, the
 //! ingest window) are never pruned, so re-evaluating a slot always sees its
-//! dissent and equivocation rows. Without a known current epoch nothing is
-//! pruned.
+//! dissent and equivocation rows. One more epoch is kept as margin: a row
+//! accepted just before the epoch turns may not be processed yet when prune
+//! runs. So rows are pruned only once epoch + 2 < current. Without a known
+//! current epoch nothing is pruned.
 //!
 //! `slots`, `slot_messages` and `equivocations` are kept forever. Objects are
 //! written before the delete, so a crash in between only repeats a `put_once`
@@ -78,12 +80,13 @@ pub async fn run_once(state: &AppState, now: DateTime<Utc>) -> anyhow::Result<Pr
     let Some(cutoff) = window.and_then(|w| now.checked_sub_signed(w)) else {
         return Ok(PruneStats::default());
     };
-    // Ingest accepts epoch E while the current epoch is at most E + 1.
+    // Ingest accepts epoch E while the current epoch is at most E + 1; one
+    // more epoch of margin covers rows accepted but not yet processed.
     let Some(open_from) = state
         .chain
         .current()
         .and_then(|c| i64::try_from(c).ok())
-        .map(|c| c - 1)
+        .map(|c| c - 2)
     else {
         tracing::warn!("current epoch unknown; skipping prune");
         return Ok(PruneStats::default());

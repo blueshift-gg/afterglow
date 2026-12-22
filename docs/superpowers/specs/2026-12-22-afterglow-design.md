@@ -262,7 +262,8 @@ rotates the token.
 
   There is no background sweep: a slot is re-evaluated only when new rows
   for it arrive. Rows of a slot are never pruned while ingest still accepts
-  it (epoch + 1 >= current), and an identity recorded as an equivocator for
+  it (epoch + 1 >= current), nor for one epoch after (margin for rows accepted
+  but not yet processed when the epoch turns), and an identity recorded as an equivocator for
   a slot stays excluded from its tallies even if its rows are gone.
   The final outcome does not depend on arrival order, except when
   equivocators' stake was needed to bring the frozen message to the

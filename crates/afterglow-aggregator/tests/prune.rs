@@ -53,11 +53,11 @@ async fn read(fx: &Fx, key: &str) -> Vec<ArchiveRecord> {
     archive::decode(&b).unwrap()
 }
 
-/// The fixture with the current epoch at 12, so epoch-10 slots no longer
-/// accept rows and their rows may be pruned.
+/// The fixture with the current epoch at 13, so epoch-10 slots no longer
+/// accept rows (and are past the one-epoch margin): their rows may be pruned.
 async fn closed_fixture(db: &PgPool) -> Fx {
     let fx = fixture(db).await;
-    fx.st.chain.set_current(12);
+    fx.st.chain.set_current(13);
     fx
 }
 
@@ -366,8 +366,15 @@ async fn rows_of_open_slots_kept_past_hot_window(db: PgPool) {
     assert_eq!(count(&db).await, 2);
     assert!(keys(&fx, "evidence").await.is_empty());
 
-    // Current epoch 12: the slot is closed and its rows are archived.
+    // Current epoch 12: the slot no longer accepts rows, but a row accepted
+    // just before the turn may still be unprocessed, so the margin keeps them.
     fx.st.chain.set_current(12);
+    let stats = prune::run_once(&fx.st, later()).await.unwrap();
+    assert_eq!(stats, PruneStats::default());
+    assert_eq!(count(&db).await, 2);
+
+    // Current epoch 13: past the margin, the rows are archived.
+    fx.st.chain.set_current(13);
     let stats = prune::run_once(&fx.st, later()).await.unwrap();
     assert_eq!(stats.archived_evidence, 2);
     assert_eq!(count(&db).await, 0);
