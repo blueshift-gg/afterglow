@@ -11,6 +11,12 @@ afterglow-core = { path = "../afterglow-core" }
 reqwest.workspace = true
 log.workspace = true
 serde_json.workspace = true
+serde.workspace = true
+agave-geyser-plugin-interface.workspace = true
 
 [dev-dependencies]
 mockito.workspace = true
+tempfile.workspace = true
+bs58.workspace = true
+solana-hash.workspace = true
+solana-bls-signatures.workspace = true

@@ -1,0 +1,13 @@
+{
+  "libpath": "/opt/afterglow/libafterglow_plugin.so",
+  "aggregator_url": "https://aggregator.example.com",
+  "key_file": "/etc/afterglow/afterglow.key",
+  "genesis_hash": "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d",
+  "identity": "REPLACE_WITH_VALIDATOR_IDENTITY_PUBKEY_BASE58",
+  "pair_timeout_ms": 30000,
+  "max_tracked_slots": 4096,
+  "max_batch": 64,
+  "flush_interval_ms": 400,
+  "max_queued_attestations": 10000,
+  "event_channel_capacity": 16384
+}
