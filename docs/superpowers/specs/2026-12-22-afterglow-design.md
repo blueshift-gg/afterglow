@@ -69,6 +69,11 @@ signatures (~2.4 KB each). Storage and bundle design below follow from this.
   plugin must be built with the same Agave interface version and rustc as
   the validator it loads into. The release process must document the
   matching validator version.
+- Agave delivers `Rooted` (and other bank statuses) to geyser plugins only
+  when the validator runs with `--rpc-port`; without it footers arrive but
+  roots never do, and the plugin can sign nothing. Operators must enable
+  it, and the plugin warns when it sees certificates but no roots
+  (verified: docs/superpowers/notes/2026-12-22-agave-verification.md).
 - Under Alpenglow votes are not transactions, so the plugin has no view of
   the validator's own votes.
 
