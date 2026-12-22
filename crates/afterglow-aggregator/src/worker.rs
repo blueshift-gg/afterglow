@@ -20,12 +20,12 @@ use sqlx::{PgConnection, Row};
 use tokio_util::sync::CancellationToken;
 
 use crate::blobs::{self, PutOutcome};
-use crate::registry;
 use crate::slots::{Decision, Message, SlotStatus, Tally, Vote, decide, tally};
 use crate::state::AppState;
 
 const IDLE: Duration = Duration::from_millis(200);
 const BACKOFF: Duration = Duration::from_secs(1);
+const GAUGE_EVERY: Duration = Duration::from_secs(10);
 
 /// Loop `run_once` until `shutdown` is cancelled.
 pub async fn run(state: AppState, shutdown: CancellationToken) {
@@ -34,7 +34,6 @@ pub async fn run(state: AppState, shutdown: CancellationToken) {
             return;
         }
         let result = run_once(&state).await;
-        update_pending_gauge(&state).await;
         let pause = match result {
             Ok(0) => Some(IDLE),
             Ok(_) => None,
@@ -48,6 +47,19 @@ pub async fn run(state: AppState, shutdown: CancellationToken) {
                 _ = shutdown.cancelled() => return,
                 _ = tokio::time::sleep(d) => {}
             }
+        }
+    }
+}
+
+/// Refresh `afterglow_pending_rows` every [`GAUGE_EVERY`] until `shutdown` is
+/// cancelled. One task per process, so the `count(*)` runs once per interval
+/// rather than on every worker pass.
+pub async fn run_pending_gauge(state: AppState, shutdown: CancellationToken) {
+    loop {
+        update_pending_gauge(&state).await;
+        tokio::select! {
+            _ = shutdown.cancelled() => return,
+            _ = tokio::time::sleep(GAUGE_EVERY) => {}
         }
     }
 }
@@ -306,22 +318,24 @@ async fn process_slot(
     };
     let total = to_u64(total, "total_stake")?;
 
-    let mut index_of: HashMap<i64, Option<i32>> = HashMap::new();
-    let mut indices = Vec::with_capacity(rows.len());
-    for r in rows {
-        let idx = match index_of.get(&r.registration_id) {
-            Some(i) => *i,
-            None => {
-                let i = registry::lookup(tx, epoch, r.registration_id)
-                    .await?
-                    .map(|(i, _)| i32::try_from(i))
-                    .transpose()?;
-                index_of.insert(r.registration_id, i);
-                i
-            }
-        };
-        indices.push(idx);
-    }
+    // One query for every registration in this slot's rows.
+    let mut reg_ids: Vec<i64> = rows.iter().map(|r| r.registration_id).collect();
+    reg_ids.sort_unstable();
+    reg_ids.dedup();
+    let index_of: HashMap<i64, i32> = sqlx::query_as(
+        "SELECT registration_id, idx FROM registry_entries
+         WHERE epoch = $1 AND registration_id = ANY($2)",
+    )
+    .bind(epoch_i)
+    .bind(&reg_ids)
+    .fetch_all(&mut *tx)
+    .await?
+    .into_iter()
+    .collect();
+    let indices: Vec<Option<i32>> = rows
+        .iter()
+        .map(|r| index_of.get(&r.registration_id).copied())
+        .collect();
     sqlx::query(
         "UPDATE attestations a SET state = 1, signer_index = u.idx
          FROM UNNEST($1::bigint[], $2::int[]) AS u(id, idx) WHERE a.id = u.id",

@@ -147,6 +147,7 @@ Keys without a default are required.
 | `max_clock_skew_secs` | `300` | allowed registration timestamp skew into the future |
 | `stake_poll_secs` | `30` | seconds between epoch/stake polls |
 | `prune_interval_secs` | `300` | seconds between prune passes |
+| `db_max_connections` | `16` | Postgres connection pool size |
 | `[object_store]` | required | `kind = "local"` with `path`, or `kind = "s3"` (below) |
 
 All numeric values except the two `*_bps` fields must be greater than 0.
@@ -198,7 +199,7 @@ dedupe by `(slot, identity, block_id, bank_hash, signature)`.
 - `afterglow_attestations_rejected_total{reason}`
 - `afterglow_signatures_valid_total`, `afterglow_signatures_invalid_total`
 - `afterglow_slots_finalized_total`, `afterglow_slots_conflicting_total`
-- `afterglow_pending_rows` (gauge: attestations waiting for a worker)
+- `afterglow_pending_rows` (gauge: attestations waiting for a worker, refreshed every 10 s)
 - `afterglow_registrations_total`
 - `afterglow_stake_snapshot_epoch` (gauge: latest epoch with a stake snapshot)
 
@@ -298,6 +299,18 @@ expect**.
 - A key rotated in epoch E+1 is not in epoch E's registry, so its late
   attestations for E slots do not count.
 - Stake is snapshotted once per epoch and never borrowed across epochs.
+
+### Before mainnet
+
+- **The bundle's object-store write happens inside the worker's transaction,
+  while the slot's row lock is held.** A slow S3 PUT therefore delays every
+  other worker that needs the same slot and holds a Postgres connection for
+  the duration. Moving the write out of the transaction is deferred.
+- **No load test at the target rate has been run yet.** The design target is
+  ML-DSA-44 verification of 2,500 or more signatures per second sustained
+  (each signature is now verified twice: at ingest and in the worker). Run a
+  load test at or above that rate, with a production-like Postgres and object
+  store, before relying on the aggregator on mainnet.
 
 ## Development
 

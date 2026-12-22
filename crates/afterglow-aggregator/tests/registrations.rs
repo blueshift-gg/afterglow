@@ -41,6 +41,7 @@ fn config(min_rotation: u64) -> Config {
         max_clock_skew_secs: 300,
         stake_poll_secs: 30,
         prune_interval_secs: 300,
+        db_max_connections: 4,
         object_store: ObjectStoreConfig::Local {
             path: "/tmp/x".into(),
         },

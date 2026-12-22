@@ -37,6 +37,8 @@ rpc_url = "https://api.mainnet-beta.solana.com"
 # stake_poll_secs = 30
 # Seconds between prune passes.
 # prune_interval_secs = 300
+# Postgres connection pool size.
+# db_max_connections = 16
 
 # Required. Bundle storage: local directory...
 [object_store]
