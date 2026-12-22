@@ -186,6 +186,12 @@ impl<'a> Reader<'a> {
 ///
 /// Returns the verified signed stake: the sum of `trusted_stakes` over the
 /// distinct identities of the signers. The bundle's own stake fields are ignored.
+///
+/// This function trusts the bundle's `genesis_hash` and `epoch`. Callers must
+/// check that `b.genesis_hash` is the cluster they expect, and that `b.epoch`
+/// equals the epoch of `b.attestation.slot` under that cluster's epoch
+/// schedule; otherwise a bundle from another cluster or epoch (with a matching
+/// registry and stakes) would verify.
 pub fn verify_bundle(
     b: &Bundle,
     registry: &[RegistryEntry],

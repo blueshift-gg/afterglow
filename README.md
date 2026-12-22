@@ -140,9 +140,9 @@ Keys without a default are required.
 | `hot_window_secs` | `604800` | how long attestation rows stay in Postgres before archiving; must be at least two epochs at 400 ms per slot plus one day (432000 on mainnet), or start-up fails |
 | `workers` | `2` | verification worker loops |
 | `claim_batch` | `512` | rows a worker claims per pass |
-| `max_batch_items` | `256` | max attestations per submitted batch (at most 4096) |
-| `rate_limit_per_sec` | `50` | sustained attestations per second per identity |
-| `rate_limit_burst` | `20000` | rate limit burst size |
+| `max_batch_items` | `256` | max attestations per submitted batch (at most 512, which keeps a batch under the 2 MiB body limit) |
+| `rate_limit_per_sec` | `50` | sustained stored attestations per second per identity |
+| `rate_limit_burst` | `20000` | rate limit burst size; must be at least `max_batch_items` |
 | `min_rotation_interval_secs` | `600` | minimum time between key rotations of one identity |
 | `max_clock_skew_secs` | `300` | allowed registration timestamp skew into the future |
 | `stake_poll_secs` | `30` | seconds between epoch/stake polls |
@@ -186,6 +186,10 @@ S3 credentials come from the standard `AWS_*` environment variables.
 written with `PutMode::Create` so they are never overwritten; without
 conditional PUT support the worker fails and retries. `kind = "local"` stores
 files under `path`.
+
+Bundles and archive objects are kept forever by default: the aggregator never
+deletes them. To expire them, configure lifecycle rules on the object store
+(for example an S3 lifecycle policy on the `late/` and `evidence/` prefixes).
 
 Archive objects under `late/` and `evidence/` are content-addressed. After a
 crash the same record can appear in more than one object, so consumers must
@@ -278,9 +282,14 @@ Fetch the bundle, `GET /v1/epochs/{epoch}/registry` and
 `afterglow_core::bundle::verify_bundle`:
 
 ```rust
+// registry_resp: RegistryResponse, stakes_resp: StakesResponse (from the two GETs);
+// expected_genesis and schedule (an EpochSchedule) describe the cluster you trust.
 let bundle = Bundle::decode(&bundle_bytes)?;
-let entries: Vec<_> = registry.entries.iter().map(|e| e.to_entry()).collect();
-let stakes: HashMap<[u8; 32], u64> = stakes.stakes.iter().map(|e| (e.identity, e.stake)).collect();
+assert_eq!(bundle.genesis_hash, expected_genesis);
+assert_eq!(bundle.epoch, schedule.get_epoch(bundle.attestation.slot));
+let entries: Vec<_> = registry_resp.entries.iter().map(|e| e.to_entry()).collect();
+let stakes: HashMap<[u8; 32], u64> =
+    stakes_resp.stakes.iter().map(|e| (e.identity, e.stake)).collect();
 let signed = verify_bundle(&bundle, &entries, &stakes, stakes_resp.total_stake, 6000)?;
 ```
 
@@ -289,8 +298,10 @@ every ML-DSA signature, and returns the signed stake computed from the stakes
 **you supply**; the bundle's own stake fields are ignored. Take the stake
 snapshot from a source you trust (for example your own RPC node's
 `getVoteAccounts` for that epoch). `verify_bundle` trusts the bundle's own
-`genesis_hash` and `epoch`, so **callers must check that both match what they
-expect**.
+`genesis_hash` and `epoch`, so **callers must check that `genesis_hash` is the
+cluster they expect and that `epoch` equals the epoch of
+`bundle.attestation.slot` under that cluster's epoch schedule** (as in the
+snippet above).
 
 ### Known limits
 
@@ -298,7 +309,11 @@ expect**.
   advisory lock `1`.
 - A key rotated in epoch E+1 is not in epoch E's registry, so its late
   attestations for E slots do not count.
-- Stake is snapshotted once per epoch and never borrowed across epochs.
+- Stake is snapshotted once per epoch and never borrowed across epochs. If
+  the aggregator was down across an epoch boundary, it takes the snapshot
+  mid-epoch when it comes back; activated stake is fixed within an epoch, so
+  this is equivalent. An epoch is `no_stake_snapshot` only if the aggregator
+  missed it entirely.
 
 ### Before mainnet
 

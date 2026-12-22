@@ -84,9 +84,22 @@ fn entry_from_row(
 
 /// All entries of `epoch` ordered by index, with their registration ids.
 pub async fn load(db: &PgPool, epoch: u64) -> anyhow::Result<Vec<(RegistryEntry, i64)>> {
+    Ok(load_with_hashes(db, epoch)
+        .await?
+        .into_iter()
+        .map(|(e, id, _)| (e, id))
+        .collect())
+}
+
+/// Like [`load`], plus each entry's `hash_after`, all from one query. The last
+/// entry's `hash_after` is the registry hash.
+pub async fn load_with_hashes(
+    db: &PgPool,
+    epoch: u64,
+) -> anyhow::Result<Vec<(RegistryEntry, i64, [u8; 32])>> {
     let rows = sqlx::query(
-        "SELECT e.idx, e.registration_id, e.stake, r.identity, r.mldsa44_public_key,
-                r.message, r.identity_signature
+        "SELECT e.idx, e.registration_id, e.stake, e.hash_after, r.identity,
+                r.mldsa44_public_key, r.message, r.identity_signature
          FROM registry_entries e JOIN registrations r ON r.id = e.registration_id
          WHERE e.epoch = $1 ORDER BY e.idx",
     )
@@ -98,7 +111,11 @@ pub async fn load(db: &PgPool, epoch: u64) -> anyhow::Result<Vec<(RegistryEntry,
             let idx: i32 = row.try_get("idx")?;
             let stake: i64 = row.try_get("stake")?;
             let e = entry_from_row(u32::try_from(idx)?, u64::try_from(stake)?, row)?;
-            Ok((e, row.try_get("registration_id")?))
+            let hash: Vec<u8> = row.try_get("hash_after")?;
+            let hash = hash
+                .try_into()
+                .map_err(|_| anyhow!("stored hash_after is not 32 bytes"))?;
+            Ok((e, row.try_get("registration_id")?, hash))
         })
         .collect()
 }

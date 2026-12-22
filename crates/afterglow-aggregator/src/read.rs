@@ -250,14 +250,16 @@ pub async fn bundle(
         .get_all(header::ACCEPT)
         .iter()
         .any(|v| v.to_str().is_ok_and(|s| s.contains("application/json")));
+    // The representation depends on Accept, so caches must key on it.
     if wants_json {
         let b = Bundle::decode(&bytes)
             .map_err(|e| ApiError::internal(format!("stored bundle for slot {slot}: {e}")))?;
-        return Ok(Json(BundleJson::from(&b)).into_response());
+        return Ok(([(header::VARY, "Accept")], Json(BundleJson::from(&b))).into_response());
     }
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "application/octet-stream")
+        .header(header::VARY, "Accept")
         .header(header::CACHE_CONTROL, "public, max-age=31536000, immutable")
         .body(Body::from(bytes))
         .map_err(ApiError::internal)
@@ -336,21 +338,13 @@ pub async fn registry_of(
     Path(epoch): Path<String>,
 ) -> Result<Json<RegistryResponse>, ApiError> {
     let epoch = parse_epoch(&epoch)?;
-    let (epoch_i, _) = epoch_total(&state, epoch).await?;
-    let entries = registry::load(&state.db, epoch)
+    epoch_total(&state, epoch).await?;
+    // Entries and hash come from the same read, so they always agree.
+    let entries = registry::load_with_hashes(&state.db, epoch)
         .await
         .map_err(ApiError::internal)?;
     let hash = match entries.last() {
-        Some(_) => {
-            let h: Vec<u8> = sqlx::query_scalar(
-                "SELECT hash_after FROM registry_entries WHERE epoch = $1 ORDER BY idx DESC LIMIT 1",
-            )
-            .bind(epoch_i)
-            .fetch_one(&state.db)
-            .await
-            .map_err(ApiError::internal)?;
-            to_arr(h, "hash_after")?
-        }
+        Some((_, _, h)) => *h,
         None => registry_root(&state.config.genesis_hash, epoch),
     };
     Ok(Json(RegistryResponse {
@@ -359,7 +353,7 @@ pub async fn registry_of(
         hash,
         entries: entries
             .iter()
-            .map(|(e, _)| RegistryEntryJson::from_entry(e))
+            .map(|(e, _, _)| RegistryEntryJson::from_entry(e))
             .collect(),
     }))
 }

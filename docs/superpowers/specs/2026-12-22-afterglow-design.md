@@ -207,7 +207,11 @@ rejects mismatches.
   `GET /v1/epochs/{epoch}/stakes`. If the aggregator missed an epoch's
   snapshot (it was down across the boundary), slots in that epoch are
   stored but marked `no_stake_snapshot` and never PQ-finalized. Stake is
-  never borrowed from another epoch.
+  never borrowed from another epoch. (revised during build) If the
+  aggregator was down across an epoch boundary, it takes that epoch's
+  snapshot mid-epoch when it comes back; activated stake is fixed within an
+  epoch, so this is equivalent. An epoch is `no_stake_snapshot` only if the
+  aggregator missed it entirely.
 - **Epoch registry** (designer's call): public keys (~1.3 KB) and
   registrations are not repeated per slot. For each epoch the aggregator
   publishes one registry at `GET /v1/epochs/{epoch}/registry`: an ordered

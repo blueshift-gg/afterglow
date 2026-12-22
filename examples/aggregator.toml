@@ -24,9 +24,10 @@ rpc_url = "https://api.mainnet-beta.solana.com"
 # workers = 2
 # Pending attestations claimed per worker batch.
 # claim_batch = 512
-# Maximum items per submitted batch (<= 4096).
+# Maximum items per submitted batch (<= 512).
 # max_batch_items = 256
-# Per-client sustained requests/sec and burst size.
+# Per-identity sustained stored attestations/sec and burst size
+# (burst must be >= max_batch_items).
 # rate_limit_per_sec = 50
 # rate_limit_burst = 20000
 # Minimum seconds between key rotations for one identity.

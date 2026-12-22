@@ -161,8 +161,16 @@ impl Config {
         if self.prune_interval_secs == 0 {
             bail!("prune_interval_secs must be > 0");
         }
-        if self.max_batch_items > 4096 {
-            bail!("max_batch_items must be <= 4096");
+        // 512 items of ~3.4 KB JSON each stay under the 2 MiB request body limit.
+        if self.max_batch_items > 512 {
+            bail!("max_batch_items must be <= 512");
+        }
+        if self.rate_limit_burst < self.max_batch_items {
+            bail!(
+                "rate_limit_burst ({}) must be >= max_batch_items ({})",
+                self.rate_limit_burst,
+                self.max_batch_items
+            );
         }
         Ok(())
     }
@@ -254,9 +262,14 @@ mod tests {
         c.conflict_threshold_bps = 0;
         assert!(c.validate().is_err());
         c.conflict_threshold_bps = 1;
-        c.max_batch_items = 4097;
+        c.max_batch_items = 513;
         assert!(c.validate().is_err());
-        c.max_batch_items = 4096;
+        c.max_batch_items = 512;
+        c.validate().unwrap();
+        c.rate_limit_burst = 511;
+        assert!(c.validate().is_err());
+        c.rate_limit_burst = 512;
+        c.validate().unwrap();
         c.workers = 0;
         assert!(c.validate().is_err());
         c.workers = 1;

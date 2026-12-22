@@ -205,9 +205,11 @@ async fn bundle_binary_and_json(db: PgPool) {
     assert_eq!(body, stored);
     assert_eq!(h["content-type"], "application/octet-stream");
     assert_eq!(h["cache-control"], "public, max-age=31536000, immutable");
+    assert_eq!(h["vary"], "Accept");
 
     let (s, h, body) = get_with(&fx, &uri, Some("application/json")).await;
     assert_eq!(s, StatusCode::OK);
+    assert_eq!(h["vary"], "Accept");
     assert!(
         h["content-type"]
             .to_str()
