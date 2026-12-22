@@ -10,9 +10,9 @@
 
 **Spec:** `docs/superpowers/specs/2026-12-22-afterglow-design.md` (Aggregator behavior, Registration, Stack). Core/plugin are already on `master`; reuse `afterglow-core` types: `Attestation::message_bytes`, `verify_attestation`, `registration::{parse, verify_identity_signature}`, `api::{RegistrationRequest, AttestationBatch, AttestationWire, PATH_*}`, `encoding::{b58_32, b58_64, b64}`.
 
-## Spec change in this plan (needs the user's approval)
+## Spec change in this plan (approved)
 
-The spec says any second distinct signed message makes a slot `conflicting` forever. Then any one staked validator, however small, could sign a junk message for every slot and stop all PQ finality. **This plan instead:** a slot is `conflicting` only when a second message has signatures from at least `conflict_threshold_bps` of total stake (default 2000 = 20%, Alpenglow's Byzantine bound). Smaller minority messages are kept as evidence and shown in the slot status as `disputed`, but they don't block finalization. Equivocators are still excluded from every tally for that slot, as the spec says. If the user rejects this, set the default to 1 bps (the spec's rule) and drop the `disputed` field.
+The spec originally said any second distinct signed message makes a slot `conflicting` forever; the user approved the change below on 2026-12-22 and the spec now says so.
 
 ## Global Constraints
 

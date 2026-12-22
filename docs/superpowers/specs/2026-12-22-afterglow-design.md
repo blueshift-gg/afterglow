@@ -180,16 +180,21 @@ rejects mismatches.
 - **No trusted chain source for block contents.** The aggregator groups
   signatures by the exact signed message. A slot becomes PQ-finalized when
   one message for it has signatures covering at least the threshold
-  (configurable, default 60%) of the epoch's total active stake. If two
-  different messages for the same slot each get signatures, the slot is
-  flagged `conflicting` and both are kept as evidence.
+  (configurable, default 60%) of the epoch's total active stake. If a
+  second message for the same slot gets signatures covering at least the
+  conflict threshold (see Conflicts below), the slot is flagged
+  `conflicting`; all messages are kept as evidence.
 - **Stake:** fetched per epoch from a Solana RPC endpoint (`getVoteAccounts`,
   activated stake by node identity) and frozen for that epoch. Only
   validators with stake in that epoch count toward the threshold.
-- **Conflicts and equivocation** (designer's call): a slot with two or more
-  distinct signed messages is `conflicting` and is never reported as
-  PQ-finalized, even if one message passes the threshold; all messages are
-  kept as evidence. A validator that signs two different messages for the
+- **Conflicts and equivocation** (designer's call, revised 2026-12-22 with
+  the user's approval): a slot is `conflicting`, and never reported as
+  PQ-finalized, when a message other than the leading one has signatures
+  covering at least `conflict_threshold_bps` of total stake (default 2000 =
+  20%, Alpenglow's Byzantine bound). Smaller minority messages are kept as
+  evidence and shown as `disputed`, but do not block finalization, so one
+  small staked validator cannot halt PQ finality by signing junk. Messages
+  signed only by unstaked identities are ignored. A validator that signs two different messages for the
   same slot is recorded as equivocating, and its signatures do not count
   toward any threshold for that slot.
 - **Bundle immutability** (designer's call): the bundle is frozen when the
