@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/afterglow-core", "crates/afterglow-plugin", "crates/afterglow-cli"]
+members = ["crates/afterglow-core", "crates/afterglow-plugin", "crates/afterglow-cli", "crates/afterglow-aggregator"]
 resolver = "3"
 
 [workspace.package]
@@ -30,3 +30,10 @@ solana-hash = "4.7.0"
 solana-bls-signatures = "4.0.0"
 assert_cmd = "2"
 clap = { version = "4", features = ["derive"] }
+anyhow = "1"
+toml = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "time"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+sqlx = { version = "0.9", default-features = false, features = ["postgres", "runtime-tokio", "tls-rustls-ring", "migrate", "macros", "chrono"] }
+solana-epoch-schedule = "3"

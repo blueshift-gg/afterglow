@@ -1,0 +1,52 @@
+# Afterglow aggregator example config. Values shown are the defaults;
+# keys without a default are required.
+
+# Address to serve the HTTP API on.
+# listen_addr = "0.0.0.0:8080"
+
+# Required. Overridden by the AFTERGLOW_DATABASE_URL environment variable.
+database_url = "postgres://afterglow@localhost:54329/postgres"
+
+# Required. Base58 genesis hash; must match the RPC node's getGenesisHash.
+genesis_hash = "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d"
+
+# Required. Solana JSON-RPC endpoint.
+rpc_url = "https://api.mainnet-beta.solana.com"
+
+# Stake fraction (basis points, 1..=10000) required to finalize a slot.
+# threshold_bps = 6000
+# Stake fraction (basis points, 1..=10000) on a conflicting message that marks a slot conflicting.
+# conflict_threshold_bps = 2000
+
+# Seconds of recent history kept hot in Postgres.
+# hot_window_secs = 604800
+# Verification worker count.
+# workers = 2
+# Pending attestations claimed per worker batch.
+# claim_batch = 512
+# Maximum items per submitted batch (<= 4096).
+# max_batch_items = 256
+# Per-client sustained requests/sec and burst size.
+# rate_limit_per_sec = 50
+# rate_limit_burst = 20000
+# Minimum seconds between key rotations for one identity.
+# min_rotation_interval_secs = 600
+# Allowed registration timestamp skew, in seconds.
+# max_clock_skew_secs = 300
+# Seconds between stake snapshot polls.
+# stake_poll_secs = 30
+# Seconds between prune passes.
+# prune_interval_secs = 300
+
+# Required. Bundle storage: local directory...
+[object_store]
+kind = "local"
+path = "./bundles"
+
+# ...or S3 (credentials come from the standard AWS_* environment variables).
+# [object_store]
+# kind = "s3"
+# bucket = "afterglow-bundles"
+# region = "us-east-1"
+# endpoint = "http://localhost:9000"   # optional
+# allow_http = false
