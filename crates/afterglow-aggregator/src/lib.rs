@@ -7,5 +7,6 @@ pub mod ratelimit;
 pub mod registrations;
 pub mod registry;
 pub mod rpc;
+pub mod slots;
 pub mod stakes;
 pub mod state;
