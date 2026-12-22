@@ -14,7 +14,7 @@ use afterglow_plugin::plugin::AfterglowPlugin;
 use agave_geyser_plugin_interface::{
     block_footer::{BlockFinalizationCert, BlockFooterV1, VersionedBlockFooter, VotesAggregate},
     geyser_plugin_interface::{
-        GeyserPlugin, ReplicaBlockFooterInfo, ReplicaBlockFooterInfoVersions, Result, SlotStatus,
+        GeyserPlugin, GeyserPluginError, ReplicaBlockFooterInfo, ReplicaBlockFooterInfoVersions, Result, SlotStatus,
     },
 };
 use mockito::Server;
@@ -128,6 +128,41 @@ fn config_accepts_agave_name_field() {
     let mut p = AfterglowPlugin::default();
     p.on_load(f.config_path.to_str().unwrap(), false).unwrap();
     p.on_unload();
+}
+
+fn load_err(edit: impl FnOnce(&mut Value)) -> String {
+    let f = fixture("http://127.0.0.1:1", edit);
+    let mut p = AfterglowPlugin::default();
+    match p.on_load(f.config_path.to_str().unwrap(), false) {
+        Err(e @ GeyserPluginError::ConfigFileReadError { .. }) => e.to_string(),
+        other => panic!("expected ConfigFileReadError, got {other:?}"),
+    }
+}
+
+#[test]
+fn config_rejects_small_max_tracked_slots() {
+    for n in [0, 10, 63] {
+        let e = load_err(|c| c["max_tracked_slots"] = json!(n));
+        assert!(e.contains("max_tracked_slots must be at least 64"), "{e}");
+    }
+    let f = fixture("http://127.0.0.1:1", |c| c["max_tracked_slots"] = json!(64));
+    let mut p = AfterglowPlugin::default();
+    p.on_load(f.config_path.to_str().unwrap(), false).unwrap();
+    p.on_unload();
+}
+
+#[test]
+fn config_rejects_zero_limits() {
+    for key in [
+        "pair_timeout_ms",
+        "max_batch",
+        "flush_interval_ms",
+        "max_queued_attestations",
+        "event_channel_capacity",
+    ] {
+        let e = load_err(|c| c[key] = json!(0));
+        assert!(e.contains(&format!("{key} must be greater than 0")), "{e}");
+    }
 }
 
 #[test]

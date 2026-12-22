@@ -38,9 +38,50 @@ pub struct PluginConfig {
     pub event_channel_capacity: Option<usize>,
 }
 
+/// Smallest accepted `max_tracked_slots`.
+pub const MIN_TRACKED_SLOTS: usize = 64;
+
 pub fn load(path: &Path) -> Result<PluginConfig, GeyserPluginError> {
     let bytes = std::fs::read(path)?;
-    serde_json::from_slice(&bytes).map_err(|e| GeyserPluginError::ConfigFileReadError {
-        msg: format!("{}: {e}", path.display()),
-    })
+    let cfg: PluginConfig =
+        serde_json::from_slice(&bytes).map_err(|e| GeyserPluginError::ConfigFileReadError {
+            msg: format!("{}: {e}", path.display()),
+        })?;
+    cfg.validate()
+        .map_err(|msg| GeyserPluginError::ConfigFileReadError {
+            msg: format!("{}: {msg}", path.display()),
+        })?;
+    Ok(cfg)
+}
+
+impl PluginConfig {
+    /// Range checks on the optional limits.
+    pub fn validate(&self) -> Result<(), String> {
+        if let Some(n) = self.max_tracked_slots
+            && n < MIN_TRACKED_SLOTS
+        {
+            return Err(format!(
+                "max_tracked_slots must be at least {MIN_TRACKED_SLOTS}, got {n}"
+            ));
+        }
+        let positive = [
+            ("pair_timeout_ms", self.pair_timeout_ms.map(|v| v as u128)),
+            ("max_batch", self.max_batch.map(|v| v as u128)),
+            ("flush_interval_ms", self.flush_interval_ms.map(|v| v as u128)),
+            (
+                "max_queued_attestations",
+                self.max_queued_attestations.map(|v| v as u128),
+            ),
+            (
+                "event_channel_capacity",
+                self.event_channel_capacity.map(|v| v as u128),
+            ),
+        ];
+        for (name, v) in positive {
+            if v == Some(0) {
+                return Err(format!("{name} must be greater than 0"));
+            }
+        }
+        Ok(())
+    }
 }
