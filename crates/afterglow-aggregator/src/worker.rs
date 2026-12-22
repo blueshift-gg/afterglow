@@ -359,7 +359,18 @@ async fn process_slot(
     .await?;
 
     let votes = load_votes(tx, slot_i).await?;
-    let (tallies, equivocators) = tally(&votes);
+    // Equivocations already recorded for the slot keep counting even if one of
+    // the identity's messages is no longer among the rows.
+    let known: Vec<Vec<u8>> =
+        sqlx::query_scalar("SELECT identity FROM equivocations WHERE slot = $1")
+            .bind(slot_i)
+            .fetch_all(&mut *tx)
+            .await?;
+    let known = known
+        .into_iter()
+        .map(|id| arr32(id, "identity"))
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let (tallies, equivocators) = tally(&votes, &known);
     write_tallies(tx, slot_i, &tallies, &equivocators).await?;
 
     let bundle_tainted = status == SlotStatus::Finalized
@@ -389,7 +400,10 @@ async fn process_slot(
                 .iter()
                 .find(|t| t.message == message)
                 .ok_or_else(|| anyhow!("frozen message has no tally"))?;
-            if freeze(tx, state, slot, epoch, total, t, &equivocators).await? {
+            // A Freeze from Finalized replaces a tainted bundle: if it cannot be
+            // stored, stop serving the old one rather than fail the whole pass.
+            let rebuild = status == SlotStatus::Finalized;
+            if freeze(tx, state, slot, epoch, total, t, &equivocators, rebuild).await? {
                 match status {
                     SlotStatus::Finalized => {
                         tracing::info!(slot, "bundle rebuilt without equivocators");
@@ -400,8 +414,9 @@ async fn process_slot(
                     _ => {}
                 }
                 outcome.finalized = status != SlotStatus::Finalized;
-            } else if status == SlotStatus::Finalized {
+            } else if rebuild {
                 // The tainted bundle could not be replaced: stop serving it.
+                // The next pass for the slot tries again (top == frozen).
                 set_status(
                     tx,
                     slot_i,
@@ -546,7 +561,10 @@ async fn write_tallies(
 /// with it and flag exactly its signers `in_bundle`. The object key is the
 /// bundle's sha256, so an existing object at that key holds the same bytes
 /// (e.g. written by a run that crashed before committing) and is adopted.
-/// Returns whether the slot is now finalized with the new bundle.
+/// Returns whether the slot is now finalized with the new bundle. With
+/// `fail_closed`, an object-store error is logged and returns false instead of
+/// failing the pass.
+#[allow(clippy::too_many_arguments)]
 async fn freeze(
     tx: &mut PgConnection,
     state: &AppState,
@@ -555,12 +573,21 @@ async fn freeze(
     total: u64,
     t: &Tally,
     equivocators: &[[u8; 32]],
+    fail_closed: bool,
 ) -> anyhow::Result<bool> {
     let frozen = build_bundle(tx, state, slot, epoch, total, t, equivocators).await?;
     let bytes = Bytes::from(frozen.encode());
     let sha: [u8; 32] = Sha256::digest(&bytes).into();
     let key = blobs::bundle_key(slot, &sha);
-    match blobs::put_once(state.store.as_ref(), &key, bytes.clone()).await? {
+    let put = match blobs::put_once(state.store.as_ref(), &key, bytes.clone()).await {
+        Ok(put) => put,
+        Err(e) if fail_closed => {
+            tracing::error!(slot, error = %format!("{e:#}"), "storing rebuilt bundle failed");
+            return Ok(false);
+        }
+        Err(e) => return Err(e),
+    };
+    match put {
         PutOutcome::Created => {}
         PutOutcome::AlreadyExists(existing) if existing == bytes => {
             tracing::info!(slot, "adopting existing bundle object");

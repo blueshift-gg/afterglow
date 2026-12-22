@@ -98,8 +98,8 @@ async fn hot_window_shorter_than_acceptance_refuses_to_start(db: PgPool) {
     mock_chain(&mut rpc, GENESIS, &[]).await;
     let mut cfg = config();
     cfg.rpc_url = rpc.url();
-    // Two epochs of 432,000 slots at 400 ms, plus one day: 345,600 + 86,400.
-    let min = 432_000u64;
+    // Three epochs of 432,000 slots at 400 ms, plus one day: 518,400 + 86,400.
+    let min = 604_800u64;
     cfg.hot_window_secs = min - 1;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());

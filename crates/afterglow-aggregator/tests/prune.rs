@@ -53,6 +53,14 @@ async fn read(fx: &Fx, key: &str) -> Vec<ArchiveRecord> {
     archive::decode(&b).unwrap()
 }
 
+/// The fixture with the current epoch at 12, so epoch-10 slots no longer
+/// accept rows and their rows may be pruned.
+async fn closed_fixture(db: &PgPool) -> Fx {
+    let fx = fixture(db).await;
+    fx.st.chain.set_current(12);
+    fx
+}
+
 async fn finalize(fx: &Fx, slot: u64) {
     for i in [0, 1, 3] {
         fx.sign(i, slot, MSG_A).await;
@@ -62,7 +70,7 @@ async fn finalize(fx: &Fx, slot: u64) {
 
 #[sqlx::test(migrator = "afterglow_aggregator::db::MIGRATOR")]
 async fn late_signatures_archived_then_deleted(db: PgPool) {
-    let fx = fixture(&db).await;
+    let fx = closed_fixture(&db).await;
     let slot = slot_in(10, 1);
     finalize(&fx, slot).await;
     let late = fx.sign(4, slot, MSG_A).await;
@@ -100,7 +108,7 @@ async fn late_signatures_archived_then_deleted(db: PgPool) {
 
 #[sqlx::test(migrator = "afterglow_aggregator::db::MIGRATOR")]
 async fn bundled_rows_deleted_without_archive(db: PgPool) {
-    let fx = fixture(&db).await;
+    let fx = closed_fixture(&db).await;
     finalize(&fx, slot_in(10, 1)).await;
     // An unverified row is deleted unarchived too.
     fx.sign(4, slot_in(10, 2), MSG_A).await;
@@ -120,7 +128,7 @@ async fn bundled_rows_deleted_without_archive(db: PgPool) {
 
 #[sqlx::test(migrator = "afterglow_aggregator::db::MIGRATOR")]
 async fn conflict_evidence_archived(db: PgPool) {
-    let fx = fixture(&db).await;
+    let fx = closed_fixture(&db).await;
     let slot = slot_in(10, 3);
     fx.sign(0, slot, MSG_A).await;
     fx.sign(1, slot, MSG_B).await;
@@ -162,7 +170,7 @@ async fn conflict_evidence_archived(db: PgPool) {
 
 #[sqlx::test(migrator = "afterglow_aggregator::db::MIGRATOR")]
 async fn rows_inside_window_untouched(db: PgPool) {
-    let fx = fixture(&db).await;
+    let fx = closed_fixture(&db).await;
     let slot = slot_in(10, 1);
     finalize(&fx, slot).await;
     fx.sign(4, slot, MSG_A).await;
@@ -175,7 +183,7 @@ async fn rows_inside_window_untouched(db: PgPool) {
 
 #[sqlx::test(migrator = "afterglow_aggregator::db::MIGRATOR")]
 async fn slot_status_survives_pruning(db: PgPool) {
-    let fx = fixture(&db).await;
+    let fx = closed_fixture(&db).await;
     let slot = slot_in(10, 1);
     finalize(&fx, slot).await;
     prune::run_once(&fx.st, later()).await.unwrap();
@@ -200,7 +208,7 @@ async fn slot_status_survives_pruning(db: PgPool) {
 
 #[sqlx::test(migrator = "afterglow_aggregator::db::MIGRATOR")]
 async fn rerun_after_partial_failure_is_safe(db: PgPool) {
-    let fx = fixture(&db).await;
+    let fx = closed_fixture(&db).await;
     let slot = slot_in(10, 1);
     finalize(&fx, slot).await;
     let late = fx.sign(4, slot, MSG_A).await;
@@ -246,7 +254,7 @@ async fn rerun_after_partial_failure_is_safe(db: PgPool) {
 
 #[sqlx::test(migrator = "afterglow_aggregator::db::MIGRATOR")]
 async fn retry_with_changed_records_writes_new_object(db: PgPool) {
-    let fx = fixture(&db).await;
+    let fx = closed_fixture(&db).await;
     let slot = slot_in(10, 1);
     finalize(&fx, slot).await;
     // Late rows: signer 2 (unverified at first), signer 4 (verified, higher id).
@@ -295,7 +303,7 @@ async fn retry_with_changed_records_writes_new_object(db: PgPool) {
 
 #[sqlx::test(migrator = "afterglow_aggregator::db::MIGRATOR")]
 async fn prune_skips_rows_changed_after_select(db: PgPool) {
-    let fx = fixture(&db).await;
+    let fx = closed_fixture(&db).await;
     let slot = slot_in(10, 1);
     // Both rows are pending, with no slots row, when the pruner selects them.
     let changed = fx.sign(0, slot, MSG_A).await;
@@ -341,4 +349,26 @@ async fn prune_skips_rows_changed_after_select(db: PgPool) {
         prune::delete_unchanged(&db, &[with_status]).await.unwrap(),
         1
     );
+}
+
+#[sqlx::test(migrator = "afterglow_aggregator::db::MIGRATOR")]
+async fn rows_of_open_slots_kept_past_hot_window(db: PgPool) {
+    let fx = fixture(&db).await;
+    let slot = slot_in(10, 3);
+    fx.sign(0, slot, MSG_A).await;
+    fx.sign(1, slot, MSG_B).await;
+    worker::run_once(&fx.st).await.unwrap();
+
+    // Current epoch 11: slot 10 still accepts rows, so its dissent is kept.
+    fx.st.chain.set_current(11);
+    let stats = prune::run_once(&fx.st, later()).await.unwrap();
+    assert_eq!(stats, PruneStats::default());
+    assert_eq!(count(&db).await, 2);
+    assert!(keys(&fx, "evidence").await.is_empty());
+
+    // Current epoch 12: the slot is closed and its rows are archived.
+    fx.st.chain.set_current(12);
+    let stats = prune::run_once(&fx.st, later()).await.unwrap();
+    assert_eq!(stats.archived_evidence, 2);
+    assert_eq!(count(&db).await, 0);
 }

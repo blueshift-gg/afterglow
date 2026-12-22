@@ -111,6 +111,11 @@ under *Requirements and behaviour*.
 - **Registration v1 is no longer accepted.** Aggregator databases holding v1
   registrations from before ingest authentication fail to load: wipe dev
   databases created before this change and re-register.
+- **Bundle storage layout changed.** Bundles are now stored at
+  `bundles/{slot:020}/{sha256}.bin`; the old `bundles/{slot:020}.bin` keys
+  are not read. Object stores written before this change must be wiped
+  (together with the database); no deployment exists, so there is no
+  migration.
 - **Config limits.** Optional limits are checked on load: `max_tracked_slots`
   must be at least 64; `pair_timeout_ms`, `max_batch`, `flush_interval_ms`,
   `max_queued_attestations` and `event_channel_capacity` must be greater
@@ -159,7 +164,7 @@ Keys without a default are required.
 | `rpc_url` | required | Solana JSON-RPC endpoint (stake and epoch data) |
 | `threshold_bps` | `6000` | stake fraction (1..=10000) needed to finalize a slot |
 | `conflict_threshold_bps` | `2000` | stake fraction on a second message that marks a slot conflicting |
-| `hot_window_secs` | `604800` | how long attestation rows stay in Postgres before archiving; must be at least two epochs at 400 ms per slot plus one day (432000 on mainnet), or start-up fails |
+| `hot_window_secs` | `604800` | how long attestation rows stay in Postgres before archiving; must be at least three epochs at 400 ms per slot plus one day (604800 on mainnet), the time a slot can still receive attestations, or start-up fails |
 | `workers` | `2` | verification worker loops |
 | `claim_batch` | `512` | rows a worker claims per pass |
 | `max_batch_items` | `256` | max attestations per submitted batch (at most 512, which keeps a batch under the 2 MiB body limit) |
@@ -305,9 +310,9 @@ Notes:
 - **Slot status** is one of `pending`, `finalized`, `conflicting`,
   `no_stake_snapshot`. A `conflicting` slot carries a reason:
   `multiple_messages`, `conflict_after_finalization`, or
-  `equivocation_after_finalization`. The last means a bundled signer later
-  equivocated and the frozen message's honest stake (bundled or not) fell
-  below the threshold.
+  `equivocation_after_finalization`. The last means a bundled signer
+  equivocated and the bundle could not be rebuilt for the frozen message
+  with enough honest stake.
 - **The conflict rule.** A slot is `conflicting` when a message other than the
   leading one gathers at least `conflict_threshold_bps` of the epoch's total
   stake (default 2000, 20%). This holds before and after finalization. A
@@ -382,8 +387,12 @@ snippet above).
 - A single aggregator instance. Registry appends are serialized with Postgres
   advisory lock `1`.
 - A slot is re-evaluated only when new signatures for it are processed; there
-  is no background sweep. Re-evaluation uses the rows still in the hot
-  window, so a slot whose rows were pruned is judged only on what remains.
+  is no background sweep. The pruner never deletes rows of a slot that can
+  still receive signatures (its epoch + 1 >= the current epoch), so every
+  re-evaluation sees all of the slot's rows, and identities recorded as
+  equivocators for a slot stay excluded even if their rows are gone. Once a
+  slot's epoch is two or more behind the current one, ingest refuses it and
+  its status is final.
 - A key rotated in epoch E+1 is not in epoch E's registry, so its late
   attestations for E slots do not count.
 - Stake is snapshotted once per epoch and never borrowed across epochs. If

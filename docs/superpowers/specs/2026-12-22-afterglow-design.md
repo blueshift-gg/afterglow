@@ -261,7 +261,13 @@ rotates the token.
     originally frozen message, and stays conflicting otherwise.
 
   There is no background sweep: a slot is re-evaluated only when new rows
-  for it arrive.
+  for it arrive. Rows of a slot are never pruned while ingest still accepts
+  it (epoch + 1 >= current), and an identity recorded as an equivocator for
+  a slot stays excluded from its tallies even if its rows are gone.
+  The final outcome does not depend on arrival order, except when
+  equivocators' stake was needed to bring the frozen message to the
+  threshold and a different message later reaches the threshold with honest
+  stake; that cannot happen while Byzantine stake is below 20%.
 - **Stake snapshots** (designer's call): at the start of each epoch the
   aggregator fetches and stores that epoch's stakes, and publishes them at
   `GET /v1/epochs/{epoch}/stakes`. If the aggregator missed an epoch's
@@ -292,7 +298,9 @@ rotates the token.
   `bundles/{slot:020}/{sha256}.bin`, so a rebuilt bundle never overwrites
   an earlier one; old objects are kept); late signatures are appended to a
   per-epoch object rather than rewriting bundles. After the hot window,
-  raw signature rows are deleted; bundles and late-signature objects are
+  raw signature rows are deleted (revised 2026-12-23: the hot window must
+  cover the three epochs a slot accepts attestations, plus a day, and rows
+  of a slot still accepting attestations are never pruned); bundles and late-signature objects are
   retained under a configurable policy (default: forever). Storage sits
   behind a trait so a local filesystem backend can be used in tests and
   dev.

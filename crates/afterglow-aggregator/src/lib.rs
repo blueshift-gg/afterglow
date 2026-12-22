@@ -27,17 +27,18 @@ use tokio_util::sync::CancellationToken;
 use crate::epoch::{ChainView, EpochClock};
 use crate::state::{Inner, KeyCache};
 
-/// Ingest accepts slots from epochs current−1 through current+1, so a row can
-/// still be collecting for up to two epochs after it arrives. Rows must stay in
-/// Postgres at least that long (at 400 ms per slot) plus a day of margin, or
-/// the pruner would delete rows of slots that are still open.
+/// Ingest accepts a slot of epoch E while the current epoch is E−1, E or E+1,
+/// so a slot collects rows for up to three epochs. Rows must stay in Postgres
+/// at least that long (at 400 ms per slot) plus a day of margin. The pruner
+/// also refuses to delete rows of a slot that is still open; this bound keeps
+/// that from holding rows back in normal operation.
 fn check_hot_window(hot_window_secs: u64, slots_per_epoch: u64) -> anyhow::Result<()> {
-    let min = (slots_per_epoch.saturating_mul(2 * 400) / 1000).saturating_add(86_400);
+    let min = (slots_per_epoch.saturating_mul(3 * 400) / 1000).saturating_add(86_400);
     if hot_window_secs < min {
         anyhow::bail!(
-            "hot_window_secs ({hot_window_secs}) must be at least {min}: two epochs of \
-             {slots_per_epoch} slots at 400 ms plus one day, the time an attestation can \
-             still count toward its slot"
+            "hot_window_secs ({hot_window_secs}) must be at least {min}: three epochs of \
+             {slots_per_epoch} slots at 400 ms plus one day, the time a slot can still \
+             receive attestations"
         );
     }
     Ok(())

@@ -1,11 +1,21 @@
 mod common;
 use common::*;
 
-use afterglow_aggregator::{blobs, config::ObjectStoreConfig, registry, worker};
+use afterglow_aggregator::{
+    blobs,
+    config::ObjectStoreConfig,
+    http::router,
+    registry,
+    state::{AppState, Inner, KeyCache},
+    worker,
+};
 use afterglow_core::bundle::{Bundle, verify_bundle};
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
 use object_store::{ObjectStoreExt, PutPayload, memory::InMemory};
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
+use tower::ServiceExt;
 
 type SlotRow = (
     i16,
@@ -771,4 +781,165 @@ async fn equivocation_only_conflict_unfreezes_to_pending(db: PgPool) {
     let bytes = fx.bundle_bytes(slot).await.unwrap();
     assert_eq!(signer_indices(&bytes), vec![0, 2, 3, 4]);
     assert_eq!(verify_stored(&fx, &db, &bytes).await, Ok(60));
+}
+
+/// Status code of `GET /v1/slots/{slot}/bundle`.
+async fn bundle_status(st: &AppState, slot: u64) -> StatusCode {
+    router(st.clone())
+        .oneshot(
+            Request::get(format!("/v1/slots/{slot}/bundle"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+        .status()
+}
+
+#[sqlx::test(migrator = "afterglow_aggregator::db::MIGRATOR")]
+async fn recorded_equivocator_excluded_after_its_rows_are_gone(db: PgPool) {
+    let fx = fixture(&db).await;
+    let slot = slot_in(10, 26);
+    fx.sign(0, slot, MSG_A).await;
+    let fake = fx.sign(0, slot, MSG_B).await;
+    fx.sign(1, slot, MSG_A).await;
+    fx.sign(3, slot, MSG_A).await;
+    worker::run_once(&fx.st).await.unwrap();
+    assert_eq!(slot_row(&db, slot).await.0, 0);
+
+    // Signer 0's fake disappears (e.g. pruned); the equivocation stays recorded.
+    sqlx::query("DELETE FROM attestations WHERE id = $1")
+        .bind(fake)
+        .execute(&db)
+        .await
+        .unwrap();
+    fx.sign(2, slot, MSG_A).await;
+    worker::run_once(&fx.st).await.unwrap();
+    // Honest 20+15+10 = 45: signer 0's 30 must not count.
+    let row = slot_row(&db, slot).await;
+    assert_eq!(row.0, 0);
+    assert_eq!(messages(&db, slot).await, vec![(MSG_A.0.to_vec(), 45, 3)]);
+}
+
+/// Finalize `slot` with signers 0,1,2,3 (75) on a local store under `dir`,
+/// returning the state that uses it.
+async fn finalize_on_local_store(
+    fx: &Fx,
+    db: &PgPool,
+    dir: &std::path::Path,
+    slot: u64,
+) -> AppState {
+    let store = blobs::from_config(&ObjectStoreConfig::Local {
+        path: dir.to_path_buf(),
+    })
+    .unwrap();
+    let st = Inner::new(
+        db.clone(),
+        config(),
+        fx.st.chain.clone(),
+        KeyCache::new(),
+        store,
+    );
+    for i in [0, 1, 2, 3] {
+        fx.sign(i, slot, MSG_A).await;
+    }
+    worker::run_once(&st).await.unwrap();
+    assert_eq!(slot_row(db, slot).await.0, 1);
+    st
+}
+
+#[sqlx::test(migrator = "afterglow_aggregator::db::MIGRATOR")]
+async fn rebuild_store_failure_stops_serving_tainted_bundle(db: PgPool) {
+    use std::os::unix::fs::PermissionsExt;
+    let fx = fixture(&db).await;
+    let slot = slot_in(10, 27);
+    let dir = tempfile::tempdir().unwrap();
+    let st = finalize_on_local_store(&fx, &db, dir.path(), slot).await;
+    let sha_before = slot_row(&db, slot).await.4;
+
+    // The store refuses writes to the slot's bundle directory.
+    let slot_dir = dir.path().join(format!("bundles/{slot:020}"));
+    std::fs::set_permissions(&slot_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+    fx.sign(3, slot, MSG_B).await;
+    let res = worker::run_once(&st).await;
+    std::fs::set_permissions(&slot_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(res.unwrap(), 1);
+    let row = slot_row(&db, slot).await;
+    assert_eq!(
+        (row.0, row.1.as_deref()),
+        (2, Some("equivocation_after_finalization"))
+    );
+    assert_eq!(row.4, sha_before);
+    assert_eq!(bundle_status(&st, slot).await, StatusCode::CONFLICT);
+
+    // Once the store works, the next pass for the slot rebuilds without signer 3.
+    fx.sign(4, slot, MSG_A).await;
+    worker::run_once(&st).await.unwrap();
+    let row = slot_row(&db, slot).await;
+    assert_eq!((row.0, row.5), (1, Some(70)));
+    assert_eq!(bundle_status(&st, slot).await, StatusCode::OK);
+}
+
+#[sqlx::test(migrator = "afterglow_aggregator::db::MIGRATOR")]
+async fn rebuild_mismatched_object_stops_serving_tainted_bundle(db: PgPool) {
+    let fx = fixture(&db).await;
+    let slot = slot_in(10, 28);
+    for i in [0, 1, 2, 3] {
+        fx.sign(i, slot, MSG_A).await;
+    }
+    worker::run_once(&fx.st).await.unwrap();
+    // Junk at the address the rebuild (signers 0,1,2; 65) will compute.
+    let want = bundle_for(&db, slot, &[0, 1, 2], 65).await.encode();
+    let sha: [u8; 32] = Sha256::digest(&want).into();
+    fx.store
+        .put(
+            &blobs::bundle_key(slot, &sha),
+            PutPayload::from_static(b"junk"),
+        )
+        .await
+        .unwrap();
+
+    fx.sign(3, slot, MSG_B).await;
+    assert_eq!(worker::run_once(&fx.st).await.unwrap(), 1);
+    let row = slot_row(&db, slot).await;
+    assert_eq!(
+        (row.0, row.1.as_deref()),
+        (2, Some("equivocation_after_finalization"))
+    );
+    assert_eq!(bundle_status(&fx.st, slot).await, StatusCode::CONFLICT);
+}
+
+#[sqlx::test(migrator = "afterglow_aggregator::db::MIGRATOR")]
+async fn conflict_after_finalization_refreezes_when_dissenter_equivocates(db: PgPool) {
+    let fx = fixture(&db).await;
+    let slot = slot_in(10, 29);
+    for i in [0, 1, 3] {
+        fx.sign(i, slot, MSG_A).await;
+    }
+    worker::run_once(&fx.st).await.unwrap();
+    let sha_before = slot_row(&db, slot).await.4;
+
+    // Signers 2 and 4 sign MSG_B: 20 of dissent.
+    fx.sign(2, slot, MSG_B).await;
+    fx.sign(4, slot, MSG_B).await;
+    worker::run_once(&fx.st).await.unwrap();
+    let row = slot_row(&db, slot).await;
+    assert_eq!(
+        (row.0, row.1.as_deref()),
+        (2, Some("conflict_after_finalization"))
+    );
+
+    // Signer 2 also signs MSG_A: it equivocates, MSG_B falls to 5.
+    fx.sign(2, slot, MSG_A).await;
+    assert_eq!(worker::run_once(&fx.st).await.unwrap(), 1);
+    let row = slot_row(&db, slot).await;
+    assert_eq!(row.0, 1);
+    assert_eq!(row.1, None);
+    assert_eq!(row.5, Some(60));
+    let bytes = fx.bundle_bytes(slot).await.unwrap();
+    assert_eq!(signer_indices(&bytes), vec![0, 1, 3]);
+    assert_eq!(verify_stored(&fx, &db, &bytes).await, Ok(60));
+    // Same honest signers as the first freeze: the same content address.
+    assert_eq!(row.4, sha_before);
+    assert_eq!(bundle_status(&fx.st, slot).await, StatusCode::OK);
 }

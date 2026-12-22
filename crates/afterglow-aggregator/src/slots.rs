@@ -86,17 +86,21 @@ pub struct Current<'a> {
 
 /// Tally votes per message. Returns tallies sorted by `signed_stake`
 /// descending (ties by message bytes ascending) and the sorted, deduplicated
-/// list of equivocating identities.
-pub fn tally(votes: &[Vote]) -> (Vec<Tally>, Vec<[u8; 32]>) {
+/// list of equivocating identities: those with two messages among `votes`
+/// plus `known_equivocators` (already recorded for the slot, whose other
+/// message may no longer be among the votes). Equivocators count nowhere.
+pub fn tally(votes: &[Vote], known_equivocators: &[[u8; 32]]) -> (Vec<Tally>, Vec<[u8; 32]>) {
     let mut msgs_by_id: BTreeMap<[u8; 32], BTreeSet<Message>> = BTreeMap::new();
     for v in votes {
         msgs_by_id.entry(v.identity).or_default().insert(v.message);
     }
-    // BTreeMap iteration yields identities ascending and unique.
     let equivocators: Vec<[u8; 32]> = msgs_by_id
         .iter()
         .filter(|(_, m)| m.len() >= 2)
         .map(|(id, _)| *id)
+        .chain(known_equivocators.iter().copied())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
         .collect();
 
     // message -> identity -> max stake
@@ -416,15 +420,30 @@ mod tests {
     #[test]
     fn equivocator_excluded_everywhere() {
         let votes = [vote(0xA, 1, 50), vote(0xA, 2, 50), vote(0xB, 1, 30)];
-        let (tallies, eq) = tally(&votes);
+        let (tallies, eq) = tally(&votes, &[]);
         assert_eq!(tallies, vec![t(1, 30)]);
         assert_eq!(eq, vec![[0xA; 32]]);
     }
 
     #[test]
+    fn known_equivocator_excluded_without_second_message() {
+        // 0xA's other message is no longer among the votes (e.g. pruned), but
+        // it is recorded as an equivocator for the slot.
+        let votes = [vote(0xA, 1, 50), vote(0xB, 1, 30), vote(0xC, 2, 5)];
+        let (tallies, eq) = tally(&votes, &[[0xA; 32]]);
+        assert_eq!(tallies, vec![t(1, 30), t(2, 5)]);
+        assert_eq!(eq, vec![[0xA; 32]]);
+        // Known and newly detected equivocators are merged, sorted, deduplicated.
+        let votes = [vote(0xB, 1, 30), vote(0xB, 2, 30), vote(0xA, 1, 50)];
+        let (tallies, eq) = tally(&votes, &[[0xC; 32], [0xB; 32]]);
+        assert_eq!(tallies, vec![t(1, 50)]);
+        assert_eq!(eq, vec![[0xB; 32], [0xC; 32]]);
+    }
+
+    #[test]
     fn zero_stake_equivocator_still_detected() {
         let votes = [vote(0xA, 1, 0), vote(0xA, 2, 0), vote(0xA, 2, 0)];
-        let (tallies, eq) = tally(&votes);
+        let (tallies, eq) = tally(&votes, &[]);
         assert!(tallies.is_empty());
         assert_eq!(eq, vec![[0xA; 32]]);
     }
@@ -432,7 +451,7 @@ mod tests {
     #[test]
     fn zero_stake_messages_dropped() {
         let votes = [vote(1, 1, 50), vote(2, 2, 0), vote(3, 2, 0)];
-        let (tallies, eq) = tally(&votes);
+        let (tallies, eq) = tally(&votes, &[]);
         assert_eq!(tallies, vec![t(1, 50)]);
         assert!(eq.is_empty());
     }
@@ -440,10 +459,10 @@ mod tests {
     #[test]
     fn rotation_counts_identity_once() {
         let votes = [vote(1, 1, 40), vote(1, 1, 40)];
-        let (tallies, _) = tally(&votes);
+        let (tallies, _) = tally(&votes, &[]);
         assert_eq!(tallies, vec![t(1, 40)]);
         let votes = [vote(1, 1, 10), vote(1, 1, 40)];
-        assert_eq!(tally(&votes).0, vec![t(1, 40)]);
+        assert_eq!(tally(&votes, &[]).0, vec![t(1, 40)]);
     }
 
     #[test]
@@ -457,7 +476,7 @@ mod tests {
             vote(2, 5, 1),
             vote(2, 4, 1),
         ];
-        let (tallies, eq) = tally(&votes);
+        let (tallies, eq) = tally(&votes, &[]);
         let order: Vec<u8> = tallies.iter().map(|x| x.message.0[0]).collect();
         assert_eq!(order, vec![1, 2, 3]);
         assert_eq!(eq, vec![[2; 32], [6; 32]]);
@@ -466,7 +485,7 @@ mod tests {
     #[test]
     fn signers_counts_distinct_identities() {
         let votes = [vote(1, 1, 5), vote(1, 1, 5), vote(2, 1, 5)];
-        let (tallies, _) = tally(&votes);
+        let (tallies, _) = tally(&votes, &[]);
         assert_eq!(tallies[0].signers, 2);
         assert_eq!(tallies[0].signed_stake, 10);
     }
@@ -475,7 +494,7 @@ mod tests {
     fn u128_no_overflow() {
         let big = u64::MAX / 2;
         let votes = [vote(1, 1, big), vote(2, 1, big), vote(3, 1, big)];
-        let (tallies, _) = tally(&votes);
+        let (tallies, _) = tally(&votes, &[]);
         assert_eq!(tallies[0].signed_stake, u64::MAX);
         assert_eq!(
             decide(&pending(), &tallies, u64::MAX, 6000, 2000),

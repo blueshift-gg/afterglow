@@ -7,6 +7,11 @@
 //! - everything else (bundled, unverified, pending or `no_stake_snapshot` slots,
 //!   rows without a `slots` row) is deleted without an archive.
 //!
+//! Rows of a slot that can still receive rows (epoch + 1 >= current epoch, the
+//! ingest window) are never pruned, so re-evaluating a slot always sees its
+//! dissent and equivocation rows. Without a known current epoch nothing is
+//! pruned.
+//!
 //! `slots`, `slot_messages` and `equivocations` are kept forever. Objects are
 //! written before the delete, so a crash in between only repeats a `put_once`
 //! of the same key, which counts as success. The delete re-checks each row's
@@ -73,6 +78,16 @@ pub async fn run_once(state: &AppState, now: DateTime<Utc>) -> anyhow::Result<Pr
     let Some(cutoff) = window.and_then(|w| now.checked_sub_signed(w)) else {
         return Ok(PruneStats::default());
     };
+    // Ingest accepts epoch E while the current epoch is at most E + 1.
+    let Some(open_from) = state
+        .chain
+        .current()
+        .and_then(|c| i64::try_from(c).ok())
+        .map(|c| c - 1)
+    else {
+        tracing::warn!("current epoch unknown; skipping prune");
+        return Ok(PruneStats::default());
+    };
     let mut stats = PruneStats::default();
     loop {
         let rows = sqlx::query(
@@ -85,12 +100,13 @@ pub async fn run_once(state: &AppState, now: DateTime<Utc>) -> anyhow::Result<Pr
              FROM attestations a
              JOIN registrations r ON r.id = a.registration_id
              LEFT JOIN slots s ON s.slot = a.slot
-             WHERE a.received_at < $1
+             WHERE a.received_at < $1 AND a.epoch < $3
              ORDER BY a.id
              LIMIT $2",
         )
         .bind(cutoff)
         .bind(CHUNK)
+        .bind(open_from)
         .fetch_all(&state.db)
         .await
         .context("selecting rows past the hot window")?;
