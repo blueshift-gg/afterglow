@@ -82,6 +82,17 @@ fn read_err(msg: String) -> GeyserPluginError {
 }
 
 impl GeyserPlugin for AfterglowPlugin {
+    /// The plugin is a `cdylib` with its own copy of the `log` statics, so
+    /// without this every log line would be discarded. Agave calls this
+    /// before `on_load`. A reload into a library that was not unmapped sees
+    /// the logger already set; that `SetLoggerError` is ignored so the reload
+    /// does not fail.
+    fn setup_logger(&self, logger: &'static dyn log::Log, level: log::LevelFilter) -> Result<()> {
+        log::set_max_level(level);
+        let _ = log::set_logger(logger);
+        Ok(())
+    }
+
     fn name(&self) -> &'static str {
         "afterglow"
     }
