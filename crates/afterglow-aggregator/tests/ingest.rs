@@ -9,6 +9,8 @@ use afterglow_aggregator::{
 use afterglow_core::api::{
     AttestationBatch, AttestationBatchResponse, AttestationWire, ErrorBody, Rejected,
 };
+use afterglow_core::crypto::AttestationSigner;
+use afterglow_core::message::Attestation;
 use axum::{
     body::Body,
     http::{Request, StatusCode},
@@ -21,6 +23,8 @@ type Row = (Vec<u8>, i64, i64, i64, i16, Vec<u8>, Vec<u8>);
 
 const EPOCH_LEN: u64 = 432_000;
 const IDENTITY: [u8; 32] = [7; 32];
+const OTHER: [u8; 32] = [6; 32];
+const GENESIS: [u8; 32] = [9; 32];
 
 fn config(max_batch: u32, burst: u32) -> Config {
     Config {
@@ -70,18 +74,24 @@ async fn setup(db: &PgPool) -> (AppState, i64) {
     (st, reg_id)
 }
 
+/// The ML-DSA key registered for `identity` (seeded by the identity bytes).
+fn key_of(identity: [u8; 32]) -> AttestationSigner {
+    AttestationSigner::from_seed(identity)
+}
+
 async fn register(db: &PgPool, st: &AppState, identity: [u8; 32]) -> i64 {
+    let pk = key_of(identity).public_key();
     let id: i64 = sqlx::query_scalar(
         "INSERT INTO registrations (identity, mldsa44_public_key, message, identity_signature, timestamp)
          VALUES ($1, $2, 'm', $3, 1) RETURNING id",
     )
     .bind(identity.to_vec())
-    .bind(vec![1u8; 1312])
+    .bind(&pk)
     .bind(vec![2u8; 64])
     .fetch_one(db)
     .await
     .unwrap();
-    st.keys.insert(identity, id, Arc::new(vec![1u8; 1312]));
+    st.keys.insert(identity, id, Arc::new(pk));
     id
 }
 
@@ -104,13 +114,36 @@ async fn snapshot(db: &PgPool, epoch: i64, stakes: &[([u8; 32], i64)]) {
     }
 }
 
+/// An item validly signed by `identity`'s registered key.
+fn item_for(identity: [u8; 32], slot: u64, tag: u8) -> AttestationWire {
+    let a = Attestation {
+        slot,
+        block_id: [tag; 32],
+        bank_hash: [tag.wrapping_add(1); 32],
+    };
+    AttestationWire::new(&a, &key_of(identity).sign(&a, &GENESIS))
+}
+
+/// An item validly signed by `IDENTITY`'s registered key.
 fn item(slot: u64, tag: u8) -> AttestationWire {
+    item_for(IDENTITY, slot, tag)
+}
+
+/// Correct length, but not a signature by anyone.
+fn junk(slot: u64, tag: u8) -> AttestationWire {
     AttestationWire {
         slot,
         block_id: [tag; 32],
         bank_hash: [tag.wrapping_add(1); 32],
         signature: vec![tag; 2420],
     }
+}
+
+async fn stats_rows(db: &PgPool) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM validator_stats")
+        .fetch_one(db)
+        .await
+        .unwrap()
 }
 
 fn slot_in(epoch: u64, off: u64) -> u64 {
@@ -230,11 +263,16 @@ async fn rate_limited_is_429(db: PgPool) {
     let st = state_with(&db, 256, 3, Some(10));
     register(&db, &st, IDENTITY).await;
     snapshot(&db, 10, &[(IDENTITY, 100)]).await;
+    // A batch only needs one token up front; it is then charged for what it stored.
     let items: Vec<_> = (0..4).map(|i| item(slot_in(10, i as u64), i)).collect();
     let (s, b) = post_batch(&st, IDENTITY, items).await;
+    assert_eq!(s, StatusCode::ACCEPTED);
+    assert_eq!(resp(&b).queued, 4);
+    // The bucket is now in debt: the next batch is refused before any work.
+    let (s, b) = post_batch(&st, IDENTITY, vec![item(slot_in(10, 9), 9)]).await;
     assert_eq!(s, StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(code(&b), "rate_limited");
-    assert_eq!(rows(&db).await, 0);
+    assert_eq!(rows(&db).await, 4);
 }
 
 #[sqlx::test(migrator = "afterglow_aggregator::db::MIGRATOR")]
@@ -284,7 +322,8 @@ async fn all_rejected_is_still_202(db: PgPool) {
 async fn unstaked_identity_rejected_when_snapshot_exists(db: PgPool) {
     let st = state_with(&db, 256, 20_000, Some(10));
     register(&db, &st, IDENTITY).await;
-    // Epoch 10 snapshotted without this identity; epoch 9 snapshotted with zero stake; 11 none.
+    // Epoch 10 snapshotted without this identity; epoch 9 snapshotted with zero stake;
+    // epoch 11 has no snapshot, so epoch 10's applies to it.
     snapshot(&db, 10, &[([1; 32], 100)]).await;
     snapshot(&db, 9, &[(IDENTITY, 0), ([1; 32], 5)]).await;
     let items = vec![
@@ -294,20 +333,46 @@ async fn unstaked_identity_rejected_when_snapshot_exists(db: PgPool) {
     ];
     let (s, b) = post_batch(&st, IDENTITY, items).await;
     assert_eq!(s, StatusCode::ACCEPTED);
+    let unstaked = |index| Rejected {
+        index,
+        reason: "unstaked".into(),
+    };
+    assert_eq!(
+        resp(&b),
+        AttestationBatchResponse {
+            queued: 0,
+            rejected: vec![unstaked(0), unstaked(1), unstaked(2)]
+        }
+    );
+    assert_eq!(rows(&db).await, 0);
+}
+
+#[sqlx::test(migrator = "afterglow_aggregator::db::MIGRATOR")]
+async fn next_epoch_items_require_stake_in_latest_snapshot(db: PgPool) {
+    let st = state_with(&db, 256, 20_000, Some(10));
+    register(&db, &st, IDENTITY).await;
+    register(&db, &st, OTHER).await;
+    // Only epoch 10 is snapshotted; OTHER is staked there, IDENTITY is not.
+    snapshot(&db, 10, &[(OTHER, 100)]).await;
+    let (s, b) = post_batch(&st, IDENTITY, vec![item(slot_in(11, 1), 1)]).await;
+    assert_eq!(s, StatusCode::ACCEPTED);
+    assert_eq!(
+        resp(&b),
+        AttestationBatchResponse {
+            queued: 0,
+            rejected: vec![Rejected {
+                index: 0,
+                reason: "unstaked".into()
+            }]
+        }
+    );
+    let (s, b) = post_batch(&st, OTHER, vec![item_for(OTHER, slot_in(11, 1), 1)]).await;
+    assert_eq!(s, StatusCode::ACCEPTED);
     assert_eq!(
         resp(&b),
         AttestationBatchResponse {
             queued: 1,
-            rejected: vec![
-                Rejected {
-                    index: 0,
-                    reason: "unstaked".into()
-                },
-                Rejected {
-                    index: 2,
-                    reason: "unstaked".into()
-                },
-            ]
+            rejected: vec![]
         }
     );
     let epoch: i64 = sqlx::query_scalar("SELECT epoch FROM attestations")
@@ -315,6 +380,109 @@ async fn unstaked_identity_rejected_when_snapshot_exists(db: PgPool) {
         .await
         .unwrap();
     assert_eq!(epoch, 11);
+}
+
+#[sqlx::test(migrator = "afterglow_aggregator::db::MIGRATOR")]
+async fn no_snapshot_at_all_is_unstaked(db: PgPool) {
+    let st = state_with(&db, 256, 20_000, Some(10));
+    register(&db, &st, IDENTITY).await;
+    let items = vec![
+        item(slot_in(9, 1), 1),
+        item(slot_in(10, 1), 2),
+        item(slot_in(11, 1), 3),
+    ];
+    let (s, b) = post_batch(&st, IDENTITY, items).await;
+    assert_eq!(s, StatusCode::ACCEPTED);
+    let r = resp(&b);
+    assert_eq!(r.queued, 0);
+    assert_eq!(r.rejected.len(), 3);
+    assert!(r.rejected.iter().all(|r| r.reason == "unstaked"), "{r:?}");
+    assert_eq!(rows(&db).await, 0);
+}
+
+#[sqlx::test(migrator = "afterglow_aggregator::db::MIGRATOR")]
+async fn junk_under_victim_identity_does_not_consume_budget(db: PgPool) {
+    let st = state_with(&db, 256, 10, Some(10));
+    register(&db, &st, IDENTITY).await;
+    snapshot(&db, 10, &[(IDENTITY, 100)]).await;
+    for round in 0..3u8 {
+        let items: Vec<_> = (0..4u8)
+            .map(|i| junk(slot_in(10, u64::from(round * 4 + i)), round * 4 + i))
+            .collect();
+        let (s, b) = post_batch(&st, IDENTITY, items).await;
+        assert_eq!(s, StatusCode::ACCEPTED, "{}", String::from_utf8_lossy(&b));
+        let r = resp(&b);
+        assert_eq!(r.queued, 0);
+        assert_eq!(
+            r.rejected,
+            (0..4)
+                .map(|index| Rejected {
+                    index,
+                    reason: "bad_signature".into()
+                })
+                .collect::<Vec<_>>()
+        );
+    }
+    assert_eq!(rows(&db).await, 0);
+    assert_eq!(stats_rows(&db).await, 0);
+
+    let items: Vec<_> = (0..4u8)
+        .map(|i| item(slot_in(10, 100 + u64::from(i)), i))
+        .collect();
+    let (s, b) = post_batch(&st, IDENTITY, items).await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{}", String::from_utf8_lossy(&b));
+    assert_eq!(
+        resp(&b),
+        AttestationBatchResponse {
+            queued: 4,
+            rejected: vec![]
+        }
+    );
+    assert_eq!(rows(&db).await, 4);
+}
+
+#[sqlx::test(migrator = "afterglow_aggregator::db::MIGRATOR")]
+async fn replay_of_stored_signature_costs_nothing(db: PgPool) {
+    let st = state_with(&db, 4, 5, Some(10));
+    register(&db, &st, IDENTITY).await;
+    snapshot(&db, 10, &[(IDENTITY, 100)]).await;
+    let items: Vec<_> = (0..4u8)
+        .map(|i| item(slot_in(10, u64::from(i)), i))
+        .collect();
+    for _ in 0..20 {
+        let (s, b) = post_batch(&st, IDENTITY, items.clone()).await;
+        assert_eq!(s, StatusCode::ACCEPTED, "{}", String::from_utf8_lossy(&b));
+        assert_eq!(
+            resp(&b),
+            AttestationBatchResponse {
+                queued: 4,
+                rejected: vec![]
+            }
+        );
+    }
+    assert_eq!(rows(&db).await, 4);
+}
+
+#[sqlx::test(migrator = "afterglow_aggregator::db::MIGRATOR")]
+async fn bad_signature_rejected_per_item(db: PgPool) {
+    let (st, _) = setup(&db).await;
+    let mut tampered = item(slot_in(10, 2), 2);
+    tampered.signature[100] ^= 0x01;
+    let items = vec![item(slot_in(10, 1), 1), tampered];
+    let (s, b) = post_batch(&st, IDENTITY, items).await;
+    assert_eq!(s, StatusCode::ACCEPTED);
+    assert_eq!(
+        resp(&b),
+        AttestationBatchResponse {
+            queued: 1,
+            rejected: vec![Rejected {
+                index: 1,
+                reason: "bad_signature".into()
+            }]
+        }
+    );
+    assert_eq!(rows(&db).await, 1);
+    assert_eq!(stats_rows(&db).await, 0);
 }
 
 #[sqlx::test(migrator = "afterglow_aggregator::db::MIGRATOR")]

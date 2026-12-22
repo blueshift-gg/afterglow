@@ -5,6 +5,7 @@ use std::sync::{Arc, RwLock};
 
 use object_store::ObjectStore;
 use sqlx::PgPool;
+use tokio::sync::Semaphore;
 
 use crate::config::Config;
 use crate::epoch::ChainView;
@@ -19,6 +20,8 @@ pub struct Inner {
     pub keys: KeyCache,
     pub store: Arc<dyn ObjectStore>,
     pub limiter: RateLimiter,
+    /// Bounds concurrent ingest verification: one permit per batch being verified.
+    pub verify_permits: Arc<Semaphore>,
 }
 
 impl Inner {
@@ -30,6 +33,7 @@ impl Inner {
         store: Arc<dyn ObjectStore>,
     ) -> AppState {
         let limiter = RateLimiter::new(config.rate_limit_per_sec, config.rate_limit_burst);
+        let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
         Arc::new(Inner {
             db,
             config,
@@ -37,6 +41,7 @@ impl Inner {
             keys,
             store,
             limiter,
+            verify_permits: Arc::new(Semaphore::new(cpus)),
         })
     }
 }

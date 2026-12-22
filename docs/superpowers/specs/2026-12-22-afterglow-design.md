@@ -230,11 +230,17 @@ rejects mismatches.
   retained under a configurable policy (default: forever). Storage sits
   behind a trait so a local filesystem backend can be used in tests and
   dev.
-- **Ingest throughput:** ML-DSA-44 verification of ~2,500+ signatures per
-  second sustained, plus bursts after outages. Verification runs on a
-  worker pool sized to cores, not on request handlers; batches are
-  acknowledged after durable enqueue, and their verification results
-  become visible in slot status afterwards.
+- **Ingest throughput** (revised during build): ML-DSA-44 verification of
+  ~2,500+ signatures per second sustained, plus bursts after outages.
+  Signatures are verified against the identity's current key on a bounded
+  blocking pool (at most one batch per CPU in flight), never on the async
+  request handlers, before the durable enqueue and the 202; items that fail
+  are rejected individually (`bad_signature`) and never stored. The worker
+  re-verifies every stored row as defense in depth, and slot status
+  reflects the results afterwards. Rate-limit tokens are charged only for
+  newly stored attestations (a batch needs one token up front), so a third
+  party sending junk or replays under a validator's identity cannot spend
+  that validator's budget.
 - **Abuse:** attestations from unregistered identities are rejected without
   verification; per-identity rate limits.
 

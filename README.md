@@ -229,9 +229,26 @@ Any endpoint can also return 500 `internal`.
 Notes:
 
 - **Attestations are acknowledged (202) only after the rows are committed.**
-  Per-item rejections are listed in `rejected` by index. Reasons include
-  `bad_signature_length`, `slot_out_of_range` and `unstaked`. Unregistered
-  identities are refused before any ML-DSA work.
+  Per-item rejections are listed in `rejected` by index, checked in this
+  order: `bad_signature_length`, `slot_out_of_range` (outside epochs
+  current−1..=current+1), `unstaked`, `bad_signature`. Unregistered
+  identities are refused before any ML-DSA work. Every remaining item is
+  verified against the identity's current registered key before it is
+  stored; an item that fails is rejected as `bad_signature`, is not stored,
+  and is not counted against anyone in `/v1/validators`. `queued` counts the
+  items that passed, including exact replays of attestations already stored.
+- **Stake check.** An item's identity must have positive stake in the stake
+  snapshot of the item's epoch or, if that epoch has no snapshot yet (for
+  example the next epoch), in the latest earlier snapshot. With no such
+  snapshot at all, the item is `unstaked`. Registration itself stays open to
+  unstaked identities.
+- **Rate limit.** Each identity has a token bucket (`rate_limit_per_sec`,
+  `rate_limit_burst`). A batch is refused with 429 `rate_limited` only when
+  the bucket holds less than one token; afterwards it is charged one token
+  per *newly stored* attestation, which may leave the bucket in debt (down to
+  `-rate_limit_burst`). Rejected items and replays of already-stored
+  attestations cost nothing, so a third party cannot spend a validator's
+  budget by sending batches under its identity.
 - **Slot status** is one of `pending`, `finalized`, `conflicting`,
   `no_stake_snapshot`. A `conflicting` slot carries a reason:
   `multiple_messages`, `conflict_after_finalization`, or
@@ -278,8 +295,6 @@ expect**.
 
 - A single aggregator instance. Registry appends are serialized with Postgres
   advisory lock `1`.
-- Rate limits apply to the *claimed* identity in a batch, so an attacker can
-  burn a validator's tokens with junk batches.
 - A key rotated in epoch E+1 is not in epoch E's registry, so its late
   attestations for E slots do not count.
 - Stake is snapshotted once per epoch and never borrowed across epochs.

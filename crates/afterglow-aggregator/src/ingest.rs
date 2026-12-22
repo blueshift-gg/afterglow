@@ -1,17 +1,30 @@
 //! `POST /v1/attestations`.
 //!
-//! Durable enqueue only: no ML-DSA work happens here. Verification is done by
-//! the workers after the rows are committed.
+//! Every item is checked against the identity's current ML-DSA key before it is
+//! durably enqueued, so a third party cannot store rows (or spend rate-limit
+//! budget) under an identity it does not hold the key for. The workers verify
+//! again after the rows are committed, as defense in depth.
 
 use std::collections::HashMap;
 use std::time::Instant;
 
 use afterglow_core::api::{AttestationBatch, AttestationBatchResponse, Rejected};
+use afterglow_core::crypto::verify_attestation;
+use afterglow_core::message::Attestation;
 use axum::{Json, body::Bytes, extract::State, http::StatusCode};
+use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 
 use crate::http::ApiError;
 use crate::state::AppState;
+
+/// An item that passed the structural checks.
+struct Survivor {
+    index: usize,
+    epoch: u64,
+    att: Attestation,
+    sig: Vec<u8>,
+}
 
 pub async fn ingest(
     State(st): State<AppState>,
@@ -46,11 +59,10 @@ pub async fn ingest(
             "aggregator has not learned the current epoch yet",
         )
     })?;
-    // n <= max_batch_items (u32), so this cannot truncate.
-    if !st
-        .limiter
-        .try_take(&batch.identity, n as u32, Instant::now())
-    {
+    // Refuse before any work if the identity's bucket is empty. The bucket is
+    // charged below only for rows actually stored, so batches that a third party
+    // sends under this identity (which fail verification) cost it nothing.
+    if !st.limiter.has_tokens(&batch.identity, Instant::now()) {
         metrics::counter!("afterglow_attestations_rejected_total", "reason" => "rate_limited")
             .increment(n as u64);
         return Err(ApiError::new(
@@ -68,7 +80,7 @@ pub async fn ingest(
             reason: reason.to_string(),
         });
     };
-    let mut survivors: Vec<(usize, u64, u64, Vec<u8>)> = Vec::new(); // (index, slot, epoch, sig)
+    let mut survivors: Vec<Survivor> = Vec::new();
     for (i, wire) in batch.attestations.iter().enumerate() {
         let Ok((att, sig)) = wire.decode() else {
             reject(i, "bad_signature_length");
@@ -83,31 +95,73 @@ pub async fn ingest(
             reject(i, "slot_out_of_range");
             continue;
         }
-        survivors.push((i, att.slot, epoch, sig));
+        survivors.push(Survivor {
+            index: i,
+            epoch,
+            att,
+            sig,
+        });
     }
 
-    // Pass 2: stake. One query for every distinct epoch in the batch.
-    // Value: the identity's stake in that epoch, if a snapshot exists.
-    let mut epochs: Vec<i64> = survivors.iter().map(|s| s.2 as i64).collect();
+    // Pass 2: stake. For each distinct epoch in the batch, the identity's stake in
+    // the latest snapshot at or before that epoch (the epoch's own snapshot if it
+    // exists). No such snapshot, or no positive stake in it, means `unstaked`.
+    let mut epochs: Vec<i64> = survivors.iter().map(|s| s.epoch as i64).collect();
     epochs.sort_unstable();
     epochs.dedup();
     let rows: Vec<(i64, Option<i64>)> = sqlx::query_as(
-        "SELECT e.epoch, s.stake FROM epochs e
-         LEFT JOIN epoch_stakes s ON s.epoch = e.epoch AND s.identity = $2
-         WHERE e.epoch = ANY($1)",
+        "SELECT u.epoch,
+                (SELECT s.stake FROM epoch_stakes s
+                 WHERE s.identity = $2
+                   AND s.epoch = (SELECT max(e.epoch) FROM epochs e WHERE e.epoch <= u.epoch))
+         FROM UNNEST($1::bigint[]) AS u(epoch)",
     )
     .bind(&epochs)
     .bind(batch.identity.to_vec())
     .fetch_all(&st.db)
     .await
     .map_err(ApiError::internal)?;
-    let snapshots: HashMap<i64, Option<i64>> = rows.into_iter().collect();
-
-    let mut accepted = Vec::with_capacity(survivors.len());
+    let staked: HashMap<i64, bool> = rows
+        .into_iter()
+        .map(|(e, stake)| (e, stake.is_some_and(|s| s > 0)))
+        .collect();
+    let mut staked_items = Vec::with_capacity(survivors.len());
     for s in survivors {
-        match snapshots.get(&(s.2 as i64)) {
-            Some(stake) if stake.unwrap_or(0) <= 0 => reject(s.0, "unstaked"),
-            _ => accepted.push(s),
+        if staked.get(&(s.epoch as i64)).copied().unwrap_or(false) {
+            staked_items.push(s);
+        } else {
+            reject(s.index, "unstaked");
+        }
+    }
+
+    // Pass 3: ML-DSA verification against the identity's current key, on the
+    // blocking pool, with at most one batch per CPU in flight.
+    let mut accepted = Vec::with_capacity(staked_items.len());
+    if !staked_items.is_empty() {
+        let permit = st
+            .verify_permits
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(ApiError::internal)?;
+        let pk = key.public_key.clone();
+        let genesis = st.config.genesis_hash;
+        let (items, ok) = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let ok: Vec<bool> = staked_items
+                .par_iter()
+                .map(|s| verify_attestation(&pk, &s.att, &genesis, &s.sig))
+                .collect();
+            (staked_items, ok)
+        })
+        .await
+        .map_err(ApiError::internal)?;
+        for (s, ok) in items.into_iter().zip(ok) {
+            if ok {
+                accepted.push(s);
+            } else {
+                reject(s.index, "bad_signature");
+            }
         }
     }
     rejected.sort_by_key(|r| r.index);
@@ -121,16 +175,15 @@ pub async fn ingest(
         let mut bank_hashes = Vec::with_capacity(accepted.len());
         let mut sigs = Vec::with_capacity(accepted.len());
         let mut sig_hashes = Vec::with_capacity(accepted.len());
-        for (i, slot, epoch, sig) in &accepted {
-            let w = &batch.attestations[*i];
-            slots.push(*slot as i64);
-            ep.push(*epoch as i64);
-            block_ids.push(w.block_id.to_vec());
-            bank_hashes.push(w.bank_hash.to_vec());
-            sig_hashes.push(Sha256::digest(sig).to_vec());
-            sigs.push(sig.clone());
+        for s in &accepted {
+            slots.push(s.att.slot as i64);
+            ep.push(s.epoch as i64);
+            block_ids.push(s.att.block_id.to_vec());
+            bank_hashes.push(s.att.bank_hash.to_vec());
+            sig_hashes.push(Sha256::digest(&s.sig).to_vec());
+            sigs.push(s.sig.clone());
         }
-        sqlx::query(
+        let stored = sqlx::query(
             "INSERT INTO attestations
                (identity, registration_id, slot, epoch, block_id, bank_hash, signature, sig_sha256)
              SELECT * FROM UNNEST($1::bytea[], $2::bigint[], $3::bigint[], $4::bigint[],
@@ -147,7 +200,10 @@ pub async fn ingest(
         .bind(&sig_hashes)
         .execute(&st.db)
         .await
-        .map_err(ApiError::internal)?;
+        .map_err(ApiError::internal)?
+        .rows_affected();
+        // Replays of already-stored signatures cost nothing.
+        st.limiter.charge(&batch.identity, stored, Instant::now());
     }
 
     metrics::counter!("afterglow_attestations_enqueued_total").increment(accepted.len() as u64);
