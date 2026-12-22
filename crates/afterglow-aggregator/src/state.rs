@@ -8,6 +8,7 @@ use sqlx::PgPool;
 
 use crate::config::Config;
 use crate::epoch::ChainView;
+use crate::ratelimit::RateLimiter;
 
 pub type AppState = Arc<Inner>;
 
@@ -17,6 +18,7 @@ pub struct Inner {
     pub chain: Arc<ChainView>,
     pub keys: KeyCache,
     pub store: Arc<dyn ObjectStore>,
+    pub limiter: RateLimiter,
 }
 
 impl Inner {
@@ -27,12 +29,14 @@ impl Inner {
         keys: KeyCache,
         store: Arc<dyn ObjectStore>,
     ) -> AppState {
+        let limiter = RateLimiter::new(config.rate_limit_per_sec, config.rate_limit_burst);
         Arc::new(Inner {
             db,
             config,
             chain,
             keys,
             store,
+            limiter,
         })
     }
 }

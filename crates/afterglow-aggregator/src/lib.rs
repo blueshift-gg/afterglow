@@ -2,6 +2,8 @@ pub mod config;
 pub mod db;
 pub mod epoch;
 pub mod http;
+pub mod ingest;
+pub mod ratelimit;
 pub mod registrations;
 pub mod registry;
 pub mod rpc;

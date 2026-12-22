@@ -87,6 +87,15 @@ pub struct AttestationBatch {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AttestationBatchResponse {
     pub queued: u32,
+    #[serde(default)]
+    pub rejected: Vec<Rejected>,
+}
+
+/// An item of a batch that was refused, by its index in the request.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Rejected {
+    pub index: u32,
+    pub reason: String,
 }
 
 /// Error body returned by every non-2xx aggregator response.
@@ -156,7 +165,21 @@ mod tests {
         assert_eq!(
             serde_json::from_value::<AttestationBatchResponse>(json!({"queued": 1, "x": 2}))
                 .unwrap(),
-            AttestationBatchResponse { queued: 1 }
+            AttestationBatchResponse {
+                queued: 1,
+                rejected: vec![]
+            }
+        );
+        assert_eq!(
+            serde_json::to_value(AttestationBatchResponse {
+                queued: 1,
+                rejected: vec![Rejected {
+                    index: 2,
+                    reason: "unstaked".into()
+                }]
+            })
+            .unwrap(),
+            json!({"queued": 1, "rejected": [{"index": 2, "reason": "unstaked"}]})
         );
         let e: ErrorBody =
             serde_json::from_value(json!({"error":"a","message":"b","extra":1})).unwrap();

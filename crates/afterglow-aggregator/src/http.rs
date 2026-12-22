@@ -1,6 +1,6 @@
 //! HTTP router and error type.
 
-use afterglow_core::api::{ErrorBody, PATH_REGISTRATIONS};
+use afterglow_core::api::{ErrorBody, PATH_ATTESTATIONS, PATH_REGISTRATIONS};
 use axum::{
     Json, Router,
     extract::DefaultBodyLimit,
@@ -9,8 +9,8 @@ use axum::{
     routing::{get, post},
 };
 
-use crate::registrations;
 use crate::state::AppState;
+use crate::{ingest, registrations};
 
 pub const BODY_LIMIT: usize = 2 * 1024 * 1024;
 
@@ -59,6 +59,7 @@ pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/healthz", get(|| async { "ok" }))
         .route(PATH_REGISTRATIONS, post(registrations::register))
+        .route(PATH_ATTESTATIONS, post(ingest::ingest))
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
         .with_state(state)
 }
