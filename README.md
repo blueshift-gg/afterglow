@@ -8,7 +8,22 @@ identity by a one-time registration signed with the identity key.
 Crates: `afterglow-core` (formats and crypto), `afterglow-plugin` (the geyser
 plugin, `cdylib`), `afterglow-cli` (the `afterglow` operator tool).
 
+## Build
+
+```
+cargo build --release -p afterglow-plugin   # target/release/libafterglow_plugin.so on Linux
+cargo build --release -p afterglow-cli      # target/release/afterglow
+```
+
+The toolchain is pinned by `rust-toolchain.toml` (rustup installs it). TLS
+uses rustls with `aws-lc-rs`, so the build compiles `aws-lc-sys`: a C
+toolchain (`cc`) is required, and `cmake` if `aws-lc-sys` falls back to its
+CMake build (unusual targets, or `AWS_LC_SYS_CMAKE_BUILDER=1`).
+
 ## Operator flow
+
+Register (steps 1-4) before enabling the plugin (step 5): see the 4xx note
+under *Requirements and behaviour*.
 
 1. Generate the ML-DSA key file and note the public key it prints:
 
@@ -17,7 +32,8 @@ plugin, `cdylib`), `afterglow-cli` (the `afterglow` operator tool).
    ```
 
 2. Build the registration message. It binds the genesis hash, your identity
-   and the ML-DSA key (by SHA-256) together:
+   and the ML-DSA key (by SHA-256) together. Get the genesis hash from the
+   target cluster with `solana genesis-hash --url <CLUSTER_RPC_URL>`:
 
    ```
    afterglow registration-message --key /etc/afterglow/afterglow.key \
@@ -65,6 +81,19 @@ plugin, `cdylib`), `afterglow-cli` (the `afterglow` operator tool).
   `rust-toolchain.toml`). It must be built with the same rustc and the same
   interface version as the validator it is loaded into. It has not yet been
   run against a live cluster.
+- **Config `identity` must equal the registered identity.** Every batch is
+  sent under the config's `identity` and checked against the key registered
+  for it; `genesis_hash` must be the same value used at registration.
+- **4xx batches are dropped, not retried.** If the aggregator answers a batch
+  with a 4xx other than 429 (for example because the identity is not
+  registered yet), that batch is discarded and logged. 429, 5xx and transport
+  errors are retried with backoff. So register before enabling the plugin.
+- **Config limits.** Optional limits are checked on load: `max_tracked_slots`
+  must be at least 64; `pair_timeout_ms`, `max_batch`, `flush_interval_ms`,
+  `max_queued_attestations` and `event_channel_capacity` must be greater
+  than 0.
+- **Logging.** Logs go through the validator's logger (prefix `afterglow`).
+  A stats summary is logged every 60 s when counters change.
 - **Key file.** A raw 32-byte seed, mode `0600`. `keygen` creates it that way
   and refuses to overwrite; the plugin and CLI refuse to load a key file with
   any group or other permission bits.
