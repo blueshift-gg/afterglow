@@ -208,8 +208,9 @@ sits next to the old one. Pruned attestations are archived under `late/` and
 The worker does not write bundles to the object store itself. When a slot is
 finalized, its bundle is written to the `bundle_outbox` table in the same
 Postgres transaction, so it is durable as soon as the slot is. A separate
-uploader task drains the outbox (oldest first, every `upload_interval_ms`
-when idle): it writes each bundle to its key and deletes the row once the
+uploader task drains the outbox (rows with the fewest failed attempts
+first, then oldest, so rows that keep failing never block newer ones; every
+`upload_interval_ms` when idle): it writes each bundle to its key and deletes the row once the
 object holds the same bytes. Until then `GET /v1/slots/{slot}/bundle` serves
 it from Postgres. If the store is unavailable, finalization continues and the
 outbox grows; watch `afterglow_bundle_outbox_rows`. A row is never deleted

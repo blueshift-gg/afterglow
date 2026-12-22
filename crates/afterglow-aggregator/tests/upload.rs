@@ -168,3 +168,33 @@ async fn run_drains_outbox_and_stops_on_shutdown(db: PgPool) {
     let obj = fx.store.get(&key).await.unwrap().bytes().await.unwrap();
     assert_eq!(fx.bundle_bytes(slot).await.unwrap(), obj.to_vec());
 }
+
+#[sqlx::test(migrator = "afterglow_aggregator::db::MIGRATOR")]
+async fn failing_rows_do_not_block_newer_rows(db: PgPool) {
+    let fx = fixture(&db).await;
+    // A full batch and more of older rows that can never be uploaded.
+    for i in 0..70i64 {
+        sqlx::query(
+            "INSERT INTO bundle_outbox (slot, sha256, bytes, created_at)
+             VALUES ($1, $2, $3, now() - interval '1 hour')",
+        )
+        .bind(1_000 + i)
+        .bind(vec![0x5Au8; 32])
+        .bind(b"not a bundle".to_vec())
+        .execute(&db)
+        .await
+        .unwrap();
+    }
+    let slot = slot_in(10, 5);
+    let sha = finalize(&fx, slot).await;
+    let bytes = fx.outbox_bytes(slot, &sha).await.unwrap();
+
+    let mut created = 0;
+    for _ in 0..3 {
+        created += upload::run_once(&fx.st).await.unwrap().created;
+    }
+    assert_eq!(created, 1);
+    assert!(fx.outbox_bytes(slot, &sha).await.is_none());
+    assert_eq!(fx.object_bytes(slot, &sha).await.unwrap(), bytes);
+    assert_eq!(fx.outbox().await.len(), 70);
+}

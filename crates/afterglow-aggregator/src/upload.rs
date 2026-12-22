@@ -14,8 +14,10 @@
 //!   retried on a later pass.
 //! - A row whose bytes do not hash to its `sha256` is never uploaded or deleted.
 //!
-//! Rows are read without locks: one aggregator instance runs one uploader. Two
-//! uploaders racing on a row are still safe, since `put_once` never overwrites.
+//! Rows are taken fewest failed attempts first, then oldest, so rows that
+//! keep failing never block newer ones. Rows are read without locks: one
+//! aggregator instance runs one uploader. Two uploaders racing on a row are
+//! still safe, since `put_once` never overwrites.
 
 use std::time::Duration;
 
@@ -82,7 +84,8 @@ pub async fn run(state: AppState, shutdown: CancellationToken) {
     }
 }
 
-/// One pass over the oldest [`BATCH`] outbox rows.
+/// One pass over [`BATCH`] outbox rows: fewest failed attempts first, then
+/// oldest.
 pub async fn run_once(state: &AppState) -> anyhow::Result<UploadStats> {
     pass(state, &CancellationToken::new()).await
 }
@@ -91,7 +94,10 @@ type OutboxRow = (i64, Vec<u8>, Vec<u8>);
 
 async fn pass(state: &AppState, shutdown: &CancellationToken) -> anyhow::Result<UploadStats> {
     let rows: Vec<OutboxRow> = sqlx::query_as(
-        "SELECT slot, sha256, bytes FROM bundle_outbox ORDER BY created_at, slot LIMIT $1",
+        // Fewest failed attempts first: rows that keep failing (a mismatch
+        // never succeeds) sink behind newer rows instead of blocking them.
+        "SELECT slot, sha256, bytes FROM bundle_outbox
+         ORDER BY attempts, created_at, slot LIMIT $1",
     )
     .bind(BATCH)
     .fetch_all(&state.db)
