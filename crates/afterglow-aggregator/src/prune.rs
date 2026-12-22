@@ -2,8 +2,8 @@
 //! `hot_window_secs`. Past that, verified signatures that nothing else keeps are
 //! archived to the object store, then every processed row is deleted:
 //!
-//! - verified, not-in-bundle rows of finalized slots: `late/{epoch}/{max_id}.bin`
-//! - verified rows of conflicting slots: `evidence/{slot}/{max_id}.bin`
+//! - verified, not-in-bundle rows of finalized slots: `late/{epoch}/{max_id}-{hash}.bin`
+//! - verified rows of conflicting slots: `evidence/{slot}/{max_id}-{hash}.bin`
 //! - everything else (bundled, unverified, pending or `no_stake_snapshot` slots,
 //!   rows without a `slots` row) is deleted without an archive.
 //!
@@ -19,6 +19,7 @@ use anyhow::{Context, anyhow};
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use object_store::path::Path;
+use sha2::{Digest, Sha256};
 use sqlx::Row;
 use tokio_util::sync::CancellationToken;
 
@@ -128,11 +129,11 @@ pub async fn run_once(state: &AppState, now: DateTime<Utc>) -> anyhow::Result<Pr
         let mut archived_late = 0;
         let mut archived_evidence = 0;
         for (epoch, (max_id, recs)) in &late {
-            put(state, format!("late/{epoch:010}/{max_id:020}.bin"), recs).await?;
+            put(state, format!("late/{epoch:010}/{max_id:020}"), recs).await?;
             archived_late += recs.len() as u64;
         }
         for (slot, (max_id, recs)) in &evidence {
-            put(state, format!("evidence/{slot:020}/{max_id:020}.bin"), recs).await?;
+            put(state, format!("evidence/{slot:020}/{max_id:020}"), recs).await?;
             archived_evidence += recs.len() as u64;
         }
 
@@ -148,12 +149,20 @@ pub async fn run_once(state: &AppState, now: DateTime<Utc>) -> anyhow::Result<Pr
     }
 }
 
-/// Write one archive object. An existing object with the key is a previous
-/// run's identical write and counts as success.
-async fn put(state: &AppState, key: String, recs: &[ArchiveRecord]) -> anyhow::Result<()> {
-    let bytes = Bytes::from(archive::encode(recs));
-    blobs::put_once(state.store.as_ref(), &Path::from(key.as_str()), bytes)
-        .await
-        .with_context(|| format!("archiving {key}"))?;
+/// Write one archive object at `{prefix}-{h}.bin`, where `h` is the first 16 hex
+/// chars of the SHA-256 of the object bytes. The key therefore identifies the
+/// content: `AlreadyExists` only ever means identical bytes are already stored
+/// (a previous run that crashed before its delete), never a different record set.
+async fn put(state: &AppState, prefix: String, recs: &[ArchiveRecord]) -> anyhow::Result<()> {
+    let bytes = archive::encode(recs);
+    let h = hex::encode(&Sha256::digest(&bytes)[..8]);
+    let key = format!("{prefix}-{h}.bin");
+    blobs::put_once(
+        state.store.as_ref(),
+        &Path::from(key.as_str()),
+        Bytes::from(bytes),
+    )
+    .await
+    .with_context(|| format!("archiving {key}"))?;
     Ok(())
 }

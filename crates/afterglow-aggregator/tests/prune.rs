@@ -80,7 +80,8 @@ async fn late_signatures_archived_then_deleted(db: PgPool) {
     assert_eq!(count(&db).await, 0);
 
     let objs = keys(&fx, "late").await;
-    assert_eq!(objs, vec![format!("late/{:010}/{:020}.bin", 10, late)]);
+    assert_eq!(objs.len(), 1);
+    assert!(objs[0].starts_with(&format!("late/{:010}/{:020}-", 10, late)));
     let recs = read(&fx, &objs[0]).await;
     assert_eq!(recs.len(), 1);
     let r = &recs[0];
@@ -143,7 +144,8 @@ async fn conflict_evidence_archived(db: PgPool) {
     );
     assert_eq!(count(&db).await, 0);
     let objs = keys(&fx, "evidence").await;
-    assert_eq!(objs, vec![format!("evidence/{slot:020}/{last:020}.bin")]);
+    assert_eq!(objs.len(), 1);
+    assert!(objs[0].starts_with(&format!("evidence/{slot:020}/{last:020}-")));
     let recs = read(&fx, &objs[0]).await;
     assert_eq!(recs.len(), 3);
     let blocks: Vec<_> = recs.iter().map(|r| r.block_id).collect();
@@ -216,7 +218,8 @@ async fn rerun_after_partial_failure_is_safe(db: PgPool) {
         .execute(&db)
         .await
         .unwrap();
-    let key = format!("late/{:010}/{:020}.bin", 10, late);
+    let key = keys(&fx, "late").await.remove(0);
+    assert!(key.starts_with(&format!("late/{:010}/{:020}-", 10, late)));
     let before = fx
         .store
         .get(&Path::from(key.as_str()))
@@ -239,4 +242,53 @@ async fn rerun_after_partial_failure_is_safe(db: PgPool) {
         .await
         .unwrap();
     assert_eq!(after, before);
+}
+
+#[sqlx::test(migrator = "afterglow_aggregator::db::MIGRATOR")]
+async fn retry_with_changed_records_writes_new_object(db: PgPool) {
+    let fx = fixture(&db).await;
+    let slot = slot_in(10, 1);
+    finalize(&fx, slot).await;
+    // Late rows: signer 2 (unverified at first), signer 4 (verified, higher id).
+    let r2 = fx.sign(2, slot, MSG_A).await;
+    let r4 = fx.sign(4, slot, MSG_A).await;
+    sqlx::query("UPDATE attestations SET state = 1, signer_index = 4 WHERE id = $1")
+        .bind(r4)
+        .execute(&db)
+        .await
+        .unwrap();
+    assert!(r2 < r4);
+    sqlx::query("CREATE TABLE saved AS SELECT * FROM attestations")
+        .execute(&db)
+        .await
+        .unwrap();
+
+    // First run archives only r4 (r2 is unverified), then "crashes" before the delete.
+    let first = prune::run_once(&fx.st, later()).await.unwrap();
+    assert_eq!(first.archived_late, 1);
+    sqlx::query("INSERT INTO attestations SELECT * FROM saved")
+        .execute(&db)
+        .await
+        .unwrap();
+    // Before the retry the lower-id row becomes verified: same max id, different set.
+    sqlx::query("UPDATE attestations SET state = 1, signer_index = 2 WHERE id = $1")
+        .bind(r2)
+        .execute(&db)
+        .await
+        .unwrap();
+
+    let stats = prune::run_once(&fx.st, later()).await.unwrap();
+    assert_eq!(stats.archived_late, 2);
+    assert_eq!(count(&db).await, 0);
+    let objs = keys(&fx, "late").await;
+    assert_eq!(objs.len(), 2);
+    let sizes: Vec<usize> = {
+        let mut v = Vec::new();
+        for o in &objs {
+            v.push(read(&fx, o).await.len());
+        }
+        v.sort();
+        v
+    };
+    assert_eq!(sizes, vec![1, 2]);
 }
