@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/afterglow-core"]
+members = ["crates/afterglow-core", "crates/afterglow-plugin"]
 resolver = "3"
 
 [workspace.package]

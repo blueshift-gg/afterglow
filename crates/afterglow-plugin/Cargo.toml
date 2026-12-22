@@ -1,0 +1,10 @@
+[package]
+name = "afterglow-plugin"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+afterglow-core = { path = "../afterglow-core" }
