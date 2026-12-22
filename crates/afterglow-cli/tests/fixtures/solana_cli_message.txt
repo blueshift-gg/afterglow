@@ -1,0 +1,5 @@
+afterglow-registration v1
+genesis: 5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d
+identity: HHqxieARKMDgm23ygyr9G3pVs9h8AP8DrJ9u8YQwq8JX
+mldsa44-sha256: 16af2f5433900cb8ef3ef4bf6fd2b42b839d413d0411d8f56f036293c0f1fdd0
+timestamp: 1766400000
