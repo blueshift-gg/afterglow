@@ -27,8 +27,10 @@ pub struct SenderConfig {
     pub backoff_min: Duration,
     /// Default 30s.
     pub backoff_max: Duration,
-    /// Default 10s.
+    /// Default 4s.
     pub request_timeout: Duration,
+    /// Default 2s.
+    pub connect_timeout: Duration,
 }
 
 impl SenderConfig {
@@ -41,7 +43,8 @@ impl SenderConfig {
             max_queued: 10_000,
             backoff_min: Duration::from_millis(250),
             backoff_max: Duration::from_secs(30),
-            request_timeout: Duration::from_secs(10),
+            request_timeout: Duration::from_secs(4),
+            connect_timeout: Duration::from_secs(2),
         }
     }
 }
@@ -60,6 +63,7 @@ struct State {
     next_seq: u64,
     stats: SenderStats,
     shutdown: bool,
+    worker_dead: bool,
 }
 
 struct Shared {
@@ -87,7 +91,7 @@ enum Outcome {
 }
 
 impl Sender {
-    pub fn spawn(cfg: SenderConfig) -> Sender {
+    pub fn spawn(cfg: SenderConfig) -> std::io::Result<Sender> {
         let shared = Arc::new(Shared {
             state: Mutex::new(State::default()),
             cv: Condvar::new(),
@@ -98,16 +102,31 @@ impl Sender {
         let handle = thread::Builder::new()
             .name("afterglow-sender".into())
             .spawn(move || {
-                run(&worker_shared, &cfg);
+                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    run(&worker_shared, &cfg)
+                }));
+                if let Err(p) = r {
+                    let msg = p
+                        .downcast_ref::<&str>()
+                        .map(|s| s.to_string())
+                        .or_else(|| p.downcast_ref::<String>().cloned())
+                        .unwrap_or_else(|| "non-string panic payload".into());
+                    log::error!("afterglow sender: worker thread panicked: {msg}");
+                }
+                worker_shared.lock().worker_dead = true;
                 let _ = done_tx.send(());
-            })
-            .expect("spawn afterglow-sender thread");
-        Sender {
+            })?;
+        Ok(Sender {
             shared,
             max_queued,
             handle: Some(handle),
             done,
-        }
+        })
+    }
+
+    /// False once the worker thread has exited (panic or client build failure).
+    pub fn is_alive(&self) -> bool {
+        !self.shared.lock().worker_dead
     }
 
     /// Enqueue an attestation. Never blocks on I/O; if the queue is full the
@@ -146,6 +165,7 @@ impl Sender {
 fn run(shared: &Shared, cfg: &SenderConfig) {
     let client = match reqwest::blocking::Client::builder()
         .timeout(cfg.request_timeout)
+        .connect_timeout(cfg.connect_timeout)
         .build()
     {
         Ok(c) => c,
@@ -160,7 +180,7 @@ fn run(shared: &Shared, cfg: &SenderConfig) {
         PATH_ATTESTATIONS
     );
     let max_batch = cfg.max_batch.max(1);
-    let mut backoff = cfg.backoff_min;
+    let mut backoff = cfg.backoff_min.min(cfg.backoff_max);
     let mut retrying = false;
 
     loop {
@@ -172,7 +192,9 @@ fn run(shared: &Shared, cfg: &SenderConfig) {
             return;
         }
         if !retrying {
-            let flush_at = Instant::now() + cfg.flush_interval;
+            let flush_at = Instant::now()
+                .checked_add(cfg.flush_interval)
+                .unwrap_or_else(|| Instant::now() + Duration::from_secs(86_400));
             while st.queue.len() < max_batch && !st.shutdown {
                 let now = Instant::now();
                 if now >= flush_at {
@@ -215,13 +237,15 @@ fn run(shared: &Shared, cfg: &SenderConfig) {
                 } else {
                     st.stats.dropped_rejected += n;
                 }
-                backoff = cfg.backoff_min;
+                backoff = cfg.backoff_min.min(cfg.backoff_max);
                 retrying = false;
             }
             Outcome::Retry => {
                 st.stats.retries += 1;
                 retrying = true;
-                let until = Instant::now() + backoff;
+                let until = Instant::now()
+                    .checked_add(backoff)
+                    .unwrap_or_else(|| Instant::now() + Duration::from_secs(86_400));
                 while !st.shutdown {
                     let now = Instant::now();
                     if now >= until {
@@ -233,7 +257,7 @@ fn run(shared: &Shared, cfg: &SenderConfig) {
                         .unwrap_or_else(|e| e.into_inner())
                         .0;
                 }
-                backoff = (backoff * 2).min(cfg.backoff_max);
+                backoff = backoff.saturating_mul(2).min(cfg.backoff_max);
                 if st.shutdown {
                     return;
                 }

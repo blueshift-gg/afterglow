@@ -14,4 +14,3 @@ serde_json.workspace = true
 
 [dev-dependencies]
 mockito.workspace = true
-serde_json.workspace = true

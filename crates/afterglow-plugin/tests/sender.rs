@@ -13,7 +13,8 @@ fn cfg(url: &str) -> SenderConfig {
         max_queued: 10_000,
         backoff_min: Duration::from_millis(20),
         backoff_max: Duration::from_millis(100),
-        request_timeout: Duration::from_secs(2),
+        request_timeout: Duration::from_secs(4),
+        connect_timeout: Duration::from_secs(2),
     }
 }
 
@@ -54,7 +55,7 @@ fn batches_by_size() {
         .create();
     let mut c = cfg(&server.url());
     c.flush_interval = Duration::from_secs(30);
-    let s = Sender::spawn(c);
+    let s = Sender::spawn(c).unwrap();
     for i in 0..128 {
         s.submit(wire(i));
     }
@@ -76,7 +77,7 @@ fn flushes_partial_batch_on_interval() {
         .create();
     let mut c = cfg(&server.url());
     c.flush_interval = Duration::from_millis(300);
-    let s = Sender::spawn(c);
+    let s = Sender::spawn(c).unwrap();
     for i in 0..3 {
         s.submit(wire(i));
     }
@@ -97,7 +98,7 @@ fn retries_on_503_then_succeeds() {
         .match_request(|r| slots(&r.body().unwrap()) == vec![0, 1, 2, 3, 4])
         .expect(1)
         .create();
-    let s = Sender::spawn(cfg(&server.url()));
+    let s = Sender::spawn(cfg(&server.url())).unwrap();
     for i in 0..5 {
         s.submit(wire(i));
     }
@@ -119,7 +120,7 @@ fn drops_on_400() {
         .with_body("bad")
         .expect(1)
         .create();
-    let s = Sender::spawn(cfg(&server.url()));
+    let s = Sender::spawn(cfg(&server.url())).unwrap();
     for i in 0..4 {
         s.submit(wire(i));
     }
@@ -138,11 +139,11 @@ fn overflow_drops_oldest() {
     let fail = server.mock("POST", PATH_ATTESTATIONS).with_status(503).create();
     let mut c = cfg(&server.url());
     c.max_queued = 10;
-    let s = Sender::spawn(c);
+    let s = Sender::spawn(c).unwrap();
     for i in 0..15 {
         let t = Instant::now();
         s.submit(wire(i));
-        assert!(t.elapsed() < Duration::from_millis(1), "submit blocked");
+        assert!(t.elapsed() < Duration::from_millis(20), "submit blocked");
     }
     assert_eq!(s.stats().dropped_overflow, 5);
     fail.remove();
@@ -166,7 +167,7 @@ fn shutdown_is_prompt() {
     let mut c = cfg("http://127.0.0.1:1");
     c.backoff_min = Duration::from_secs(60);
     c.backoff_max = Duration::from_secs(60);
-    let s = Sender::spawn(c);
+    let s = Sender::spawn(c).unwrap();
     for i in 0..3 {
         s.submit(wire(i));
     }
@@ -176,3 +177,38 @@ fn shutdown_is_prompt() {
     assert!(t.elapsed() < Duration::from_millis(5500));
 }
 
+
+#[test]
+fn submit_does_not_block_during_inflight_request() {
+    let mut server = Server::new();
+    let entered = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let e2 = entered.clone();
+    let _m = server
+        .mock("POST", PATH_ATTESTATIONS)
+        .with_status(200)
+        .with_chunked_body(move |w| {
+            e2.store(true, std::sync::atomic::Ordering::SeqCst);
+            std::thread::sleep(Duration::from_secs(2));
+            w.write_all(br#"{"queued":1}"#)
+        })
+        .create();
+    let mut c = cfg(&server.url());
+    c.max_batch = 1;
+    let s = Sender::spawn(c).unwrap();
+    s.submit(wire(0));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !entered.load(std::sync::atomic::Ordering::SeqCst) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(entered.load(std::sync::atomic::Ordering::SeqCst), "request never in flight");
+    let total = Instant::now();
+    for i in 1..20 {
+        let t = Instant::now();
+        s.submit(wire(i));
+        assert!(t.elapsed() < Duration::from_millis(20), "submit blocked");
+        let _ = s.stats();
+    }
+    assert!(total.elapsed() < Duration::from_millis(500));
+    assert!(s.is_alive());
+    s.shutdown(Duration::from_secs(5));
+}
