@@ -33,7 +33,9 @@ pub async fn run(state: AppState, shutdown: CancellationToken) {
         if shutdown.is_cancelled() {
             return;
         }
-        let pause = match run_once(&state).await {
+        let result = run_once(&state).await;
+        update_pending_gauge(&state).await;
+        let pause = match result {
             Ok(0) => Some(IDLE),
             Ok(_) => None,
             Err(e) => {
@@ -48,6 +50,23 @@ pub async fn run(state: AppState, shutdown: CancellationToken) {
             }
         }
     }
+}
+
+async fn update_pending_gauge(state: &AppState) {
+    match sqlx::query_scalar::<_, i64>("SELECT count(*) FROM attestations WHERE state = 0")
+        .fetch_one(&state.db)
+        .await
+    {
+        Ok(n) => metrics::gauge!("afterglow_pending_rows").set(n as f64),
+        Err(e) => tracing::warn!(error = %e, "counting pending rows failed"),
+    }
+}
+
+/// What a slot's processing changed, counted only after the transaction commits.
+#[derive(Default)]
+struct SlotOutcome {
+    finalized: bool,
+    conflicting: bool,
 }
 
 struct Claimed {
@@ -83,18 +102,26 @@ pub async fn run_once(state: &AppState) -> anyhow::Result<usize> {
     }
     let handled = rows.len();
     let (valid, invalid) = verify(state, rows).await?;
+    let (n_valid, n_invalid) = (valid.len() as u64, invalid.len() as u64);
     record_invalid(&mut tx, invalid).await?;
 
     let mut by_slot: BTreeMap<u64, Vec<Claimed>> = BTreeMap::new();
     for r in valid {
         by_slot.entry(r.slot).or_default().push(r);
     }
+    let (mut finalized, mut conflicting) = (0u64, 0u64);
     for (slot, rows) in by_slot {
-        process_slot(&mut tx, state, slot, &rows)
+        let o = process_slot(&mut tx, state, slot, &rows)
             .await
             .with_context(|| format!("processing slot {slot}"))?;
+        finalized += u64::from(o.finalized);
+        conflicting += u64::from(o.conflicting);
     }
     tx.commit().await?;
+    metrics::counter!("afterglow_signatures_valid_total").increment(n_valid);
+    metrics::counter!("afterglow_signatures_invalid_total").increment(n_invalid);
+    metrics::counter!("afterglow_slots_finalized_total").increment(finalized);
+    metrics::counter!("afterglow_slots_conflicting_total").increment(conflicting);
     Ok(handled)
 }
 
@@ -221,7 +248,7 @@ async fn process_slot(
     state: &AppState,
     slot: u64,
     rows: &[Claimed],
-) -> anyhow::Result<()> {
+) -> anyhow::Result<SlotOutcome> {
     let slot_i = to_i64(slot, "slot")?;
     let epoch = rows[0].epoch;
     let epoch_i = to_i64(epoch, "epoch")?;
@@ -252,7 +279,7 @@ async fn process_slot(
         if status == SlotStatus::Pending {
             set_status(tx, slot_i, SlotStatus::NoStakeSnapshot, None).await?;
         }
-        return Ok(());
+        return Ok(SlotOutcome::default());
     };
     let total = to_u64(total, "total_stake")?;
 
@@ -285,6 +312,7 @@ async fn process_slot(
     let (tallies, equivocators) = tally(&votes);
     write_tallies(tx, slot_i, &tallies, &equivocators).await?;
 
+    let mut outcome = SlotOutcome::default();
     let finalized = match decide(
         status,
         &tallies,
@@ -296,6 +324,7 @@ async fn process_slot(
         Decision::Conflict { reason } => {
             tracing::warn!(slot, reason, "slot is conflicting");
             set_status(tx, slot_i, SlotStatus::Conflicting, Some(reason)).await?;
+            outcome.conflicting = status != SlotStatus::Conflicting;
             false
         }
         Decision::Freeze { message } => {
@@ -303,25 +332,28 @@ async fn process_slot(
                 .iter()
                 .find(|t| t.message == message)
                 .ok_or_else(|| anyhow!("frozen message has no tally"))?;
-            freeze(tx, state, slot, epoch, total, t, &equivocators).await?
+            let done = freeze(tx, state, slot, epoch, total, t, &equivocators).await?;
+            outcome.finalized = done && status != SlotStatus::Finalized;
+            done
         }
     };
     if finalized && !equivocators.is_empty() {
-        check_bundle_equivocation(tx, state, slot_i, total, &equivocators).await?;
+        outcome.conflicting |=
+            check_bundle_equivocation(tx, state, slot_i, total, &equivocators).await?;
     }
-    Ok(())
+    Ok(outcome)
 }
 
 /// A bundled signer that later equivocates no longer counts toward the threshold.
 /// If the remaining (honest) bundled stake falls below it, the slot stops being
-/// served. The object itself is never touched.
+/// served (returns true). The object itself is never touched.
 async fn check_bundle_equivocation(
     tx: &mut PgConnection,
     state: &AppState,
     slot: i64,
     total: u64,
     equivocators: &[[u8; 32]],
-) -> anyhow::Result<()> {
+) -> anyhow::Result<bool> {
     let rows: Vec<(Vec<u8>, i64)> = sqlx::query_as(
         "SELECT a.identity, max(e.stake)
          FROM attestations a
@@ -359,8 +391,9 @@ async fn check_bundle_equivocation(
             Some("equivocation_after_finalization"),
         )
         .await?;
+        return Ok(true);
     }
-    Ok(())
+    Ok(false)
 }
 
 async fn set_status(

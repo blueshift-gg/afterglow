@@ -6,7 +6,8 @@ and send it to an aggregator. A validator's ML-DSA key is bound to its Solana
 identity by a one-time registration signed with the identity key.
 
 Crates: `afterglow-core` (formats and crypto), `afterglow-plugin` (the geyser
-plugin, `cdylib`), `afterglow-cli` (the `afterglow` operator tool).
+plugin, `cdylib`), `afterglow-cli` (the `afterglow` operator tool),
+`afterglow-aggregator` (the aggregator service).
 
 ## Build
 
@@ -104,8 +105,187 @@ under *Requirements and behaviour*.
   vouches for its ancestors, so consumers should not treat a missing
   attestation for a slot as a missing or invalid block.
 
+## Running the aggregator
+
+The aggregator is the `afterglow-aggregator` binary. It verifies attestations,
+tallies stake per slot, and freezes an immutable bundle in an object store once
+a slot reaches the stake threshold.
+
+```
+cargo build --release -p afterglow-aggregator
+target/release/afterglow-aggregator --config /etc/afterglow/aggregator.toml
+```
+
+Start-up order: load and validate the config; connect to Postgres and apply
+migrations; check that the RPC node's genesis hash equals `genesis_hash`
+(otherwise exit 1, naming both hashes); fetch the epoch schedule; load
+registered keys; take one stake snapshot; then serve. The process stops
+gracefully on SIGINT or SIGTERM, waiting up to 10 s for background work.
+`RUST_LOG` sets the log level (default `info`); the database URL is never
+logged.
+
+### Config reference
+
+`examples/aggregator.toml` is a commented template. Unknown keys are rejected.
+Keys without a default are required.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `listen_addr` | `0.0.0.0:8080` | HTTP listen address |
+| `database_url` | required | Postgres URL; `AFTERGLOW_DATABASE_URL` overrides it |
+| `genesis_hash` | required | base58; must equal the RPC node's `getGenesisHash` |
+| `rpc_url` | required | Solana JSON-RPC endpoint (stake and epoch data) |
+| `threshold_bps` | `6000` | stake fraction (1..=10000) needed to finalize a slot |
+| `conflict_threshold_bps` | `2000` | stake fraction on a second message that marks a slot conflicting |
+| `hot_window_secs` | `604800` | how long attestation rows stay in Postgres before archiving |
+| `workers` | `2` | verification worker loops |
+| `claim_batch` | `512` | rows a worker claims per pass |
+| `max_batch_items` | `256` | max attestations per submitted batch (at most 4096) |
+| `rate_limit_per_sec` | `50` | sustained attestations per second per identity |
+| `rate_limit_burst` | `20000` | rate limit burst size |
+| `min_rotation_interval_secs` | `600` | minimum time between key rotations of one identity |
+| `max_clock_skew_secs` | `300` | allowed registration timestamp skew into the future |
+| `stake_poll_secs` | `30` | seconds between epoch/stake polls |
+| `prune_interval_secs` | `300` | seconds between prune passes |
+| `[object_store]` | required | `kind = "local"` with `path`, or `kind = "s3"` (below) |
+
+All numeric values except the two `*_bps` fields must be greater than 0.
+
+### Postgres
+
+Any Postgres 14+ reachable by `database_url`. Migrations run at start-up.
+For development and tests, `scripts/dev-postgres.sh` runs a local server in
+`target/dev-postgres` (port 54329, trust auth):
+
+```
+scripts/dev-postgres.sh start
+export DATABASE_URL=$(scripts/dev-postgres.sh url)
+cargo test --workspace
+scripts/dev-postgres.sh stop
+```
+
+Tests that need Postgres use `DATABASE_URL`. Core, plugin and CLI tests do not.
+
+### Object store
+
+Bundles are written to `bundles/{slot:020}.bin`; pruned attestations are
+archived under `late/` and `evidence/`.
+
+```
+[object_store]
+kind = "s3"
+bucket = "afterglow-bundles"
+region = "us-east-1"
+# endpoint = "http://localhost:9000"   # optional, for S3-compatible stores
+# allow_http = false
+```
+
+S3 credentials come from the standard `AWS_*` environment variables.
+**The S3 backend must support conditional PUT (`If-None-Match`).** Bundles are
+written with `PutMode::Create` so they are never overwritten; without
+conditional PUT support the worker fails and retries. `kind = "local"` stores
+files under `path`.
+
+Archive objects under `late/` and `evidence/` are content-addressed. After a
+crash the same record can appear in more than one object, so consumers must
+dedupe by `(slot, identity, block_id, bank_hash, signature)`.
+
+### Metrics
+
+`GET /metrics` (Prometheus text format):
+
+- `afterglow_attestations_enqueued_total`
+- `afterglow_attestations_rejected_total{reason}`
+- `afterglow_signatures_valid_total`, `afterglow_signatures_invalid_total`
+- `afterglow_slots_finalized_total`, `afterglow_slots_conflicting_total`
+- `afterglow_pending_rows` (gauge: attestations waiting for a worker)
+- `afterglow_registrations_total`
+- `afterglow_stake_snapshot_epoch` (gauge: latest epoch with a stake snapshot)
+
+`/metrics` and `/healthz` are unauthenticated; do not expose them publicly.
+
+## Aggregator API
+
+Errors are `{"error": "<snake_case_code>", "message": "<text>"}`. 32-byte values
+and 64-byte signatures are base58; ML-DSA keys and signatures are padded
+standard base64; slots, epochs and stakes are JSON numbers. Response bodies may
+gain fields, so clients must ignore unknown ones; request bodies reject
+unknown fields.
+
+| Endpoint | Success | Errors (status `code`) |
+| --- | --- | --- |
+| `POST /v1/registrations` | 200 `{identity, registration_id, replaced}` | 400 `bad_json`, `bad_public_key`, `bad_registration`, `wrong_genesis`, `timestamp_in_future`; 401 `bad_identity_signature`; 409 `stale_registration`; 429 `rotation_too_soon` |
+| `POST /v1/attestations` | 202 `{queued, rejected: [{index, reason}]}` | 400 `bad_json`, `empty_batch`; 403 `unregistered`; 413 `batch_too_large`; 429 `rate_limited`; 503 `not_ready` |
+| `GET /v1/slots/{slot}` | 200 status, tallies, bundle reference | 400 `bad_slot`; 404 `unknown_slot` |
+| `GET /v1/slots/{slot}/bundle` | 200 bundle bytes (`application/octet-stream`), or JSON with `Accept: application/json` | 400 `bad_slot`; 404 `not_finalized`; 409 `conflicting` |
+| `GET /v1/finalized?from=&limit=` | 200 `{slots, next}`; `limit` 1..=1000 (default 100) | 400 `bad_from`, `bad_limit` |
+| `GET /v1/validators` | 200 current registered keys | |
+| `GET /v1/epochs/{epoch}/stakes` | 200 stake snapshot | 400 `bad_epoch`; 404 `unknown_epoch` |
+| `GET /v1/epochs/{epoch}/registry` | 200 registry entries and hash | 400 `bad_epoch`; 404 `unknown_epoch` |
+| `GET /metrics`, `GET /healthz` | 200 | |
+
+Any endpoint can also return 500 `internal`.
+
+Notes:
+
+- **Attestations are acknowledged (202) only after the rows are committed.**
+  Per-item rejections are listed in `rejected` by index. Reasons include
+  `bad_signature_length`, `slot_out_of_range` and `unstaked`. Unregistered
+  identities are refused before any ML-DSA work.
+- **Slot status** is one of `pending`, `finalized`, `conflicting`,
+  `no_stake_snapshot`. A `conflicting` slot carries a reason:
+  `multiple_messages`, `conflict_after_finalization`, or
+  `equivocation_after_finalization`. The last means a bundled signer later
+  equivocated and the honest stake left in the bundle fell below the
+  threshold.
+- **The conflict rule.** A slot is `conflicting` when a message other than the
+  leading one gathers at least `conflict_threshold_bps` of the epoch's total
+  stake (default 2000, 20%). This holds before and after finalization. A
+  smaller minority message does not block finalization; the slot is reported
+  with `disputed: true`.
+- **Bundles are immutable.** Late signatures never change a bundle.
+
+### `/v1/finalized` has gaps by design
+
+Only slots for which the plugin observed a certificate are signed, so the
+finalized list is not contiguous. A signed block vouches for its ancestors. To
+check a slot that is not listed, take the next PQ-finalized slot after it and
+walk back through its `block_id` chain (parent links) until you reach the slot.
+A missing entry does not mean a missing or invalid block.
+
+### Verifying a bundle offline
+
+Fetch the bundle, `GET /v1/epochs/{epoch}/registry` and
+`GET /v1/epochs/{epoch}/stakes`, then use
+`afterglow_core::bundle::verify_bundle`:
+
+```rust
+let bundle = Bundle::decode(&bundle_bytes)?;
+let entries: Vec<_> = registry.entries.iter().map(|e| e.to_entry()).collect();
+let stakes: HashMap<[u8; 32], u64> = stakes.stakes.iter().map(|e| (e.identity, e.stake)).collect();
+let signed = verify_bundle(&bundle, &entries, &stakes, stakes_resp.total_stake, 6000)?;
+```
+
+It checks the registry hash, every registration's identity signature, and
+every ML-DSA signature, and returns the signed stake computed from the stakes
+**you supply**; the bundle's own stake fields are ignored. Take the stake
+snapshot from a source you trust (for example your own RPC node's
+`getVoteAccounts` for that epoch). `verify_bundle` trusts the bundle's own
+`genesis_hash` and `epoch`, so **callers must check that both match what they
+expect**.
+
+### Known limits
+
+- A single aggregator instance. Registry appends are serialized with Postgres
+  advisory lock `1`.
+- Rate limits apply to the *claimed* identity in a batch, so an attacker can
+  burn a validator's tokens with junk batches.
+- A key rotated in epoch E+1 is not in epoch E's registry, so its late
+  attestations for E slots do not count.
+- Stake is snapshotted once per epoch and never borrowed across epochs.
+
 ## Development
 
 ```
-cargo test --workspace
+cargo test --workspace   # aggregator tests need DATABASE_URL (see above)
 ```

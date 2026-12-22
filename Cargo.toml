@@ -46,3 +46,5 @@ rayon = "1"
 bytes = "1"
 futures-util = "0.3"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
+metrics = "0.24"
+metrics-exporter-prometheus = { version = "0.18", default-features = false }

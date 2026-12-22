@@ -58,6 +58,18 @@ impl IntoResponse for ApiError {
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/healthz", get(|| async { "ok" }))
+        .route(
+            "/metrics",
+            get(|| async {
+                (
+                    [(
+                        axum::http::header::CONTENT_TYPE,
+                        "text/plain; version=0.0.4",
+                    )],
+                    crate::metrics::render(),
+                )
+            }),
+        )
         .route(PATH_REGISTRATIONS, post(registrations::register))
         .route(PATH_ATTESTATIONS, post(ingest::ingest))
         .route("/v1/slots/{slot}", get(read::slot_status))

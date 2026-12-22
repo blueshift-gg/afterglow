@@ -1,7 +1,9 @@
 use std::path::PathBuf;
+use std::time::Duration;
 
-use afterglow_aggregator::{config::Config, db};
+use afterglow_aggregator::{blobs, config::Config, serve};
 use clap::Parser;
+use tokio_util::sync::CancellationToken;
 
 #[derive(Parser)]
 #[command(name = "afterglow-aggregator")]
@@ -22,7 +24,37 @@ async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
     let cfg = Config::load(&args.config)?;
     cfg.validate()?;
-    let _pool = db::connect(&cfg.database_url).await?;
+    let store = blobs::from_config(&cfg.object_store)?;
+    let listener = tokio::net::TcpListener::bind(&cfg.listen_addr).await?;
+    tracing::info!(addr = %listener.local_addr()?, "listening");
+
+    let shutdown = CancellationToken::new();
+    let mut handle = serve(cfg, listener, store, shutdown.clone()).await?;
     tracing::info!("ready");
-    Ok(())
+
+    tokio::select! {
+        _ = wait_for_signal() => {}
+        r = &mut handle => {
+            // The server stopped by itself.
+            return r?;
+        }
+    }
+    tracing::info!("shutting down");
+    shutdown.cancel();
+    match tokio::time::timeout(Duration::from_secs(10), handle).await {
+        Ok(r) => r?,
+        Err(_) => {
+            tracing::warn!("shutdown timed out after 10s");
+            Ok(())
+        }
+    }
+}
+
+async fn wait_for_signal() {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut term = signal(SignalKind::terminate()).expect("install SIGTERM handler");
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        _ = term.recv() => {}
+    }
 }

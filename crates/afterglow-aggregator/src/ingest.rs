@@ -31,6 +31,8 @@ pub async fn ingest(
         ));
     }
     let key = st.keys.current(&batch.identity).ok_or_else(|| {
+        metrics::counter!("afterglow_attestations_rejected_total", "reason" => "unregistered")
+            .increment(n as u64);
         ApiError::new(
             StatusCode::FORBIDDEN,
             "unregistered",
@@ -49,6 +51,8 @@ pub async fn ingest(
         .limiter
         .try_take(&batch.identity, n as u32, Instant::now())
     {
+        metrics::counter!("afterglow_attestations_rejected_total", "reason" => "rate_limited")
+            .increment(n as u64);
         return Err(ApiError::new(
             StatusCode::TOO_MANY_REQUESTS,
             "rate_limited",
@@ -146,6 +150,11 @@ pub async fn ingest(
         .map_err(ApiError::internal)?;
     }
 
+    metrics::counter!("afterglow_attestations_enqueued_total").increment(accepted.len() as u64);
+    for r in &rejected {
+        metrics::counter!("afterglow_attestations_rejected_total", "reason" => r.reason.clone())
+            .increment(1);
+    }
     Ok((
         StatusCode::ACCEPTED,
         Json(AttestationBatchResponse {

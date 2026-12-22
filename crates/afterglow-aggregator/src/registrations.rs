@@ -140,6 +140,7 @@ pub async fn register(
         }
     }
     tx.commit().await.map_err(ApiError::internal)?;
+    metrics::counter!("afterglow_registrations_total").increment(1);
 
     st.keys
         .insert(reg.identity, id, Arc::new(reg.mldsa44_public_key));

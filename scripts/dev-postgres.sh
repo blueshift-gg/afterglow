@@ -8,7 +8,7 @@
 #
 # Data lives in target/dev-postgres, port 54329, trust auth, user "afterglow".
 # Uses initdb/pg_ctl from PATH, else /opt/homebrew/opt/postgresql@15/bin.
-# TODO(docs): mention this script in the README once the aggregator is documented.
+# See README.md, "Running the aggregator" > "Postgres".
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

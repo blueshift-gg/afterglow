@@ -24,6 +24,7 @@ pub async fn snapshot_current(
         .fetch_one(db)
         .await?;
     if exists {
+        metrics::gauge!("afterglow_stake_snapshot_epoch").set(epoch as f64);
         return Ok(None);
     }
     let (stakes, total) = rpc.get_stakes_by_identity().await?;
@@ -91,6 +92,7 @@ pub async fn snapshot_current(
         registry::append(&mut tx, genesis, epoch, reg_id, stake).await?;
     }
     tx.commit().await?;
+    metrics::gauge!("afterglow_stake_snapshot_epoch").set(epoch as f64);
     Ok(Some(epoch))
 }
 
