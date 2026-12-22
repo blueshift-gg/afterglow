@@ -121,6 +121,16 @@ fn config_rejects_unknown_field() {
 }
 
 #[test]
+fn config_accepts_agave_name_field() {
+    let f = fixture("http://127.0.0.1:1", |c| {
+        c["name"] = json!("afterglow");
+    });
+    let mut p = AfterglowPlugin::default();
+    p.on_load(f.config_path.to_str().unwrap(), false).unwrap();
+    p.on_unload();
+}
+
+#[test]
 fn config_missing_key_file_errors() {
     let f = fixture("http://127.0.0.1:1", |c| {
         c["key_file"] = json!("/nonexistent/afterglow.key");

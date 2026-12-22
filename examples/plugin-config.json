@@ -1,5 +1,6 @@
 {
   "libpath": "/opt/afterglow/libafterglow_plugin.so",
+  "name": "afterglow",
   "aggregator_url": "https://aggregator.example.com",
   "key_file": "/etc/afterglow/afterglow.key",
   "genesis_hash": "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d",

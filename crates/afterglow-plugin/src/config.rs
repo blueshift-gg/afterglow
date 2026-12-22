@@ -14,6 +14,9 @@ pub const DEFAULT_EVENT_CHANNEL_CAPACITY: usize = 16_384;
 pub struct PluginConfig {
     /// Required by the validator's plugin loader; unused by the plugin itself.
     pub libpath: String,
+    /// Optional plugin name read by Agave's plugin host; unused by the plugin.
+    #[serde(default)]
+    pub name: Option<String>,
     pub aggregator_url: String,
     pub key_file: PathBuf,
     /// base58
