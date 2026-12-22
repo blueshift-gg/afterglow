@@ -25,6 +25,7 @@ pub fn handle() -> &'static PrometheusHandle {
         }
         metrics::gauge!("afterglow_pending_rows").set(0.0);
         metrics::gauge!("afterglow_bundle_outbox_rows").set(0.0);
+        metrics::gauge!("afterglow_bundle_outbox_failing_rows").set(0.0);
         for result in ["created", "already_present", "error", "mismatch"] {
             metrics::counter!("afterglow_bundle_uploads_total", "result" => result).increment(0);
         }

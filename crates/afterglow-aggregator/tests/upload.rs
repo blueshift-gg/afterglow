@@ -105,8 +105,20 @@ async fn store_failure_keeps_row_until_a_later_pass(db: PgPool) {
     assert!(err.contains("injected put failure"), "{err}");
     assert!(fx.object_bytes(slot, &sha).await.is_none());
     assert_eq!(get_bundle(&fx, slot).await.2, bytes);
+    // Backoff: upload_interval_ms (500) * 2^1 = 1 s.
+    let due = fx.outbox_due_in_secs().await[0];
+    assert!((0.5..=1.0).contains(&due), "{due}");
 
+    // Not retried before its next_attempt_at, even with a working store.
     fx.flaky.fail_puts(false);
+    assert_eq!(
+        upload::run_once(&fx.st).await.unwrap(),
+        upload::UploadStats::default()
+    );
+    assert_eq!(fx.outbox().await[0].2, 1);
+
+    // Retried once due.
+    fx.make_outbox_due().await;
     assert_eq!(upload::run_once(&fx.st).await.unwrap().created, 1);
     assert!(fx.outbox().await.is_empty());
     assert_eq!(fx.object_bytes(slot, &sha).await.unwrap(), bytes);
@@ -138,6 +150,7 @@ async fn row_whose_bytes_do_not_match_its_sha_is_never_uploaded(db: PgPool) {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].2, attempt);
         assert!(rows[0].3.is_some());
+        fx.make_outbox_due().await;
     }
     assert!(fx.object_bytes(slot, &sha).await.is_none());
     assert_eq!(fx.store.list(None).count().await, 0);
@@ -197,4 +210,39 @@ async fn failing_rows_do_not_block_newer_rows(db: PgPool) {
     assert!(fx.outbox_bytes(slot, &sha).await.is_none());
     assert_eq!(fx.object_bytes(slot, &sha).await.unwrap(), bytes);
     assert_eq!(fx.outbox().await.len(), 70);
+}
+
+#[sqlx::test(migrator = "afterglow_aggregator::db::MIGRATOR")]
+async fn backoff_is_capped_at_five_minutes(db: PgPool) {
+    let fx = fixture(&db).await;
+    let slot = slot_in(10, 6);
+    finalize(&fx, slot).await;
+    sqlx::query("UPDATE bundle_outbox SET attempts = 40")
+        .execute(&db)
+        .await
+        .unwrap();
+    fx.flaky.fail_puts(true);
+    assert_eq!(upload::run_once(&fx.st).await.unwrap().error, 1);
+    assert_eq!(fx.outbox().await[0].2, 41);
+    let due = fx.outbox_due_in_secs().await[0];
+    assert!((299.0..=300.0).contains(&due), "{due}");
+}
+
+#[sqlx::test(migrator = "afterglow_aggregator::db::MIGRATOR")]
+async fn shutdown_abandons_a_hung_put(db: PgPool) {
+    let fx = fixture(&db).await;
+    let slot = slot_in(10, 7);
+    let sha = finalize(&fx, slot).await;
+    fx.flaky.hang_puts(true);
+    let token = CancellationToken::new();
+    let handle = tokio::spawn(upload::run(fx.st.clone(), token.clone()));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    token.cancel();
+    tokio::time::timeout(Duration::from_secs(2), handle)
+        .await
+        .expect("uploader stops despite a hung put")
+        .unwrap();
+    // The row is kept for the next start; nothing was written.
+    assert_eq!(fx.outbox().await.len(), 1);
+    assert!(fx.object_bytes(slot, &sha).await.is_none());
 }

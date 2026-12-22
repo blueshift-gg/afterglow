@@ -400,3 +400,22 @@ async fn unknown_epoch_404(db: PgPool) {
     )
     .await;
 }
+
+#[sqlx::test(migrator = "afterglow_aggregator::db::MIGRATOR")]
+async fn bundle_outbox_row_not_matching_sha_is_500(db: PgPool) {
+    let fx = fixture(&db).await;
+    let slot = slot_in(10, 1);
+    finalize(&fx, slot).await;
+    sqlx::query("UPDATE bundle_outbox SET bytes = 'junk' WHERE slot = $1")
+        .bind(slot as i64)
+        .execute(&db)
+        .await
+        .unwrap();
+    expect_err(
+        &fx,
+        &format!("/v1/slots/{slot}/bundle"),
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "internal",
+    )
+    .await;
+}

@@ -948,6 +948,7 @@ async fn rebuild_with_failing_store_serves_rebuilt_bundle(db: PgPool) {
     assert_eq!(failed.error, 2);
     assert_eq!(fx.outbox().await.len(), 2);
     fx.flaky.fail_puts(false);
+    fx.make_outbox_due().await;
     let ok = upload::run_once(&fx.st).await.unwrap();
     assert_eq!(ok.created, 2);
     assert!(fx.outbox().await.is_empty());

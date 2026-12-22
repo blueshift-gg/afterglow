@@ -304,10 +304,15 @@ rotates the token.
   written to a `bundle_outbox` table in the worker's transaction, so it is
   durable in Postgres with the slot, and an uploader task writes it to its
   key asynchronously and then deletes the row. Until uploaded it is served
-  from Postgres. If the store is unavailable, finalization continues and the
-  outbox grows (watched via `afterglow_bundle_outbox_rows`); a row whose key
-  already holds different bytes is kept and served from Postgres, never
-  overwritten. After the hot window,
+  from Postgres. A failed upload backs off per row
+  (`upload_interval_ms * 2^attempts`, at most 5 minutes), and rows with
+  fewer failures are uploaded first. If the store is unavailable,
+  finalization continues and the outbox grows: a bundle is ~2,420 bytes per
+  signer (~2.4 MB with ~1,000 signers), so at ~2.5 slots per second ~6 MB/s,
+  ~20 GB per hour of outage; Postgres disk is sized for that and
+  `afterglow_bundle_outbox_rows` / `afterglow_bundle_outbox_failing_rows`
+  are alerted on. A row whose key already holds different bytes is kept and
+  served from Postgres, never overwritten. After the hot window,
   raw signature rows are deleted (revised 2026-12-23: the hot window must
   cover the three epochs a slot accepts attestations, plus a day, and rows
   of a slot still accepting attestations are never pruned); bundles and late-signature objects are

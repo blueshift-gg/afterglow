@@ -175,7 +175,7 @@ Keys without a default are required.
 | `max_clock_skew_secs` | `300` | allowed registration timestamp skew into the future |
 | `stake_poll_secs` | `30` | seconds between epoch/stake polls |
 | `prune_interval_secs` | `300` | seconds between prune passes |
-| `upload_interval_ms` | `500` | milliseconds the bundle uploader waits between passes once the outbox is drained (or its last pass uploaded nothing) |
+| `upload_interval_ms` | `500` | the uploader sleeps `upload_interval_ms` after a pass that found fewer than 64 due rows or removed none; also the base of the per-row retry backoff (`upload_interval_ms * 2^attempts`, at most 5 minutes) |
 | `db_max_connections` | `16` | Postgres connection pool size |
 | `[object_store]` | required | `kind = "local"` with `path`, or `kind = "s3"` (below) |
 
@@ -208,14 +208,22 @@ sits next to the old one. Pruned attestations are archived under `late/` and
 The worker does not write bundles to the object store itself. When a slot is
 finalized, its bundle is written to the `bundle_outbox` table in the same
 Postgres transaction, so it is durable as soon as the slot is. A separate
-uploader task drains the outbox (rows with the fewest failed attempts
-first, then oldest, so rows that keep failing never block newer ones; every
-`upload_interval_ms` when idle): it writes each bundle to its key and deletes the row once the
-object holds the same bytes. Until then `GET /v1/slots/{slot}/bundle` serves
-it from Postgres. If the store is unavailable, finalization continues and the
-outbox grows; watch `afterglow_bundle_outbox_rows`. A row is never deleted
-while a different object sits at its content address; it keeps being served
-from Postgres and its `last_error` says why.
+uploader task drains the outbox, rows with the fewest failed attempts first,
+then oldest, so rows that keep failing never block newer ones. It writes each
+bundle to its key and deletes the row once the object holds the same bytes.
+Until then `GET /v1/slots/{slot}/bundle` serves it from Postgres. A failed
+upload is retried after `upload_interval_ms * 2^attempts` (at most 5
+minutes). On shutdown an upload in flight is abandoned; the row stays and is
+retried on the next start. A row is never deleted while a different object
+sits at its content address; it keeps being served from Postgres and its
+`last_error` says why.
+
+If the store is unavailable, finalization continues and the outbox grows.
+**Size Postgres disk for store outages.** A bundle holds ~2,420 bytes per
+signer (~2.4 MB with ~1,000 signers); at ~2.5 finalized slots per second that
+is ~6 MB/s, or ~20 GB per hour of store outage. Alert on
+`afterglow_bundle_outbox_rows` (growing) and
+`afterglow_bundle_outbox_failing_rows` (non-zero for long).
 
 ```
 [object_store]
@@ -250,6 +258,7 @@ dedupe by `(slot, identity, block_id, bank_hash, signature)`.
 - `afterglow_slots_finalized_total`, `afterglow_slots_conflicting_total`
 - `afterglow_pending_rows` (gauge: attestations waiting for a worker, refreshed every 10 s)
 - `afterglow_bundle_outbox_rows` (gauge: bundles not yet uploaded to the object store, refreshed every uploader pass)
+- `afterglow_bundle_outbox_failing_rows` (gauge: outbox rows with at least one failed upload)
 - `afterglow_bundle_uploads_total{result}` (`created`, `already_present`, `error`, `mismatch`)
 - `afterglow_registrations_total`
 - `afterglow_stake_snapshot_epoch` (gauge: latest epoch with a stake snapshot)
@@ -358,8 +367,11 @@ Notes:
   is therefore served with `Cache-Control: no-cache` and an `ETag` equal to
   the bundle's SHA-256 (also `bundle.sha256` in `GET /v1/slots/{slot}`).
   Every bundle ever served is uploaded to the object store at
-  `bundles/{slot:020}/{sha256}.bin` and stays there; consumers that need a
-  stable reference should record the SHA-256.
+  `bundles/{slot:020}/{sha256}.bin` and stays there, except one whose
+  content address already holds different bytes: that bundle is kept and
+  served from Postgres (its outbox row's `last_error` says why) until an
+  operator resolves it. Consumers that need a stable reference should record
+  the SHA-256.
 
 ### `/v1/finalized` has gaps by design
 

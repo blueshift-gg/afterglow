@@ -65,11 +65,13 @@ pub struct Signer5 {
 }
 
 /// An object store that delegates to an [`InMemory`] store but fails every
-/// write while `fail_puts` is set. Reads, lists and deletes always work.
+/// write while `fail_puts` is set, and never completes a write while
+/// `hang_puts` is set. Reads, lists and deletes always work.
 #[derive(Debug)]
 pub struct FlakyStore {
     pub inner: Arc<InMemory>,
     fail_puts: AtomicBool,
+    hang_puts: AtomicBool,
 }
 
 impl FlakyStore {
@@ -77,14 +79,22 @@ impl FlakyStore {
         FlakyStore {
             inner,
             fail_puts: AtomicBool::new(false),
+            hang_puts: AtomicBool::new(false),
         }
+    }
+
+    pub fn hang_puts(&self, hang: bool) {
+        self.hang_puts.store(hang, Ordering::SeqCst);
     }
 
     pub fn fail_puts(&self, fail: bool) {
         self.fail_puts.store(fail, Ordering::SeqCst);
     }
 
-    fn check(&self, location: &Path) -> object_store::Result<()> {
+    async fn check(&self, location: &Path) -> object_store::Result<()> {
+        if self.hang_puts.load(Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
         if self.fail_puts.load(Ordering::SeqCst) {
             return Err(object_store::Error::Generic {
                 store: "flaky",
@@ -109,7 +119,7 @@ impl ObjectStore for FlakyStore {
         payload: PutPayload,
         opts: PutOptions,
     ) -> object_store::Result<PutResult> {
-        self.check(location)?;
+        self.check(location).await?;
         self.inner.put_opts(location, payload, opts).await
     }
 
@@ -118,7 +128,7 @@ impl ObjectStore for FlakyStore {
         location: &Path,
         opts: PutMultipartOptions,
     ) -> object_store::Result<Box<dyn MultipartUpload>> {
-        self.check(location)?;
+        self.check(location).await?;
         self.inner.put_multipart_opts(location, opts).await
     }
 
@@ -154,7 +164,7 @@ impl ObjectStore for FlakyStore {
         to: &Path,
         options: CopyOptions,
     ) -> object_store::Result<()> {
-        self.check(to)?;
+        self.check(to).await?;
         self.inner.copy_opts(from, to, options).await
     }
 }
@@ -372,6 +382,25 @@ impl Fx {
     pub async fn outbox(&self) -> Vec<(i64, Vec<u8>, i32, Option<String>)> {
         sqlx::query_as(
             "SELECT slot, sha256, attempts, last_error FROM bundle_outbox ORDER BY slot, sha256",
+        )
+        .fetch_all(&self.st.db)
+        .await
+        .unwrap()
+    }
+
+    /// Make every outbox row due for upload now, skipping its backoff.
+    pub async fn make_outbox_due(&self) {
+        sqlx::query("UPDATE bundle_outbox SET next_attempt_at = now() - interval '1 second'")
+            .execute(&self.st.db)
+            .await
+            .unwrap();
+    }
+
+    /// Seconds until each outbox row is next due, ordered like [`Fx::outbox`].
+    pub async fn outbox_due_in_secs(&self) -> Vec<f64> {
+        sqlx::query_scalar(
+            "SELECT extract(epoch FROM next_attempt_at - now())::float8 FROM bundle_outbox
+             ORDER BY slot, sha256",
         )
         .fetch_all(&self.st.db)
         .await

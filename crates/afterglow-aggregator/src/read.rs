@@ -18,6 +18,7 @@ use axum::{
 };
 use bytes::Bytes;
 use object_store::ObjectStoreExt;
+use sha2::{Digest, Sha256};
 
 use crate::blobs::bundle_key;
 use crate::http::ApiError;
@@ -252,7 +253,13 @@ pub async fn bundle(
             .await
             .map_err(ApiError::internal)?;
     let bytes = match queued {
-        Some(b) => Bytes::from(b),
+        Some(b) if Sha256::digest(&b).as_slice() == sha => Bytes::from(b),
+        Some(_) => {
+            // Logged by ApiError::internal.
+            return Err(ApiError::internal(format!(
+                "outbox bundle for slot {slot} does not match its bundle_sha256"
+            )));
+        }
         None => state
             .store
             .get(&bundle_key(slot, &sha))

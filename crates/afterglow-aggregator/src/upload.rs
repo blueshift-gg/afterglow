@@ -12,6 +12,9 @@
 //!   kept (and keeps being served) with `last_error` set.
 //! - Store error: the row is kept with `attempts` and `last_error` updated and
 //!   retried on a later pass.
+//! - Every failure backs the row off: it is not retried before
+//!   `next_attempt_at`, `upload_interval_ms * 2^attempts` later (at most five
+//!   minutes).
 //! - A row whose bytes do not hash to its `sha256` is never uploaded or deleted.
 //!
 //! Rows are taken fewest failed attempts first, then oldest, so rows that
@@ -32,6 +35,8 @@ use crate::state::AppState;
 /// Rows per pass.
 const BATCH: i64 = 64;
 const MISMATCH: &str = "different object at content address";
+/// Longest wait before a failed row is retried: five minutes.
+const MAX_BACKOFF_MS: f64 = 300_000.0;
 
 /// What one pass did, one count per row it found.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -48,10 +53,6 @@ pub struct UploadStats {
 }
 
 impl UploadStats {
-    fn rows(&self) -> u64 {
-        self.created + self.already_present + self.mismatch + self.error
-    }
-
     fn removed(&self) -> u64 {
         self.created + self.already_present
     }
@@ -59,7 +60,8 @@ impl UploadStats {
 
 /// Upload until `shutdown` is cancelled. After a full pass that removed rows
 /// the next starts at once; otherwise it waits `upload_interval_ms`. A put in
-/// flight when `shutdown` fires is finished, then the task stops.
+/// flight when `shutdown` fires is abandoned: its row stays in the outbox and
+/// the object is content-addressed, so the next start simply retries it.
 pub async fn run(state: AppState, shutdown: CancellationToken) {
     let idle = Duration::from_millis(state.config.upload_interval_ms.max(1));
     loop {
@@ -69,7 +71,7 @@ pub async fn run(state: AppState, shutdown: CancellationToken) {
         let more = match pass(&state, &shutdown).await {
             // A full pass of only failures sleeps too, so a failing store is
             // not retried in a tight loop.
-            Ok(s) => s.rows() == BATCH as u64 && s.removed() > 0,
+            Ok((found, s)) => found == BATCH as usize && s.removed() > 0,
             Err(e) => {
                 tracing::error!(error = %format!("{e:#}"), "bundle upload failed");
                 false
@@ -84,31 +86,48 @@ pub async fn run(state: AppState, shutdown: CancellationToken) {
     }
 }
 
-/// One pass over [`BATCH`] outbox rows: fewest failed attempts first, then
-/// oldest.
+/// One pass over up to [`BATCH`] due outbox rows (`next_attempt_at <= now()`):
+/// fewest failed attempts first, then oldest.
 pub async fn run_once(state: &AppState) -> anyhow::Result<UploadStats> {
-    pass(state, &CancellationToken::new()).await
+    Ok(pass(state, &CancellationToken::new()).await?.1)
 }
 
-type OutboxRow = (i64, Vec<u8>, Vec<u8>);
-
-async fn pass(state: &AppState, shutdown: &CancellationToken) -> anyhow::Result<UploadStats> {
-    let rows: Vec<OutboxRow> = sqlx::query_as(
+/// Returns how many due rows were selected, and what happened to them.
+async fn pass(
+    state: &AppState,
+    shutdown: &CancellationToken,
+) -> anyhow::Result<(usize, UploadStats)> {
+    // Keys only: each row's bytes are loaded just before it is uploaded, so a
+    // pass holds one bundle in memory at a time.
+    let keys: Vec<(i64, Vec<u8>)> = sqlx::query_as(
         // Fewest failed attempts first: rows that keep failing (a mismatch
         // never succeeds) sink behind newer rows instead of blocking them.
-        "SELECT slot, sha256, bytes FROM bundle_outbox
+        "SELECT slot, sha256 FROM bundle_outbox WHERE next_attempt_at <= now()
          ORDER BY attempts, created_at, slot LIMIT $1",
     )
     .bind(BATCH)
     .fetch_all(&state.db)
     .await
     .context("selecting outbox rows")?;
+    let found = keys.len();
     let mut stats = UploadStats::default();
-    for (slot, sha, bytes) in rows {
-        if shutdown.is_cancelled() {
-            break;
-        }
-        let result = upload_row(state, slot, &sha, bytes).await?;
+    for (slot, sha) in keys {
+        let bytes: Option<Vec<u8>> =
+            sqlx::query_scalar("SELECT bytes FROM bundle_outbox WHERE slot = $1 AND sha256 = $2")
+                .bind(slot)
+                .bind(&sha)
+                .fetch_optional(&state.db)
+                .await
+                .context("loading outbox row")?;
+        let Some(bytes) = bytes else {
+            continue; // removed since the select
+        };
+        let result = tokio::select! {
+            // Abandoning the put is safe: the row is kept and the key is the
+            // content address, so a retry writes the same object.
+            _ = shutdown.cancelled() => break,
+            r = upload_row(state, slot, &sha, bytes) => r?,
+        };
         let counter = match result {
             Outcome::Created => {
                 stats.created += 1;
@@ -129,8 +148,8 @@ async fn pass(state: &AppState, shutdown: &CancellationToken) -> anyhow::Result<
         };
         metrics::counter!("afterglow_bundle_uploads_total", "result" => counter).increment(1);
     }
-    update_gauge(state).await;
-    Ok(stats)
+    update_gauges(state).await;
+    Ok((found, stats))
 }
 
 enum Outcome {
@@ -200,26 +219,38 @@ async fn delete_row(state: &AppState, slot: i64, sha: &[u8]) -> anyhow::Result<(
     Ok(())
 }
 
+/// Count a failed attempt and back off: the row is next due after
+/// `upload_interval_ms * 2^attempts` (attempts after this one), at most
+/// [`MAX_BACKOFF_MS`].
 async fn record_failure(state: &AppState, slot: i64, sha: &[u8], err: &str) -> anyhow::Result<()> {
     sqlx::query(
-        "UPDATE bundle_outbox SET attempts = attempts + 1, last_error = $3
+        "UPDATE bundle_outbox SET attempts = attempts + 1, last_error = $3,
+                next_attempt_at = now() + least($4::float8 * power(2::float8, attempts + 1),
+                                                $5::float8) * interval '1 millisecond'
          WHERE slot = $1 AND sha256 = $2",
     )
     .bind(slot)
     .bind(sha)
     .bind(err)
+    .bind(state.config.upload_interval_ms as f64)
+    .bind(MAX_BACKOFF_MS)
     .execute(&state.db)
     .await
     .context("recording outbox upload failure")?;
     Ok(())
 }
 
-async fn update_gauge(state: &AppState) {
-    match sqlx::query_scalar::<_, i64>("SELECT count(*) FROM bundle_outbox")
-        .fetch_one(&state.db)
-        .await
+async fn update_gauges(state: &AppState) {
+    match sqlx::query_as::<_, (i64, i64)>(
+        "SELECT count(*), count(*) FILTER (WHERE attempts > 0) FROM bundle_outbox",
+    )
+    .fetch_one(&state.db)
+    .await
     {
-        Ok(n) => metrics::gauge!("afterglow_bundle_outbox_rows").set(n as f64),
+        Ok((rows, failing)) => {
+            metrics::gauge!("afterglow_bundle_outbox_rows").set(rows as f64);
+            metrics::gauge!("afterglow_bundle_outbox_failing_rows").set(failing as f64);
+        }
         Err(e) => tracing::warn!(error = %e, "counting outbox rows failed"),
     }
 }
