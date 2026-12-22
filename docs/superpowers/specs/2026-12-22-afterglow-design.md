@@ -153,8 +153,9 @@ rejects mismatches.
 
 1. Operator runs `afterglow-cli keygen` → key file + ML-DSA public key.
 2. `afterglow-cli registration-message` prints a message binding
-   (genesis_hash, validator identity pubkey, ML-DSA public key, a
-   timestamp).
+   (genesis_hash, validator identity pubkey, ML-DSA public key, the
+   SHA-256 of the API token, a timestamp). The message is v2; its
+   `api-token-sha256:` line carries that hash.
 3. Operator signs it with the identity key using Solana's off-chain message
    signing (`solana sign-offchain-message`), so the identity key never
    touches Afterglow code.
@@ -162,6 +163,16 @@ rejects mismatches.
    aggregator verifies and stores it. A newer registration for the same
    identity replaces the old key (key rotation); attestations are checked
    against the key that was registered when they were received.
+
+The API token is `SHA-256("afterglow-api-token" || 0x01 || seed)` of the
+ML-DSA key-file seed. The plugin sends it as `Authorization: Bearer <hex>` on
+ingest; the aggregator stores only its SHA-256. The hash sits inside the
+identity-signed message because the registration request is public through
+the registry API: a token issued by the endpoint (or taken from an unsigned
+field) could be claimed by anyone replaying that request. Binding the hash
+under the identity signature means only the identity holder can set it.
+Deriving it from the seed adds no new secret to manage, and rotating the key
+rotates the token.
 
 ### Aggregator behavior
 
@@ -177,6 +188,20 @@ rejects mismatches.
   - `GET /v1/slots/{slot}/bundle`: the frozen bundle (binary, or JSON via
     `Accept`).
   - `GET /v1/validators`: registered identities and keys.
+- **Ingest order.** `POST /v1/attestations` checks, in order: body shape and
+  size, 403 `unregistered`, 401 `unauthorized` (Bearer token must hash to the
+  registration's `api-token-sha256`), 503 `not_ready`, 429 `rate_limited`,
+  then per item: length, slot range, stake, already-held, message cap,
+  ML-DSA verification.
+- **Per-validator storage rule.** At most one row per (block_id, bank_hash)
+  for a given (slot, identity), and at most 2 distinct messages per (slot,
+  identity); further ones are rejected per item as `too_many_messages`. An
+  item the aggregator already holds is not re-verified or charged and counts
+  as queued. Every item that reaches ML-DSA verification is charged a
+  rate-limit token, pass or fail; only the token holder can spend the budget.
+- **Bounded wait.** Verification slots are bounded. A request waits at most
+  `verify_wait_ms` (default 1000) for one, then fails with 503 `busy`; the
+  plugin retries.
 - **No trusted chain source for block contents.** The aggregator groups
   signatures by the exact signed message. A slot becomes PQ-finalized when
   one message for it has signatures covering at least the threshold
@@ -241,12 +266,13 @@ rejects mismatches.
   request handlers, before the durable enqueue and the 202; items that fail
   are rejected individually (`bad_signature`) and never stored. The worker
   re-verifies every stored row as defense in depth, and slot status
-  reflects the results afterwards. Rate-limit tokens are charged only for
-  newly stored attestations (a batch needs one token up front), so a third
-  party sending junk or replays under a validator's identity cannot spend
-  that validator's budget.
-- **Abuse:** attestations from unregistered identities are rejected without
-  verification; per-identity rate limits.
+  reflects the results afterwards. Rate-limit tokens are charged for every
+  item that reaches verification (a batch needs one token up front); ingest
+  requires the validator's API token, so a third party cannot spend that
+  validator's budget.
+- **Abuse:** attestations from unregistered identities or without the
+  matching API token are rejected without verification; per-identity rate
+  limits; at most 2 distinct messages per (slot, identity).
 
 ### Stack (builder's calls unless noted)
 

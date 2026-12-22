@@ -11,12 +11,17 @@ use std::{
     time::{Duration, Instant},
 };
 
-use afterglow_core::api::{AttestationBatch, AttestationWire, PATH_ATTESTATIONS};
+use afterglow_core::{
+    api::{AttestationBatch, AttestationWire, PATH_ATTESTATIONS},
+    token::ApiToken,
+};
 
 #[derive(Clone, Debug)]
 pub struct SenderConfig {
     pub aggregator_url: String,
     pub identity: [u8; 32],
+    /// Sent as `Authorization: Bearer ...`. Its `Debug` is redacted.
+    pub api_token: ApiToken,
     /// Default 64.
     pub max_batch: usize,
     /// Default 400ms.
@@ -34,10 +39,11 @@ pub struct SenderConfig {
 }
 
 impl SenderConfig {
-    pub fn new(aggregator_url: String, identity: [u8; 32]) -> Self {
+    pub fn new(aggregator_url: String, identity: [u8; 32], api_token: ApiToken) -> Self {
         Self {
             aggregator_url,
             identity,
+            api_token,
             max_batch: 64,
             flush_interval: Duration::from_millis(400),
             max_queued: 10_000,
@@ -217,6 +223,7 @@ fn run(shared: &Shared, cfg: &SenderConfig) {
         cfg.aggregator_url.trim_end_matches('/'),
         PATH_ATTESTATIONS
     );
+    let auth = cfg.api_token.bearer();
     let max_batch = cfg.max_batch.max(1);
     let mut backoff = cfg.backoff_min.min(cfg.backoff_max);
     let mut retrying = false;
@@ -259,7 +266,7 @@ fn run(shared: &Shared, cfg: &SenderConfig) {
         };
         drop(st);
 
-        let outcome = post(&client, &url, &batch);
+        let outcome = post(&client, &url, &auth, &batch);
 
         let mut st = shared.lock();
         match outcome {
@@ -319,7 +326,12 @@ fn truncate_utf8(s: &str, max: usize) -> &str {
     &s[..end]
 }
 
-fn post(client: &reqwest::blocking::Client, url: &str, batch: &AttestationBatch) -> Outcome {
+fn post(
+    client: &reqwest::blocking::Client,
+    url: &str,
+    auth: &str,
+    batch: &AttestationBatch,
+) -> Outcome {
     let body = match serde_json::to_vec(batch) {
         Ok(b) => b,
         Err(e) => {
@@ -330,6 +342,7 @@ fn post(client: &reqwest::blocking::Client, url: &str, batch: &AttestationBatch)
     match client
         .post(url)
         .header("content-type", "application/json")
+        .header("authorization", auth)
         .body(body)
         .send()
     {
@@ -341,6 +354,12 @@ fn post(client: &reqwest::blocking::Client, url: &str, batch: &AttestationBatch)
                 log::warn!("afterglow sender: aggregator returned {status}, will retry");
                 Outcome::Retry
             } else {
+                if status.as_u16() == 401 {
+                    log::error!(
+                        "afterglow sender: aggregator returned 401: the API token does not \
+                         match the current registration; re-register with this key file"
+                    );
+                }
                 let text = resp.text().unwrap_or_default();
                 log::error!(
                     "afterglow sender: batch rejected with {status}, dropped (not retried): {}",

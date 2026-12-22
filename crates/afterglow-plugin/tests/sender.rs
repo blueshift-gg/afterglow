@@ -1,6 +1,7 @@
 use std::time::{Duration, Instant};
 
 use afterglow_core::api::{AttestationBatch, AttestationWire, PATH_ATTESTATIONS};
+use afterglow_core::token::ApiToken;
 use afterglow_plugin::sender::{Sender, SenderConfig, SenderStats};
 use mockito::Server;
 
@@ -8,6 +9,7 @@ fn cfg(url: &str) -> SenderConfig {
     SenderConfig {
         aggregator_url: url.to_string(),
         identity: [7; 32],
+        api_token: ApiToken::from_seed(&[9; 32]),
         max_batch: 64,
         flush_interval: Duration::from_millis(50),
         max_queued: 10_000,
@@ -254,4 +256,52 @@ fn submit_does_not_block_during_inflight_request() {
     assert!(total.elapsed() < Duration::from_millis(500));
     assert!(s.is_alive());
     s.shutdown(Duration::from_secs(5));
+}
+
+#[test]
+fn sends_bearer_token_header() {
+    let token = ApiToken::from_seed(&[9; 32]);
+    let mut server = Server::new();
+    let m = server
+        .mock("POST", PATH_ATTESTATIONS)
+        .match_header("authorization", token.bearer().as_str())
+        .with_status(200)
+        .with_body(r#"{"queued":1}"#)
+        .expect(1)
+        .create();
+    let s = Sender::spawn(cfg(&server.url())).unwrap();
+    s.submit(wire(1));
+    let st = wait_for(&s, |st| st.sent == 1);
+    assert_eq!(st.sent, 1);
+    m.assert();
+    s.shutdown(Duration::from_secs(5));
+}
+
+#[test]
+fn unauthorized_is_dropped_not_retried() {
+    let mut server = Server::new();
+    let m = server
+        .mock("POST", PATH_ATTESTATIONS)
+        .with_status(401)
+        .with_body(r#"{"error":"unauthorized"}"#)
+        .expect(1)
+        .create();
+    let s = Sender::spawn(cfg(&server.url())).unwrap();
+    s.submit(wire(1));
+    let st = wait_for(&s, |st| st.dropped_rejected == 1);
+    assert_eq!(st.dropped_rejected, 1);
+    assert_eq!(st.retries, 0);
+    std::thread::sleep(Duration::from_millis(300));
+    m.assert();
+    s.shutdown(Duration::from_secs(5));
+}
+
+#[test]
+fn sender_config_debug_hides_token() {
+    let token = ApiToken::from_seed(&[9; 32]);
+    let c = SenderConfig::new("http://x".into(), [7; 32], token);
+    let dbg = format!("{c:?}");
+    let hex = token.bearer().trim_start_matches("Bearer ").to_string();
+    assert!(!dbg.contains(&hex), "{dbg}");
+    assert!(dbg.contains("ApiToken(..)"), "{dbg}");
 }

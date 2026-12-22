@@ -32,13 +32,25 @@ under *Requirements and behaviour*.
    afterglow keygen --out /etc/afterglow/afterglow.key
    ```
 
-2. Build the registration message. It binds the genesis hash, your identity
-   and the ML-DSA key (by SHA-256) together. Get the genesis hash from the
+2. Build the registration message. It binds the genesis hash, your identity,
+   the ML-DSA key (by SHA-256) and the SHA-256 of your API token (derived
+   from the key file) together. Get the genesis hash from the
    target cluster with `solana genesis-hash --url <CLUSTER_RPC_URL>`:
 
    ```
    afterglow registration-message --key /etc/afterglow/afterglow.key \
      --identity <IDENTITY_PUBKEY> --genesis <GENESIS_HASH> > registration.txt
+   ```
+
+   The message (version 2) looks like this; the hashes are lowercase hex:
+
+   ```
+   afterglow-registration v2
+   genesis: <BASE58_GENESIS_HASH>
+   identity: <BASE58_IDENTITY_PUBKEY>
+   mldsa44-sha256: <64 hex chars>
+   api-token-sha256: <64 hex chars>
+   timestamp: <UNIX_SECONDS>
    ```
 
 3. Sign it with the validator identity key as a Solana off-chain message
@@ -87,7 +99,9 @@ under *Requirements and behaviour*.
   for it; `genesis_hash` must be the same value used at registration.
 - **4xx batches are dropped, not retried.** If the aggregator answers a batch
   with a 4xx other than 429 (for example because the identity is not
-  registered yet), that batch is discarded and logged. 429, 5xx and transport
+  registered yet, or 401 because the token does not match the current
+  registration), that batch is discarded and logged. A 401 means you rotated
+  the key or registered a different key file: re-register with this key file. 429, 5xx and transport
   errors are retried with backoff. So register before enabling the plugin.
 - **Config limits.** Optional limits are checked on load: `max_tracked_slots`
   must be at least 64; `pair_timeout_ms`, `max_batch`, `flush_interval_ms`,
@@ -141,8 +155,9 @@ Keys without a default are required.
 | `workers` | `2` | verification worker loops |
 | `claim_batch` | `512` | rows a worker claims per pass |
 | `max_batch_items` | `256` | max attestations per submitted batch (at most 512, which keeps a batch under the 2 MiB body limit) |
-| `rate_limit_per_sec` | `50` | sustained stored attestations per second per identity |
+| `rate_limit_per_sec` | `50` | sustained verified attestations per second per identity |
 | `rate_limit_burst` | `20000` | rate limit burst size; must be at least `max_batch_items` |
+| `verify_wait_ms` | `1000` | how long an ingest request waits for a verification slot before answering 503 `busy`; must be greater than 0 |
 | `min_rotation_interval_secs` | `600` | minimum time between key rotations of one identity |
 | `max_clock_skew_secs` | `300` | allowed registration timestamp skew into the future |
 | `stake_poll_secs` | `30` | seconds between epoch/stake polls |
@@ -220,7 +235,7 @@ unknown fields.
 | Endpoint | Success | Errors (status `code`) |
 | --- | --- | --- |
 | `POST /v1/registrations` | 200 `{identity, registration_id, replaced}` | 400 `bad_json`, `bad_public_key`, `bad_registration`, `wrong_genesis`, `timestamp_in_future`; 401 `bad_identity_signature`; 409 `stale_registration`; 429 `rotation_too_soon` |
-| `POST /v1/attestations` | 202 `{queued, rejected: [{index, reason}]}` | 400 `bad_json`, `empty_batch`; 403 `unregistered`; 413 `batch_too_large`; 429 `rate_limited`; 503 `not_ready` |
+| `POST /v1/attestations` | 202 `{queued, rejected: [{index, reason}]}` | 400 `bad_json`, `empty_batch`; 401 `unauthorized`; 403 `unregistered`; 413 `batch_too_large`; 429 `rate_limited`; 503 `not_ready`, `busy` |
 | `GET /v1/slots/{slot}` | 200 status, tallies, bundle reference | 400 `bad_slot`; 404 `unknown_slot` |
 | `GET /v1/slots/{slot}/bundle` | 200 bundle bytes (`application/octet-stream`), or JSON with `Accept: application/json` | 400 `bad_slot`; 404 `not_finalized`; 409 `conflicting` |
 | `GET /v1/finalized?from=&limit=` | 200 `{slots, next}`; `limit` 1..=1000 (default 100) | 400 `bad_from`, `bad_limit` |
@@ -233,15 +248,29 @@ Any endpoint can also return 500 `internal`.
 
 Notes:
 
+- **Ingest authentication.** `POST /v1/attestations` requires
+  `Authorization: Bearer <api_token>`, where `api_token` is the lowercase hex
+  of the 32-byte token derived from the key file (the plugin does this for
+  you). The token must hash to the `api-token-sha256` of the identity's
+  current registration. A missing, malformed or wrong header gives 401
+  `unauthorized`. Checks run in this order: `bad_json`/`empty_batch`/
+  `batch_too_large`, 403 `unregistered`, 401 `unauthorized`, 503 `not_ready`,
+  429 `rate_limited`. Rotating the key rotates the token.
 - **Attestations are acknowledged (202) only after the rows are committed.**
   Per-item rejections are listed in `rejected` by index, checked in this
   order: `bad_signature_length`, `slot_out_of_range` (outside epochs
-  current−1..=current+1), `unstaked`, `bad_signature`. Unregistered
-  identities are refused before any ML-DSA work. Every remaining item is
-  verified against the identity's current registered key before it is
-  stored; an item that fails is rejected as `bad_signature`, is not stored,
-  and is not counted against anyone in `/v1/validators`. `queued` counts the
-  items that passed, including exact replays of attestations already stored.
+  current−1..=current+1), `unstaked`, `too_many_messages`,
+  `bad_signature`. Unregistered or unauthenticated requests are refused before
+  any ML-DSA work. An item whose (slot, block_id, bank_hash) the aggregator
+  already holds for that validator is not verified again, costs nothing and
+  counts in `queued`. Every other item is verified against the identity's
+  current registered key before it is stored; an item that fails is
+  rejected as `bad_signature` and is not stored. A validator may have at most
+  one row per (slot, block_id, bank_hash) and at most 2 distinct messages per
+  slot; a third distinct message is rejected as `too_many_messages` without
+  verification. `queued` counts the items that passed or were already held.
+  Verification runs on a bounded pool; if no slot frees up within
+  `verify_wait_ms` the request fails with 503 `busy` and the plugin retries.
 - **Stake check.** An item's identity must have positive stake in the stake
   snapshot of the item's epoch or, if that epoch has no snapshot yet (for
   example the next epoch), in the latest earlier snapshot. With no such
@@ -250,10 +279,11 @@ Notes:
 - **Rate limit.** Each identity has a token bucket (`rate_limit_per_sec`,
   `rate_limit_burst`). A batch is refused with 429 `rate_limited` only when
   the bucket holds less than one token; afterwards it is charged one token
-  per *newly stored* attestation, which may leave the bucket in debt (down to
-  `-rate_limit_burst`). Rejected items and replays of already-stored
-  attestations cost nothing, so a third party cannot spend a validator's
-  budget by sending batches under its identity.
+  for every item that reaches ML-DSA verification, whether it passes or
+  fails, which may leave the bucket in debt (down to `-rate_limit_burst`).
+  Items already held for that validator and items refused before
+  verification cost nothing. Only the holder of the API token can spend a
+  validator's budget.
 - **Slot status** is one of `pending`, `finalized`, `conflicting`,
   `no_stake_snapshot`. A `conflicting` slot carries a reason:
   `multiple_messages`, `conflict_after_finalization`, or

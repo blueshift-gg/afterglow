@@ -18,6 +18,7 @@ use std::{
 
 use afterglow_core::{
     api::AttestationWire, crypto::AttestationSigner, encoding::decode_b58_32, keyfile,
+    token::ApiToken,
 };
 use agave_geyser_plugin_interface::{
     block_footer::VersionedBlockFooter,
@@ -118,9 +119,10 @@ impl GeyserPlugin for AfterglowPlugin {
         })?;
         let seed = keyfile::load(&cfg.key_file)
             .map_err(|e| read_err(format!("key_file {}: {e}", cfg.key_file.display())))?;
+        let api_token = ApiToken::from_seed(&seed);
         let signer = AttestationSigner::from_seed(seed);
 
-        let sender = Sender::spawn(sender_config(&cfg, identity))?;
+        let sender = Sender::spawn(sender_config(&cfg, identity, api_token))?;
         let capacity = cfg
             .event_channel_capacity
             .unwrap_or(DEFAULT_EVENT_CHANNEL_CAPACITY)
@@ -247,8 +249,8 @@ fn pairing_config(cfg: &PluginConfig) -> PairingConfig {
     p
 }
 
-fn sender_config(cfg: &PluginConfig, identity: [u8; 32]) -> SenderConfig {
-    let mut s = SenderConfig::new(cfg.aggregator_url.clone(), identity);
+fn sender_config(cfg: &PluginConfig, identity: [u8; 32], api_token: ApiToken) -> SenderConfig {
+    let mut s = SenderConfig::new(cfg.aggregator_url.clone(), identity, api_token);
     if let Some(n) = cfg.max_batch {
         s.max_batch = n;
     }
