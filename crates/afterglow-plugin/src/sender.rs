@@ -1,0 +1,277 @@
+//! Background sender: batches attestations and POSTs them to the aggregator.
+//!
+//! `submit` never blocks the caller (validator thread). A dedicated thread owns
+//! delivery. Items stay in the queue while their batch is in flight or being
+//! retried, so they count toward `max_queued` and are subject to drop-oldest.
+
+use std::{
+    collections::VecDeque,
+    sync::{Arc, Condvar, Mutex, MutexGuard, mpsc},
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+
+use afterglow_core::api::{AttestationBatch, AttestationWire, PATH_ATTESTATIONS};
+
+#[derive(Clone, Debug)]
+pub struct SenderConfig {
+    pub aggregator_url: String,
+    pub identity: [u8; 32],
+    /// Default 64.
+    pub max_batch: usize,
+    /// Default 400ms.
+    pub flush_interval: Duration,
+    /// Default 10_000.
+    pub max_queued: usize,
+    /// Default 250ms.
+    pub backoff_min: Duration,
+    /// Default 30s.
+    pub backoff_max: Duration,
+    /// Default 10s.
+    pub request_timeout: Duration,
+}
+
+impl SenderConfig {
+    pub fn new(aggregator_url: String, identity: [u8; 32]) -> Self {
+        Self {
+            aggregator_url,
+            identity,
+            max_batch: 64,
+            flush_interval: Duration::from_millis(400),
+            max_queued: 10_000,
+            backoff_min: Duration::from_millis(250),
+            backoff_max: Duration::from_secs(30),
+            request_timeout: Duration::from_secs(10),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SenderStats {
+    pub sent: u64,
+    pub dropped_overflow: u64,
+    pub dropped_rejected: u64,
+    pub retries: u64,
+}
+
+#[derive(Default)]
+struct State {
+    queue: VecDeque<(u64, AttestationWire)>,
+    next_seq: u64,
+    stats: SenderStats,
+    shutdown: bool,
+}
+
+struct Shared {
+    state: Mutex<State>,
+    cv: Condvar,
+}
+
+impl Shared {
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+pub struct Sender {
+    shared: Arc<Shared>,
+    max_queued: usize,
+    handle: Option<JoinHandle<()>>,
+    done: mpsc::Receiver<()>,
+}
+
+enum Outcome {
+    Delivered,
+    Rejected,
+    Retry,
+}
+
+impl Sender {
+    pub fn spawn(cfg: SenderConfig) -> Sender {
+        let shared = Arc::new(Shared {
+            state: Mutex::new(State::default()),
+            cv: Condvar::new(),
+        });
+        let (done_tx, done) = mpsc::channel();
+        let max_queued = cfg.max_queued.max(1);
+        let worker_shared = shared.clone();
+        let handle = thread::Builder::new()
+            .name("afterglow-sender".into())
+            .spawn(move || {
+                run(&worker_shared, &cfg);
+                let _ = done_tx.send(());
+            })
+            .expect("spawn afterglow-sender thread");
+        Sender {
+            shared,
+            max_queued,
+            handle: Some(handle),
+            done,
+        }
+    }
+
+    /// Enqueue an attestation. Never blocks on I/O; if the queue is full the
+    /// oldest queued item is dropped.
+    pub fn submit(&self, w: AttestationWire) {
+        let mut st = self.shared.lock();
+        let seq = st.next_seq;
+        st.next_seq += 1;
+        st.queue.push_back((seq, w));
+        while st.queue.len() > self.max_queued {
+            st.queue.pop_front();
+            st.stats.dropped_overflow += 1;
+        }
+        drop(st);
+        self.shared.cv.notify_all();
+    }
+
+    pub fn stats(&self) -> SenderStats {
+        self.shared.lock().stats
+    }
+
+    /// Stop the worker, waiting up to `deadline` for it to exit. Undelivered
+    /// items are discarded. If the worker is stuck past the deadline it is
+    /// detached.
+    pub fn shutdown(mut self, deadline: Duration) {
+        self.shared.lock().shutdown = true;
+        self.shared.cv.notify_all();
+        if self.done.recv_timeout(deadline).is_ok() {
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+        }
+    }
+}
+
+fn run(shared: &Shared, cfg: &SenderConfig) {
+    let client = match reqwest::blocking::Client::builder()
+        .timeout(cfg.request_timeout)
+        .build()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            log::error!("afterglow sender: failed to build http client: {e}");
+            return;
+        }
+    };
+    let url = format!(
+        "{}{}",
+        cfg.aggregator_url.trim_end_matches('/'),
+        PATH_ATTESTATIONS
+    );
+    let max_batch = cfg.max_batch.max(1);
+    let mut backoff = cfg.backoff_min;
+    let mut retrying = false;
+
+    loop {
+        let mut st = shared.lock();
+        while st.queue.is_empty() && !st.shutdown {
+            st = shared.cv.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
+        if st.shutdown {
+            return;
+        }
+        if !retrying {
+            let flush_at = Instant::now() + cfg.flush_interval;
+            while st.queue.len() < max_batch && !st.shutdown {
+                let now = Instant::now();
+                if now >= flush_at {
+                    break;
+                }
+                st = shared
+                    .cv
+                    .wait_timeout(st, flush_at - now)
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0;
+            }
+            if st.shutdown {
+                return;
+            }
+        }
+        let n = st.queue.len().min(max_batch);
+        if n == 0 {
+            continue; // everything was dropped by overflow meanwhile
+        }
+        let last_seq = st.queue[n - 1].0;
+        let batch = AttestationBatch {
+            identity: cfg.identity,
+            attestations: st.queue.iter().take(n).map(|(_, w)| w.clone()).collect(),
+        };
+        drop(st);
+
+        let outcome = post(&client, &url, &batch);
+
+        let mut st = shared.lock();
+        match outcome {
+            Outcome::Delivered | Outcome::Rejected => {
+                // Remove this batch's items still at the front (some may have
+                // been dropped by overflow while in flight).
+                while st.queue.front().is_some_and(|(s, _)| *s <= last_seq) {
+                    st.queue.pop_front();
+                }
+                let n = n as u64;
+                if matches!(outcome, Outcome::Delivered) {
+                    st.stats.sent += n;
+                } else {
+                    st.stats.dropped_rejected += n;
+                }
+                backoff = cfg.backoff_min;
+                retrying = false;
+            }
+            Outcome::Retry => {
+                st.stats.retries += 1;
+                retrying = true;
+                let until = Instant::now() + backoff;
+                while !st.shutdown {
+                    let now = Instant::now();
+                    if now >= until {
+                        break;
+                    }
+                    st = shared
+                        .cv
+                        .wait_timeout(st, until - now)
+                        .unwrap_or_else(|e| e.into_inner())
+                        .0;
+                }
+                backoff = (backoff * 2).min(cfg.backoff_max);
+                if st.shutdown {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+fn post(client: &reqwest::blocking::Client, url: &str, batch: &AttestationBatch) -> Outcome {
+    let body = match serde_json::to_vec(batch) {
+        Ok(b) => b,
+        Err(e) => {
+            log::error!("afterglow sender: serialize failed, dropping batch: {e}");
+            return Outcome::Rejected;
+        }
+    };
+    match client
+        .post(url)
+        .header("content-type", "application/json")
+        .body(body)
+        .send()
+    {
+        Ok(resp) => {
+            let status = resp.status();
+            if status.is_success() {
+                Outcome::Delivered
+            } else if status.as_u16() == 429 || status.is_server_error() {
+                log::warn!("afterglow sender: aggregator returned {status}, will retry");
+                Outcome::Retry
+            } else {
+                let text = resp.text().unwrap_or_default();
+                log::error!("afterglow sender: batch rejected with {status}: {text}");
+                Outcome::Rejected
+            }
+        }
+        Err(e) => {
+            log::warn!("afterglow sender: transport error, will retry: {e}");
+            Outcome::Retry
+        }
+    }
+}

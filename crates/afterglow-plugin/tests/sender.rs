@@ -1,0 +1,178 @@
+use std::time::{Duration, Instant};
+
+use afterglow_core::api::{AttestationBatch, AttestationWire, PATH_ATTESTATIONS};
+use afterglow_plugin::sender::{Sender, SenderConfig, SenderStats};
+use mockito::Server;
+
+fn cfg(url: &str) -> SenderConfig {
+    SenderConfig {
+        aggregator_url: url.to_string(),
+        identity: [7; 32],
+        max_batch: 64,
+        flush_interval: Duration::from_millis(50),
+        max_queued: 10_000,
+        backoff_min: Duration::from_millis(20),
+        backoff_max: Duration::from_millis(100),
+        request_timeout: Duration::from_secs(2),
+    }
+}
+
+fn wire(slot: u64) -> AttestationWire {
+    AttestationWire {
+        slot,
+        block_id: [1; 32],
+        bank_hash: [2; 32],
+        signature: vec![3; 8],
+    }
+}
+
+fn wait_for(s: &Sender, f: impl Fn(&SenderStats) -> bool) -> SenderStats {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let st = s.stats();
+        if f(&st) || Instant::now() > deadline {
+            return st;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn slots(body: &[u8]) -> Vec<u64> {
+    let b: AttestationBatch = serde_json::from_slice(body).unwrap();
+    b.attestations.iter().map(|a| a.slot).collect()
+}
+
+#[test]
+fn batches_by_size() {
+    let mut server = Server::new();
+    let m = server
+        .mock("POST", PATH_ATTESTATIONS)
+        .with_status(200)
+        .with_body(r#"{"queued":64}"#)
+        .match_request(|r| slots(&r.body().unwrap()).len() == 64)
+        .expect(2)
+        .create();
+    let mut c = cfg(&server.url());
+    c.flush_interval = Duration::from_secs(30);
+    let s = Sender::spawn(c);
+    for i in 0..128 {
+        s.submit(wire(i));
+    }
+    let st = wait_for(&s, |st| st.sent == 128);
+    assert_eq!(st.sent, 128);
+    m.assert();
+    s.shutdown(Duration::from_secs(5));
+}
+
+#[test]
+fn flushes_partial_batch_on_interval() {
+    let mut server = Server::new();
+    let m = server
+        .mock("POST", PATH_ATTESTATIONS)
+        .with_status(200)
+        .with_body(r#"{"queued":3}"#)
+        .match_request(|r| slots(&r.body().unwrap()).len() == 3)
+        .expect(1)
+        .create();
+    let mut c = cfg(&server.url());
+    c.flush_interval = Duration::from_millis(300);
+    let s = Sender::spawn(c);
+    for i in 0..3 {
+        s.submit(wire(i));
+    }
+    let st = wait_for(&s, |st| st.sent == 3);
+    assert_eq!(st.sent, 3);
+    m.assert();
+    s.shutdown(Duration::from_secs(5));
+}
+
+#[test]
+fn retries_on_503_then_succeeds() {
+    let mut server = Server::new();
+    let fail = server.mock("POST", PATH_ATTESTATIONS).with_status(503).expect(1).create();
+    let ok = server
+        .mock("POST", PATH_ATTESTATIONS)
+        .with_status(200)
+        .with_body(r#"{"queued":5}"#)
+        .match_request(|r| slots(&r.body().unwrap()) == vec![0, 1, 2, 3, 4])
+        .expect(1)
+        .create();
+    let s = Sender::spawn(cfg(&server.url()));
+    for i in 0..5 {
+        s.submit(wire(i));
+    }
+    let st = wait_for(&s, |st| st.sent == 5);
+    assert_eq!(st.sent, 5);
+    assert!(st.retries >= 1);
+    assert_eq!(st.dropped_overflow + st.dropped_rejected, 0);
+    fail.assert();
+    ok.assert();
+    s.shutdown(Duration::from_secs(5));
+}
+
+#[test]
+fn drops_on_400() {
+    let mut server = Server::new();
+    let m = server
+        .mock("POST", PATH_ATTESTATIONS)
+        .with_status(400)
+        .with_body("bad")
+        .expect(1)
+        .create();
+    let s = Sender::spawn(cfg(&server.url()));
+    for i in 0..4 {
+        s.submit(wire(i));
+    }
+    let st = wait_for(&s, |st| st.dropped_rejected == 4);
+    assert_eq!(st.dropped_rejected, 4);
+    assert_eq!(st.retries, 0);
+    assert_eq!(st.sent, 0);
+    std::thread::sleep(Duration::from_millis(300));
+    m.assert();
+    s.shutdown(Duration::from_secs(5));
+}
+
+#[test]
+fn overflow_drops_oldest() {
+    let mut server = Server::new();
+    let fail = server.mock("POST", PATH_ATTESTATIONS).with_status(503).create();
+    let mut c = cfg(&server.url());
+    c.max_queued = 10;
+    let s = Sender::spawn(c);
+    for i in 0..15 {
+        let t = Instant::now();
+        s.submit(wire(i));
+        assert!(t.elapsed() < Duration::from_millis(1), "submit blocked");
+    }
+    assert_eq!(s.stats().dropped_overflow, 5);
+    fail.remove();
+    let ok = server
+        .mock("POST", PATH_ATTESTATIONS)
+        .with_status(200)
+        .with_body(r#"{"queued":10}"#)
+        .match_request(|r| slots(&r.body().unwrap()) == (5..15).collect::<Vec<u64>>())
+        .expect(1)
+        .create();
+    let st = wait_for(&s, |st| st.sent == 10);
+    assert_eq!(st.sent, 10);
+    assert_eq!(st.dropped_overflow, 5);
+    ok.assert();
+    s.shutdown(Duration::from_secs(5));
+}
+
+#[test]
+fn shutdown_is_prompt() {
+    // Nothing listens on this port.
+    let mut c = cfg("http://127.0.0.1:1");
+    c.backoff_min = Duration::from_secs(60);
+    c.backoff_max = Duration::from_secs(60);
+    let s = Sender::spawn(c);
+    for i in 0..3 {
+        s.submit(wire(i));
+    }
+    let _ = wait_for(&s, |st| st.retries >= 1);
+    let t = Instant::now();
+    s.shutdown(Duration::from_secs(5));
+    assert!(t.elapsed() < Duration::from_millis(5500));
+}
+
