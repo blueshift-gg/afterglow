@@ -19,6 +19,7 @@ object_store.workspace = true
 bs58.workspace = true
 bytes.workspace = true
 clap.workspace = true
+hex.workspace = true
 rayon.workspace = true
 reqwest = { workspace = true, features = ["json"] }
 serde_json.workspace = true

@@ -5,6 +5,7 @@ pub mod epoch;
 pub mod http;
 pub mod ingest;
 pub mod ratelimit;
+pub mod read;
 pub mod registrations;
 pub mod registry;
 pub mod rpc;

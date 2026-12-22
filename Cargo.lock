@@ -12,6 +12,7 @@ dependencies = [
  "bs58",
  "bytes",
  "clap",
+ "hex",
  "http-body-util",
  "mockito",
  "object_store",

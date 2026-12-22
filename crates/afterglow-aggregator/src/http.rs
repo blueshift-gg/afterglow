@@ -10,7 +10,7 @@ use axum::{
 };
 
 use crate::state::AppState;
-use crate::{ingest, registrations};
+use crate::{ingest, read, registrations};
 
 pub const BODY_LIMIT: usize = 2 * 1024 * 1024;
 
@@ -60,6 +60,12 @@ pub fn router(state: AppState) -> Router {
         .route("/healthz", get(|| async { "ok" }))
         .route(PATH_REGISTRATIONS, post(registrations::register))
         .route(PATH_ATTESTATIONS, post(ingest::ingest))
+        .route("/v1/slots/{slot}", get(read::slot_status))
+        .route("/v1/slots/{slot}/bundle", get(read::bundle))
+        .route("/v1/finalized", get(read::finalized))
+        .route("/v1/validators", get(read::validators))
+        .route("/v1/epochs/{epoch}/stakes", get(read::stakes))
+        .route("/v1/epochs/{epoch}/registry", get(read::registry_of))
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
         .with_state(state)
 }

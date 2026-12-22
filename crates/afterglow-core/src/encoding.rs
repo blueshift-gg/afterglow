@@ -38,6 +38,26 @@ pub mod b58_64 {
     }
 }
 
+/// base58 <-> `Vec<[u8; 32]>`.
+pub mod b58_32_vec {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error};
+
+    pub fn serialize<S: Serializer>(v: &[[u8; 32]], s: S) -> Result<S::Ok, S::Error> {
+        let strs: Vec<String> = v.iter().map(|b| bs58::encode(b).into_string()).collect();
+        strs.serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<[u8; 32]>, D::Error> {
+        Vec::<String>::deserialize(d)?
+            .iter()
+            .map(|s| {
+                super::decode_b58::<32>(s)
+                    .ok_or_else(|| D::Error::custom("expected base58 32 bytes"))
+            })
+            .collect()
+    }
+}
+
 /// standard base64 <-> `Vec<u8>`.
 pub mod b64 {
     use base64::{Engine, engine::general_purpose::STANDARD};
