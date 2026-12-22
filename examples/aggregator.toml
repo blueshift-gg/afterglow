@@ -42,6 +42,8 @@ rpc_url = "https://api.mainnet-beta.solana.com"
 # db_max_connections = 16
 # Milliseconds a batch waits for verification capacity before a 503 "busy" (> 0).
 # verify_wait_ms = 1000
+# Milliseconds the bundle uploader waits between passes when the outbox is drained (> 0).
+# upload_interval_ms = 500
 
 # Required. Bundle storage: local directory...
 [object_store]

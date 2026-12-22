@@ -175,6 +175,7 @@ Keys without a default are required.
 | `max_clock_skew_secs` | `300` | allowed registration timestamp skew into the future |
 | `stake_poll_secs` | `30` | seconds between epoch/stake polls |
 | `prune_interval_secs` | `300` | seconds between prune passes |
+| `upload_interval_ms` | `500` | milliseconds the bundle uploader waits between passes once the outbox is drained (or its last pass uploaded nothing) |
 | `db_max_connections` | `16` | Postgres connection pool size |
 | `[object_store]` | required | `kind = "local"` with `path`, or `kind = "s3"` (below) |
 
@@ -204,6 +205,17 @@ bundle is rebuilt (see "Equivocation re-evaluation" below), the new object
 sits next to the old one. Pruned attestations are archived under `late/` and
 `evidence/`.
 
+The worker does not write bundles to the object store itself. When a slot is
+finalized, its bundle is written to the `bundle_outbox` table in the same
+Postgres transaction, so it is durable as soon as the slot is. A separate
+uploader task drains the outbox (oldest first, every `upload_interval_ms`
+when idle): it writes each bundle to its key and deletes the row once the
+object holds the same bytes. Until then `GET /v1/slots/{slot}/bundle` serves
+it from Postgres. If the store is unavailable, finalization continues and the
+outbox grows; watch `afterglow_bundle_outbox_rows`. A row is never deleted
+while a different object sits at its content address; it keeps being served
+from Postgres and its `last_error` says why.
+
 ```
 [object_store]
 kind = "s3"
@@ -216,7 +228,7 @@ region = "us-east-1"
 S3 credentials come from the standard `AWS_*` environment variables.
 **The S3 backend must support conditional PUT (`If-None-Match`).** Bundles are
 written with `PutMode::Create` so they are never overwritten; without
-conditional PUT support the worker fails and retries. `kind = "local"` stores
+conditional PUT support the uploader fails and retries. `kind = "local"` stores
 files under `path`.
 
 Bundles and archive objects are kept forever by default: the aggregator never
@@ -236,6 +248,8 @@ dedupe by `(slot, identity, block_id, bank_hash, signature)`.
 - `afterglow_signatures_valid_total`, `afterglow_signatures_invalid_total`
 - `afterglow_slots_finalized_total`, `afterglow_slots_conflicting_total`
 - `afterglow_pending_rows` (gauge: attestations waiting for a worker, refreshed every 10 s)
+- `afterglow_bundle_outbox_rows` (gauge: bundles not yet uploaded to the object store, refreshed every uploader pass)
+- `afterglow_bundle_uploads_total{result}` (`created`, `already_present`, `error`, `mismatch`)
 - `afterglow_registrations_total`
 - `afterglow_stake_snapshot_epoch` (gauge: latest epoch with a stake snapshot)
 
@@ -254,7 +268,7 @@ unknown fields.
 | `POST /v1/registrations` | 200 `{identity, registration_id, replaced}` | 400 `bad_json`, `bad_public_key`, `bad_registration`, `wrong_genesis`, `timestamp_in_future`; 401 `bad_identity_signature`; 409 `stale_registration`; 429 `rotation_too_soon` |
 | `POST /v1/attestations` | 202 `{queued, rejected: [{index, reason}]}` | 400 `bad_json`, `empty_batch`; 401 `unauthorized`; 403 `unregistered`; 413 `batch_too_large`; 429 `rate_limited`, `concurrent_request`; 503 `not_ready`, `busy` |
 | `GET /v1/slots/{slot}` | 200 status, tallies, bundle reference | 400 `bad_slot`; 404 `unknown_slot` |
-| `GET /v1/slots/{slot}/bundle` | 200 bundle bytes (`application/octet-stream`, `ETag` = bundle SHA-256), or JSON with `Accept: application/json`; `Cache-Control: no-cache` | 400 `bad_slot`; 404 `not_finalized`; 409 `conflicting` |
+| `GET /v1/slots/{slot}/bundle` | 200 bundle bytes (`application/octet-stream`, `ETag` = bundle SHA-256), or JSON with `Accept: application/json`; `Cache-Control: no-cache`. Served from Postgres until uploaded, then from the object store | 400 `bad_slot`; 404 `not_finalized`; 409 `conflicting` |
 | `GET /v1/finalized?from=&limit=` | 200 `{slots, next}`; `limit` 1..=1000 (default 100) | 400 `bad_from`, `bad_limit` |
 | `GET /v1/validators` | 200 current registered keys | |
 | `GET /v1/epochs/{epoch}/stakes` | 200 stake snapshot | 400 `bad_epoch`; 404 `unknown_epoch` |
@@ -342,9 +356,9 @@ Notes:
   replaced when a bundled signer equivocates. `GET /v1/slots/{slot}/bundle`
   is therefore served with `Cache-Control: no-cache` and an `ETag` equal to
   the bundle's SHA-256 (also `bundle.sha256` in `GET /v1/slots/{slot}`).
-  Every bundle ever served stays in the object store at
-  `bundles/{slot:020}/{sha256}.bin`; consumers that need a stable reference
-  should record the SHA-256.
+  Every bundle ever served is uploaded to the object store at
+  `bundles/{slot:020}/{sha256}.bin` and stays there; consumers that need a
+  stable reference should record the SHA-256.
 
 ### `/v1/finalized` has gaps by design
 
@@ -385,7 +399,8 @@ snippet above).
 ### Known limits
 
 - A single aggregator instance. Registry appends are serialized with Postgres
-  advisory lock `1`.
+  advisory lock `1`, and the bundle uploader reads outbox rows without
+  locking them.
 - A slot is re-evaluated only when new signatures for it are processed; there
   is no background sweep. The pruner never deletes rows of a slot that can
   still receive signatures (its epoch + 1 >= the current epoch), plus one
@@ -404,10 +419,6 @@ snippet above).
 
 ### Before mainnet
 
-- **The bundle's object-store write happens inside the worker's transaction,
-  while the slot's row lock is held.** A slow S3 PUT therefore delays every
-  other worker that needs the same slot and holds a Postgres connection for
-  the duration. Moving the write out of the transaction is deferred.
 - **No load test at the target rate has been run yet.** The design target is
   ML-DSA-44 verification of 2,500 or more signatures per second sustained
   (each signature is now verified twice: at ingest and in the worker). Run a

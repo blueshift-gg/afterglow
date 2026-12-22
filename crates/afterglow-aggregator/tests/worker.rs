@@ -2,16 +2,12 @@ mod common;
 use common::*;
 
 use afterglow_aggregator::{
-    blobs,
-    config::ObjectStoreConfig,
-    http::router,
-    registry,
-    state::{AppState, Inner, KeyCache},
-    worker,
+    blobs, config::ObjectStoreConfig, http::router, registry, state::AppState, upload, worker,
 };
 use afterglow_core::bundle::{Bundle, verify_bundle};
 use axum::body::Body;
-use axum::http::{Request, StatusCode};
+use axum::http::{Request, StatusCode, header};
+use http_body_util::BodyExt;
 use object_store::{ObjectStoreExt, PutPayload, memory::InMemory};
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
@@ -239,6 +235,36 @@ async fn bundle_for(db: &PgPool, slot: u64, signers: &[usize], stake: u64) -> Bu
 }
 
 #[sqlx::test(migrator = "afterglow_aggregator::db::MIGRATOR")]
+async fn store_failure_still_finalizes_from_outbox(db: PgPool) {
+    let fx = fixture(&db).await;
+    let slot = slot_in(10, 30);
+    // The worker never touches the store: a store that refuses every write
+    // does not keep the slot from finalizing.
+    fx.flaky.fail_puts(true);
+    for i in [0, 1, 3] {
+        fx.sign(i, slot, MSG_A).await;
+    }
+    assert_eq!(worker::run_once(&fx.st).await.unwrap(), 3);
+    let row = slot_row(&db, slot).await;
+    assert_eq!((row.0, row.5), (1, Some(60)));
+    let sha = fx.bundle_sha(slot).await.unwrap();
+    let outbox = fx.outbox().await;
+    assert_eq!(outbox, vec![(slot as i64, sha.to_vec(), 0, None)]);
+    let bytes = fx.outbox_bytes(slot, &sha).await.unwrap();
+    assert_eq!(Sha256::digest(&bytes).as_slice(), sha);
+    assert_eq!(verify_stored(&fx, &db, &bytes).await, Ok(60));
+    assert!(all_store_objects(&fx).await.is_empty());
+
+    let (status, etag, body) = get_bundle(&fx.st, slot).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        etag.as_deref(),
+        Some(format!("\"{}\"", hex::encode(sha)).as_str())
+    );
+    assert_eq!(body, bytes);
+}
+
+#[sqlx::test(migrator = "afterglow_aggregator::db::MIGRATOR")]
 async fn crash_recovery_adopts_existing_object(db: PgPool) {
     let fx = fixture(&db).await;
     let slot = slot_in(10, 6);
@@ -247,7 +273,8 @@ async fn crash_recovery_adopts_existing_object(db: PgPool) {
         fx.sign(1, slot, MSG_A).await,
         fx.sign(3, slot, MSG_A).await,
     ];
-    // A previous run stored this exact bundle but crashed before committing.
+    // A previous uploader pass stored this exact bundle but crashed before
+    // deleting its outbox row.
     let pre = bundle_for(&db, slot, &[0, 1, 3], 60).await.encode();
     let sha: [u8; 32] = Sha256::digest(&pre).into();
     fx.store
@@ -262,14 +289,26 @@ async fn crash_recovery_adopts_existing_object(db: PgPool) {
     assert_eq!(row.0, 1);
     assert_eq!(row.4, Some(sha.to_vec()));
     assert_eq!(row.5, Some(60));
-    assert_eq!(fx.bundle_bytes(slot).await.unwrap(), pre);
+    assert_eq!(fx.outbox_bytes(slot, &sha).await.unwrap(), pre);
     for id in ids {
         assert!(row_state(&db, id).await.unwrap().2);
     }
+
+    let stats = upload::run_once(&fx.st).await.unwrap();
+    assert_eq!(
+        stats,
+        upload::UploadStats {
+            already_present: 1,
+            ..Default::default()
+        }
+    );
+    assert!(fx.outbox().await.is_empty());
+    assert_eq!(fx.object_bytes(slot, &sha).await.unwrap(), pre);
+    assert_eq!(fx.bundle_bytes(slot).await.unwrap(), pre);
 }
 
 #[sqlx::test(migrator = "afterglow_aggregator::db::MIGRATOR")]
-async fn mismatched_object_at_content_address_leaves_pending(db: PgPool) {
+async fn mismatched_object_at_content_address_keeps_outbox_row(db: PgPool) {
     let fx = fixture(&db).await;
     let slot = slot_in(10, 7);
     for i in [0, 1, 3] {
@@ -283,14 +322,33 @@ async fn mismatched_object_at_content_address_leaves_pending(db: PgPool) {
         .put(&key, PutPayload::from_static(b"junk"))
         .await
         .unwrap();
+    // The worker does not see the store: the slot finalizes.
     assert_eq!(worker::run_once(&fx.st).await.unwrap(), 3);
     let row = slot_row(&db, slot).await;
-    assert_eq!(row.0, 0);
-    assert_eq!(row.4, None);
-    // The rest of the batch was still committed; the object was not overwritten.
-    assert_eq!(messages(&db, slot).await, vec![(MSG_A.0.to_vec(), 60, 3)]);
+    assert_eq!((row.0, row.4), (1, Some(sha.to_vec())));
+
+    // The uploader refuses to adopt the junk and keeps the row.
+    let stats = upload::run_once(&fx.st).await.unwrap();
+    assert_eq!(
+        stats,
+        upload::UploadStats {
+            mismatch: 1,
+            ..Default::default()
+        }
+    );
+    let outbox = fx.outbox().await;
+    assert_eq!(outbox.len(), 1);
+    assert_eq!(outbox[0].2, 1);
+    assert_eq!(
+        outbox[0].3.as_deref(),
+        Some("different object at content address")
+    );
+    // The object was not overwritten; the endpoint serves the outbox bytes.
     let got = fx.store.get(&key).await.unwrap().bytes().await.unwrap();
     assert_eq!(&got[..], b"junk");
+    let (status, _, body) = get_bundle(&fx.st, slot).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, want);
 }
 
 #[sqlx::test(migrator = "afterglow_aggregator::db::MIGRATOR")]
@@ -566,8 +624,14 @@ fn signer_indices(bytes: &[u8]) -> Vec<u32> {
         .collect()
 }
 
-/// Every object stored under `bundles/`, as bytes.
+/// Every object under `bundles/` after an uploader pass, as bytes.
 async fn all_bundle_objects(fx: &Fx) -> Vec<Vec<u8>> {
+    upload::run_once(&fx.st).await.unwrap();
+    all_store_objects(fx).await
+}
+
+/// Every object stored under `bundles/`, as bytes.
+async fn all_store_objects(fx: &Fx) -> Vec<Vec<u8>> {
     use futures_util::TryStreamExt;
     use object_store::ObjectStore;
     let metas: Vec<_> = fx
@@ -655,7 +719,14 @@ async fn bundle_rebuilt_when_bundled_signer_equivocates(db: PgPool) {
     assert!(row_state(&db, ids[1]).await.unwrap().2);
     assert!(!row_state(&db, ids[2]).await.unwrap().2);
     assert!(row_state(&db, late).await.unwrap().2);
-    // The old object is left in place.
+    // Both bundles are in the outbox until uploaded; the old one is kept.
+    let sha_after: [u8; 32] = Sha256::digest(&after).into();
+    let mut want = vec![sha_before.clone().unwrap(), sha_after.to_vec()];
+    want.sort();
+    let mut got: Vec<Vec<u8>> = fx.outbox().await.into_iter().map(|r| r.1).collect();
+    got.sort();
+    assert_eq!(got, want);
+    // After upload the old object is left in place next to the new one.
     let objects = all_bundle_objects(&fx).await;
     assert!(objects.contains(&before));
     assert!(objects.contains(&after));
@@ -783,6 +854,31 @@ async fn equivocation_only_conflict_unfreezes_to_pending(db: PgPool) {
     assert_eq!(verify_stored(&fx, &db, &bytes).await, Ok(60));
 }
 
+/// `GET /v1/slots/{slot}/bundle`: status, ETag and body.
+async fn get_bundle(st: &AppState, slot: u64) -> (StatusCode, Option<String>, Vec<u8>) {
+    let resp = router(st.clone())
+        .oneshot(
+            Request::get(format!("/v1/slots/{slot}/bundle"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = resp.status();
+    let etag = resp
+        .headers()
+        .get(header::ETAG)
+        .map(|v| v.to_str().unwrap().to_string());
+    let body = resp
+        .into_body()
+        .collect()
+        .await
+        .unwrap()
+        .to_bytes()
+        .to_vec();
+    (status, etag, body)
+}
+
 /// Status code of `GET /v1/slots/{slot}/bundle`.
 async fn bundle_status(st: &AppState, slot: u64) -> StatusCode {
     router(st.clone())
@@ -821,67 +917,47 @@ async fn recorded_equivocator_excluded_after_its_rows_are_gone(db: PgPool) {
     assert_eq!(messages(&db, slot).await, vec![(MSG_A.0.to_vec(), 45, 3)]);
 }
 
-/// Finalize `slot` with signers 0,1,2,3 (75) on a local store under `dir`,
-/// returning the state that uses it.
-async fn finalize_on_local_store(
-    fx: &Fx,
-    db: &PgPool,
-    dir: &std::path::Path,
-    slot: u64,
-) -> AppState {
-    let store = blobs::from_config(&ObjectStoreConfig::Local {
-        path: dir.to_path_buf(),
-    })
-    .unwrap();
-    let st = Inner::new(
-        db.clone(),
-        config(),
-        fx.st.chain.clone(),
-        KeyCache::new(),
-        store,
-    );
+#[sqlx::test(migrator = "afterglow_aggregator::db::MIGRATOR")]
+async fn rebuild_with_failing_store_serves_rebuilt_bundle(db: PgPool) {
+    let fx = fixture(&db).await;
+    let slot = slot_in(10, 27);
     for i in [0, 1, 2, 3] {
         fx.sign(i, slot, MSG_A).await;
     }
-    worker::run_once(&st).await.unwrap();
-    assert_eq!(slot_row(db, slot).await.0, 1);
-    st
-}
+    worker::run_once(&fx.st).await.unwrap();
+    let sha_before = fx.bundle_sha(slot).await.unwrap();
 
-#[sqlx::test(migrator = "afterglow_aggregator::db::MIGRATOR")]
-async fn rebuild_store_failure_stops_serving_tainted_bundle(db: PgPool) {
-    use std::os::unix::fs::PermissionsExt;
-    let fx = fixture(&db).await;
-    let slot = slot_in(10, 27);
-    let dir = tempfile::tempdir().unwrap();
-    let st = finalize_on_local_store(&fx, &db, dir.path(), slot).await;
-    let sha_before = slot_row(&db, slot).await.4;
-
-    // The store refuses writes to the slot's bundle directory.
-    let slot_dir = dir.path().join(format!("bundles/{slot:020}"));
-    std::fs::set_permissions(&slot_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+    // The store refuses every write; the tainted bundle is still replaced,
+    // since the worker only writes the outbox.
+    fx.flaky.fail_puts(true);
     fx.sign(3, slot, MSG_B).await;
-    let res = worker::run_once(&st).await;
-    std::fs::set_permissions(&slot_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
-    assert_eq!(res.unwrap(), 1);
+    assert_eq!(worker::run_once(&fx.st).await.unwrap(), 1);
     let row = slot_row(&db, slot).await;
-    assert_eq!(
-        (row.0, row.1.as_deref()),
-        (2, Some("equivocation_after_finalization"))
-    );
-    assert_eq!(row.4, sha_before);
-    assert_eq!(bundle_status(&st, slot).await, StatusCode::CONFLICT);
+    assert_eq!((row.0, row.1.as_deref(), row.5), (1, None, Some(65)));
+    let sha_after = fx.bundle_sha(slot).await.unwrap();
+    assert_ne!(sha_after, sha_before);
+    let after = fx.outbox_bytes(slot, &sha_after).await.unwrap();
+    assert_eq!(signer_indices(&after), vec![0, 1, 2]);
+    assert_eq!(verify_stored(&fx, &db, &after).await, Ok(65));
+    let (status, _, body) = get_bundle(&fx.st, slot).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, after);
 
-    // Once the store works, the next pass for the slot rebuilds without signer 3.
-    fx.sign(4, slot, MSG_A).await;
-    worker::run_once(&st).await.unwrap();
-    let row = slot_row(&db, slot).await;
-    assert_eq!((row.0, row.5), (1, Some(70)));
-    assert_eq!(bundle_status(&st, slot).await, StatusCode::OK);
+    // Uploads fail and keep both rows; once the store works both are uploaded.
+    let failed = upload::run_once(&fx.st).await.unwrap();
+    assert_eq!(failed.error, 2);
+    assert_eq!(fx.outbox().await.len(), 2);
+    fx.flaky.fail_puts(false);
+    let ok = upload::run_once(&fx.st).await.unwrap();
+    assert_eq!(ok.created, 2);
+    assert!(fx.outbox().await.is_empty());
+    assert!(fx.object_bytes(slot, &sha_before).await.is_some());
+    assert_eq!(fx.object_bytes(slot, &sha_after).await.unwrap(), after);
+    assert_eq!(get_bundle(&fx.st, slot).await.2, after);
 }
 
 #[sqlx::test(migrator = "afterglow_aggregator::db::MIGRATOR")]
-async fn rebuild_mismatched_object_stops_serving_tainted_bundle(db: PgPool) {
+async fn rebuild_with_mismatched_object_serves_outbox_bytes(db: PgPool) {
     let fx = fixture(&db).await;
     let slot = slot_in(10, 28);
     for i in [0, 1, 2, 3] {
@@ -902,11 +978,14 @@ async fn rebuild_mismatched_object_stops_serving_tainted_bundle(db: PgPool) {
     fx.sign(3, slot, MSG_B).await;
     assert_eq!(worker::run_once(&fx.st).await.unwrap(), 1);
     let row = slot_row(&db, slot).await;
-    assert_eq!(
-        (row.0, row.1.as_deref()),
-        (2, Some("equivocation_after_finalization"))
-    );
-    assert_eq!(bundle_status(&fx.st, slot).await, StatusCode::CONFLICT);
+    assert_eq!((row.0, row.4, row.5), (1, Some(sha.to_vec()), Some(65)));
+    let stats = upload::run_once(&fx.st).await.unwrap();
+    assert_eq!((stats.created, stats.mismatch), (1, 1));
+    // The rebuilt bundle stays in the outbox and is served from there.
+    assert_eq!(fx.outbox_bytes(slot, &sha).await.unwrap(), want);
+    let (status, _, body) = get_bundle(&fx.st, slot).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, want);
 }
 
 #[sqlx::test(migrator = "afterglow_aggregator::db::MIGRATOR")]

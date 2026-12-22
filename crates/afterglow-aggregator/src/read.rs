@@ -16,6 +16,7 @@ use axum::{
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
 };
+use bytes::Bytes;
 use object_store::ObjectStoreExt;
 
 use crate::blobs::bundle_key;
@@ -241,14 +242,26 @@ pub async fn bundle(
         sha.ok_or_else(|| ApiError::internal("finalized slot without bundle metadata"))?,
         "bundle_sha256",
     )?;
-    let bytes = state
-        .store
-        .get(&bundle_key(slot, &sha))
-        .await
-        .map_err(|e| ApiError::internal(format!("bundle object for slot {slot}: {e}")))?
-        .bytes()
-        .await
-        .map_err(|e| ApiError::internal(format!("bundle object for slot {slot}: {e}")))?;
+    // Not uploaded yet (or the store holds other bytes at its address): the
+    // outbox row is the bundle. Otherwise the object at its content address.
+    let queued: Option<Vec<u8>> =
+        sqlx::query_scalar("SELECT bytes FROM bundle_outbox WHERE slot = $1 AND sha256 = $2")
+            .bind(slot as i64) // load_slot succeeded, so slot <= i64::MAX
+            .bind(sha.to_vec())
+            .fetch_optional(&state.db)
+            .await
+            .map_err(ApiError::internal)?;
+    let bytes = match queued {
+        Some(b) => Bytes::from(b),
+        None => state
+            .store
+            .get(&bundle_key(slot, &sha))
+            .await
+            .map_err(|e| ApiError::internal(format!("bundle object for slot {slot}: {e}")))?
+            .bytes()
+            .await
+            .map_err(|e| ApiError::internal(format!("bundle object for slot {slot}: {e}")))?,
+    };
 
     let wants_json = headers
         .get_all(header::ACCEPT)

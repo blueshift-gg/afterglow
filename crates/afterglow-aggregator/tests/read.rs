@@ -1,7 +1,7 @@
 mod common;
 use common::*;
 
-use afterglow_aggregator::{http::router, worker};
+use afterglow_aggregator::{http::router, upload, worker};
 use afterglow_core::api::{
     BundleJson, ErrorBody, FinalizedPage, RegistryResponse, SlotStatusResponse, StakesResponse,
     ValidatorsResponse,
@@ -281,6 +281,8 @@ async fn bundle_missing_object_is_500(db: PgPool) {
     let fx = fixture(&db).await;
     let slot = slot_in(10, 1);
     finalize(&fx, slot).await;
+    // Uploaded: the outbox row is gone, so only the object can serve it.
+    assert_eq!(upload::run_once(&fx.st).await.unwrap().created, 1);
     use object_store::ObjectStoreExt;
     let sha: Vec<u8> = sqlx::query_scalar("SELECT bundle_sha256 FROM slots WHERE slot = $1")
         .bind(slot as i64)

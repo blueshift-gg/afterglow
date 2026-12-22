@@ -9,6 +9,7 @@ dependencies = [
  "afterglow-core",
  "afterglow-plugin",
  "anyhow",
+ "async-trait",
  "axum",
  "bs58",
  "bytes",

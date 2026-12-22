@@ -14,6 +14,7 @@ pub mod rpc;
 pub mod slots;
 pub mod stakes;
 pub mod state;
+pub mod upload;
 pub mod worker;
 
 use std::sync::Arc;
@@ -57,8 +58,8 @@ pub async fn serve(
 
 /// Startup steps shared by `main` and the tests: check the genesis hash, load the
 /// epoch schedule and key cache, take one stake snapshot, then spawn the stake
-/// poller, the verification workers, the pruner, the pending-rows gauge and the
-/// HTTP server.
+/// poller, the verification workers, the pruner, the bundle uploader, the
+/// pending-rows gauge and the HTTP server.
 ///
 /// The returned handle completes after `shutdown` is cancelled and everything
 /// has stopped. `db` must already be migrated.
@@ -112,6 +113,7 @@ pub async fn serve_with_pool(
             stop.clone(),
         )),
         tokio::spawn(prune::run(state.clone(), stop.clone())),
+        tokio::spawn(upload::run(state.clone(), stop.clone())),
         tokio::spawn(worker::run_pending_gauge(state.clone(), stop.clone())),
     ];
     for _ in 0..workers {

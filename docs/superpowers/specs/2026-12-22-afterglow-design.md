@@ -187,7 +187,8 @@ rotates the token.
     expected; see Intent).
   - `GET /v1/slots/{slot}/bundle`: the frozen bundle (binary, or JSON via
     `Accept`). (revised 2026-12-23) Served with `Cache-Control: no-cache`;
-    the binary carries `ETag: "<bundle sha256 hex>"`.
+    the binary carries `ETag: "<bundle sha256 hex>"`. Served from the
+    Postgres outbox until uploaded, then from the object store.
   - `GET /v1/validators`: registered identities and keys.
 - **Ingest order.** `POST /v1/attestations` checks, in order: body shape and
   size, 403 `unregistered`, 401 `unauthorized` (Bearer token must hash to the
@@ -298,7 +299,15 @@ rotates the token.
   object storage, keyed by slot (revised 2026-12-23: and content SHA-256,
   `bundles/{slot:020}/{sha256}.bin`, so a rebuilt bundle never overwrites
   an earlier one; old objects are kept); late signatures are appended to a
-  per-epoch object rather than rewriting bundles. After the hot window,
+  per-epoch object rather than rewriting bundles. (revised 2026-12-23) The
+  worker does not write the object itself: on finalize the bundle is
+  written to a `bundle_outbox` table in the worker's transaction, so it is
+  durable in Postgres with the slot, and an uploader task writes it to its
+  key asynchronously and then deletes the row. Until uploaded it is served
+  from Postgres. If the store is unavailable, finalization continues and the
+  outbox grows (watched via `afterglow_bundle_outbox_rows`); a row whose key
+  already holds different bytes is kept and served from Postgres, never
+  overwritten. After the hot window,
   raw signature rows are deleted (revised 2026-12-23: the hot window must
   cover the three epochs a slot accepts attestations, plus a day, and rows
   of a slot still accepting attestations are never pruned); bundles and late-signature objects are

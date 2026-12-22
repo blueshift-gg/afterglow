@@ -1,6 +1,7 @@
 #![allow(dead_code)]
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use afterglow_aggregator::{
     blobs,
@@ -13,7 +14,11 @@ use afterglow_core::crypto::AttestationSigner;
 use afterglow_core::message::Attestation;
 use afterglow_core::registration::Registration;
 use afterglow_core::token::ApiToken;
-use object_store::{ObjectStore, ObjectStoreExt, memory::InMemory};
+use object_store::path::Path;
+use object_store::{
+    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
+    ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload, PutResult, memory::InMemory,
+};
 use sha2::{Digest, Sha256};
 use solana_keypair::Keypair;
 use solana_signer::Signer;
@@ -45,6 +50,7 @@ pub fn config() -> Config {
         prune_interval_secs: 300,
         db_max_connections: 4,
         verify_wait_ms: 1000,
+        upload_interval_ms: 500,
         object_store: ObjectStoreConfig::Local {
             path: "/tmp/x".into(),
         },
@@ -58,9 +64,107 @@ pub struct Signer5 {
     pub reg_id: i64,
 }
 
+/// An object store that delegates to an [`InMemory`] store but fails every
+/// write while `fail_puts` is set. Reads, lists and deletes always work.
+#[derive(Debug)]
+pub struct FlakyStore {
+    pub inner: Arc<InMemory>,
+    fail_puts: AtomicBool,
+}
+
+impl FlakyStore {
+    pub fn new(inner: Arc<InMemory>) -> Self {
+        FlakyStore {
+            inner,
+            fail_puts: AtomicBool::new(false),
+        }
+    }
+
+    pub fn fail_puts(&self, fail: bool) {
+        self.fail_puts.store(fail, Ordering::SeqCst);
+    }
+
+    fn check(&self, location: &Path) -> object_store::Result<()> {
+        if self.fail_puts.load(Ordering::SeqCst) {
+            return Err(object_store::Error::Generic {
+                store: "flaky",
+                source: format!("injected put failure for {location}").into(),
+            });
+        }
+        Ok(())
+    }
+}
+
+impl std::fmt::Display for FlakyStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "FlakyStore({})", self.inner)
+    }
+}
+
+#[async_trait::async_trait]
+impl ObjectStore for FlakyStore {
+    async fn put_opts(
+        &self,
+        location: &Path,
+        payload: PutPayload,
+        opts: PutOptions,
+    ) -> object_store::Result<PutResult> {
+        self.check(location)?;
+        self.inner.put_opts(location, payload, opts).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &Path,
+        opts: PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn MultipartUpload>> {
+        self.check(location)?;
+        self.inner.put_multipart_opts(location, opts).await
+    }
+
+    async fn get_opts(
+        &self,
+        location: &Path,
+        options: GetOptions,
+    ) -> object_store::Result<GetResult> {
+        self.inner.get_opts(location, options).await
+    }
+
+    fn delete_stream(
+        &self,
+        locations: futures_util::stream::BoxStream<'static, object_store::Result<Path>>,
+    ) -> futures_util::stream::BoxStream<'static, object_store::Result<Path>> {
+        self.inner.delete_stream(locations)
+    }
+
+    fn list(
+        &self,
+        prefix: Option<&Path>,
+    ) -> futures_util::stream::BoxStream<'static, object_store::Result<ObjectMeta>> {
+        self.inner.list(prefix)
+    }
+
+    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(
+        &self,
+        from: &Path,
+        to: &Path,
+        options: CopyOptions,
+    ) -> object_store::Result<()> {
+        self.check(to)?;
+        self.inner.copy_opts(from, to, options).await
+    }
+}
+
 pub struct Fx {
     pub st: AppState,
+    /// The backing store: read and write it directly, bypassing `flaky`.
     pub store: Arc<InMemory>,
+    /// The store the state uses; `flaky.fail_puts(true)` makes its writes fail.
+    pub flaky: Arc<FlakyStore>,
     pub signers: Vec<Signer5>,
 }
 
@@ -145,6 +249,7 @@ pub async fn append(db: &PgPool, epoch: u64, reg_id: i64, stake: u64) -> u32 {
 
 pub async fn fixture_with(db: &PgPool, snapshot_epoch: Option<u64>) -> Fx {
     let store = Arc::new(InMemory::new());
+    let flaky = Arc::new(FlakyStore::new(store.clone()));
     let chain = Arc::new(ChainView::new(EpochClock::new(
         solana_epoch_schedule::EpochSchedule::without_warmup(),
     )));
@@ -154,7 +259,7 @@ pub async fn fixture_with(db: &PgPool, snapshot_epoch: Option<u64>) -> Fx {
         config(),
         chain,
         KeyCache::new(),
-        store.clone() as Arc<dyn ObjectStore>,
+        flaky.clone() as Arc<dyn ObjectStore>,
     );
     let mut signers = Vec::new();
     for i in 0..5u8 {
@@ -175,7 +280,12 @@ pub async fn fixture_with(db: &PgPool, snapshot_epoch: Option<u64>) -> Fx {
             .collect();
         snapshot(db, e, &ids).await;
     }
-    Fx { st, store, signers }
+    Fx {
+        st,
+        store,
+        flaky,
+        signers,
+    }
 }
 
 pub async fn fixture(db: &PgPool) -> Fx {
@@ -225,9 +335,8 @@ impl Fx {
         insert_row(&self.st.db, s.identity, s.reg_id, slot, msg, &sig).await
     }
 
-    /// The object named by the slot's stored `bundle_sha256`, or `None` when the
-    /// slot has no bundle (or no object exists at that key).
-    pub async fn bundle_bytes(&self, slot: u64) -> Option<Vec<u8>> {
+    /// The slot's stored `bundle_sha256`, if any.
+    pub async fn bundle_sha(&self, slot: u64) -> Option<[u8; 32]> {
         let sha: Option<Vec<u8>> =
             sqlx::query_scalar("SELECT bundle_sha256 FROM slots WHERE slot = $1")
                 .bind(slot as i64)
@@ -235,8 +344,43 @@ impl Fx {
                 .await
                 .unwrap()
                 .flatten();
-        let sha: [u8; 32] = sha?.try_into().unwrap();
-        match self.store.get(&blobs::bundle_key(slot, &sha)).await {
+        sha.map(|s| s.try_into().unwrap())
+    }
+
+    /// The bytes the bundle endpoint would serve for the slot's stored
+    /// `bundle_sha256`: the outbox row if present, else the object at its key.
+    /// `None` when the slot has no bundle or neither exists.
+    pub async fn bundle_bytes(&self, slot: u64) -> Option<Vec<u8>> {
+        let sha = self.bundle_sha(slot).await?;
+        if let Some(b) = self.outbox_bytes(slot, &sha).await {
+            return Some(b);
+        }
+        self.object_bytes(slot, &sha).await
+    }
+
+    /// The outbox row's bytes for (slot, sha), if the row exists.
+    pub async fn outbox_bytes(&self, slot: u64, sha: &[u8; 32]) -> Option<Vec<u8>> {
+        sqlx::query_scalar("SELECT bytes FROM bundle_outbox WHERE slot = $1 AND sha256 = $2")
+            .bind(slot as i64)
+            .bind(sha.to_vec())
+            .fetch_optional(&self.st.db)
+            .await
+            .unwrap()
+    }
+
+    /// Every outbox row as (slot, sha256, attempts, last_error), ordered.
+    pub async fn outbox(&self) -> Vec<(i64, Vec<u8>, i32, Option<String>)> {
+        sqlx::query_as(
+            "SELECT slot, sha256, attempts, last_error FROM bundle_outbox ORDER BY slot, sha256",
+        )
+        .fetch_all(&self.st.db)
+        .await
+        .unwrap()
+    }
+
+    /// The object at `bundle_key(slot, sha)` in the backing store, if any.
+    pub async fn object_bytes(&self, slot: u64, sha: &[u8; 32]) -> Option<Vec<u8>> {
+        match self.store.get(&blobs::bundle_key(slot, sha)).await {
             Ok(r) => Some(r.bytes().await.unwrap().to_vec()),
             Err(object_store::Error::NotFound { .. }) => None,
             Err(e) => panic!("{e}"),

@@ -40,6 +40,7 @@ tracing-subscriber.workspace = true
 libc = "0.2"
 afterglow-plugin = { path = "../afterglow-plugin" }
 futures-util.workspace = true
+async-trait.workspace = true
 mockito.workspace = true
 tempfile.workspace = true
 http-body-util.workspace = true

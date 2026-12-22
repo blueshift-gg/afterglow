@@ -2,11 +2,13 @@
 //! tallies each slot and freezes a bundle when a slot reaches the threshold.
 //! Every pass that brings new rows for a slot re-evaluates it, so an
 //! equivocator found later can rebuild a finalized slot's bundle without it or
-//! resolve a conflict it caused. Bundle objects are content-addressed and never
-//! rewritten.
+//! resolve a conflict it caused.
 //!
 //! Everything from claim to commit happens in one transaction. Slots are processed
 //! in ascending order so concurrent workers lock `slots` rows in the same order.
+//! The worker never touches the object store: a frozen bundle is written to
+//! `bundle_outbox` in the same transaction, and [`crate::upload`] moves it to
+//! its content-addressed object afterwards.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -16,17 +18,12 @@ use afterglow_core::bundle::Bundle;
 use afterglow_core::crypto::verify_attestation;
 use afterglow_core::message::Attestation;
 use anyhow::{Context, anyhow, bail};
-use bytes::Bytes;
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 use sqlx::{PgConnection, Row};
 use tokio_util::sync::CancellationToken;
 
-use crate::blobs::{self, PutOutcome};
-use crate::slots::{
-    Current, Decision, EQUIVOCATION_AFTER_FINALIZATION, Message, SlotStatus, Tally, Vote, decide,
-    tally,
-};
+use crate::slots::{Current, Decision, Message, SlotStatus, Tally, Vote, decide, tally};
 use crate::state::AppState;
 
 const IDLE: Duration = Duration::from_millis(200);
@@ -400,32 +397,17 @@ async fn process_slot(
                 .iter()
                 .find(|t| t.message == message)
                 .ok_or_else(|| anyhow!("frozen message has no tally"))?;
-            // A Freeze from Finalized replaces a tainted bundle: if it cannot be
-            // stored, stop serving the old one rather than fail the whole pass.
-            let rebuild = status == SlotStatus::Finalized;
-            if freeze(tx, state, slot, epoch, total, t, &equivocators, rebuild).await? {
-                match status {
-                    SlotStatus::Finalized => {
-                        tracing::info!(slot, "bundle rebuilt without equivocators");
-                    }
-                    SlotStatus::Conflicting => {
-                        tracing::info!(slot, from = reason.as_deref(), "slot re-evaluated");
-                    }
-                    _ => {}
+            freeze(tx, state, slot, epoch, total, t, &equivocators).await?;
+            match status {
+                SlotStatus::Finalized => {
+                    tracing::info!(slot, "bundle rebuilt without equivocators");
                 }
-                outcome.finalized = status != SlotStatus::Finalized;
-            } else if rebuild {
-                // The tainted bundle could not be replaced: stop serving it.
-                // The next pass for the slot tries again (top == frozen).
-                set_status(
-                    tx,
-                    slot_i,
-                    SlotStatus::Conflicting,
-                    Some(EQUIVOCATION_AFTER_FINALIZATION),
-                )
-                .await?;
-                outcome.conflicting = true;
+                SlotStatus::Conflicting => {
+                    tracing::info!(slot, from = reason.as_deref(), "slot re-evaluated");
+                }
+                _ => {}
             }
+            outcome.finalized = status != SlotStatus::Finalized;
         }
         Decision::Unfreeze => {
             tracing::info!(slot, from = reason.as_deref(), "slot re-evaluated");
@@ -557,14 +539,10 @@ async fn write_tallies(
     Ok(())
 }
 
-/// Build and store a fresh bundle for `t.message`, then mark the slot finalized
-/// with it and flag exactly its signers `in_bundle`. The object key is the
-/// bundle's sha256, so an existing object at that key holds the same bytes
-/// (e.g. written by a run that crashed before committing) and is adopted.
-/// Returns whether the slot is now finalized with the new bundle. With
-/// `fail_closed`, an object-store error is logged and returns false instead of
-/// failing the pass.
-#[allow(clippy::too_many_arguments)]
+/// Build a fresh bundle for `t.message`, queue it in `bundle_outbox`, then
+/// mark the slot finalized with it and flag exactly its signers `in_bundle`.
+/// The outbox row is keyed by (slot, sha256), so an identical bundle frozen
+/// again (e.g. re-frozen after a conflict resolves) reuses the existing row.
 async fn freeze(
     tx: &mut PgConnection,
     state: &AppState,
@@ -573,36 +551,21 @@ async fn freeze(
     total: u64,
     t: &Tally,
     equivocators: &[[u8; 32]],
-    fail_closed: bool,
-) -> anyhow::Result<bool> {
+) -> anyhow::Result<()> {
     let frozen = build_bundle(tx, state, slot, epoch, total, t, equivocators).await?;
-    let bytes = Bytes::from(frozen.encode());
+    let bytes = frozen.encode();
     let sha: [u8; 32] = Sha256::digest(&bytes).into();
-    let key = blobs::bundle_key(slot, &sha);
-    let put = match blobs::put_once(state.store.as_ref(), &key, bytes.clone()).await {
-        Ok(put) => put,
-        Err(e) if fail_closed => {
-            tracing::error!(slot, error = %format!("{e:#}"), "storing rebuilt bundle failed");
-            return Ok(false);
-        }
-        Err(e) => return Err(e),
-    };
-    match put {
-        PutOutcome::Created => {}
-        PutOutcome::AlreadyExists(existing) if existing == bytes => {
-            tracing::info!(slot, "adopting existing bundle object");
-        }
-        PutOutcome::AlreadyExists(_) => {
-            tracing::error!(
-                slot,
-                %key,
-                "existing bundle object does not match its content address; not freezing"
-            );
-            return Ok(false);
-        }
-    }
-
     let slot_i = to_i64(slot, "slot")?;
+    sqlx::query(
+        "INSERT INTO bundle_outbox (slot, sha256, bytes) VALUES ($1, $2, $3)
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(slot_i)
+    .bind(sha.to_vec())
+    .bind(&bytes)
+    .execute(&mut *tx)
+    .await?;
+
     let (block_id, bank_hash) = t.message;
     sqlx::query(
         "UPDATE slots SET status = 1, reason = NULL, block_id = $2, bank_hash = $3,
@@ -639,7 +602,7 @@ async fn freeze(
     .execute(&mut *tx)
     .await?;
     tracing::info!(slot, signed_stake = frozen.signed_stake, "slot finalized");
-    Ok(true)
+    Ok(())
 }
 
 async fn build_bundle(

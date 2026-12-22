@@ -20,8 +20,9 @@ use afterglow_core::registration::Registration;
 use afterglow_core::token::ApiToken;
 use afterglow_plugin::sender::{Sender, SenderConfig};
 use mockito::{Matcher, Server, ServerGuard};
-use object_store::{ObjectStore, memory::InMemory};
+use object_store::{ObjectStore, ObjectStoreExt, memory::InMemory};
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use solana_keypair::Keypair;
 use solana_signer::Signer;
 use sqlx::PgPool;
@@ -131,7 +132,7 @@ async fn e2e_plugin_to_bundle(db: PgPool) {
     let base = format!("http://{}", listener.local_addr().unwrap());
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let shutdown = CancellationToken::new();
-    let handle = serve_with_pool(cfg, db, listener, store, shutdown.clone())
+    let handle = serve_with_pool(cfg, db, listener, store.clone(), shutdown.clone())
         .await
         .unwrap();
 
@@ -244,6 +245,30 @@ async fn e2e_plugin_to_bundle(db: PgPool) {
         Ok(75)
     );
 
+    // The uploader spawned by serve moves the bundle into the store; the
+    // endpoint keeps serving identical bytes.
+    let key = afterglow_aggregator::blobs::bundle_key(slot, &Sha256::digest(&bytes).into());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let uploaded = loop {
+        match store.get(&key).await {
+            Ok(r) => break r.bytes().await.unwrap(),
+            Err(object_store::Error::NotFound { .. }) => {}
+            Err(e) => panic!("{e}"),
+        }
+        assert!(Instant::now() < deadline, "bundle not uploaded");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert_eq!(uploaded, bytes);
+    let again = http
+        .get(format!("{base}/v1/slots/{slot}/bundle"))
+        .send()
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    assert_eq!(again, bytes);
+
     let metrics = http
         .get(format!("{base}/metrics"))
         .send()
@@ -258,6 +283,10 @@ async fn e2e_plugin_to_bundle(db: PgPool) {
     );
     assert!(
         metrics.contains("afterglow_attestations_enqueued_total 3"),
+        "{metrics}"
+    );
+    assert!(
+        metrics.contains("afterglow_bundle_uploads_total{result=\"created\"} 1"),
         "{metrics}"
     );
 
