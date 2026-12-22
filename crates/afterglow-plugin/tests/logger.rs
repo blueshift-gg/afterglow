@@ -38,7 +38,7 @@ fn setup_logger_routes_plugin_logs_to_host_logger() {
         &cfg,
         serde_json::to_vec(&json!({
             "libpath": "/nonexistent/libafterglow_plugin.so",
-            "aggregator_url": "http://127.0.0.1:1",
+            "aggregator_url": "http://user:hunter2@127.0.0.1:1",
             "key_file": key,
             "genesis_hash": bs58::encode([9u8; 32]).into_string(),
             "identity": bs58::encode([7u8; 32]).into_string(),
@@ -53,9 +53,12 @@ fn setup_logger_routes_plugin_logs_to_host_logger() {
 
     let lines = capture.0.lock().unwrap();
     assert!(
-        lines.iter().any(|l| l.starts_with("INFO afterglow: loaded")),
+        lines
+            .iter()
+            .any(|l| l.starts_with("INFO afterglow: loaded (aggregator http://127.0.0.1:1,")),
         "{lines:?}"
     );
+    assert!(!lines.iter().any(|l| l.contains("hunter2")), "{lines:?}");
     assert!(
         lines.iter().any(|l| l.starts_with("INFO afterglow: unloaded")),
         "{lines:?}"

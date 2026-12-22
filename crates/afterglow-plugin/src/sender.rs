@@ -136,12 +136,22 @@ impl Sender {
         let seq = st.next_seq;
         st.next_seq += 1;
         st.queue.push_back((seq, w));
+        let first_overflow = st.stats.dropped_overflow == 0;
+        let mut overflowed = false;
         while st.queue.len() > self.max_queued {
             st.queue.pop_front();
             st.stats.dropped_overflow += 1;
+            overflowed = true;
         }
         drop(st);
         self.shared.cv.notify_all();
+        if first_overflow && overflowed {
+            log::warn!(
+                "afterglow sender: queue full ({} attestations), dropping oldest; \
+                 the aggregator is unreachable or too slow (further drops are counted, not logged)",
+                self.max_queued
+            );
+        }
     }
 
     pub fn stats(&self) -> SenderStats {
@@ -294,6 +304,21 @@ fn run(shared: &Shared, cfg: &SenderConfig) {
     }
 }
 
+/// Longest aggregator error body that is logged.
+const MAX_LOGGED_BODY: usize = 512;
+
+/// At most `max` bytes of `s`, cut at a char boundary.
+fn truncate_utf8(s: &str, max: usize) -> &str {
+    if s.len() <= max {
+        return s;
+    }
+    let mut end = max;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
 fn post(client: &reqwest::blocking::Client, url: &str, batch: &AttestationBatch) -> Outcome {
     let body = match serde_json::to_vec(batch) {
         Ok(b) => b,
@@ -317,13 +342,34 @@ fn post(client: &reqwest::blocking::Client, url: &str, batch: &AttestationBatch)
                 Outcome::Retry
             } else {
                 let text = resp.text().unwrap_or_default();
-                log::error!("afterglow sender: batch rejected with {status}: {text}");
+                log::error!(
+                    "afterglow sender: batch rejected with {status}, dropped (not retried): {}",
+                    truncate_utf8(&text, MAX_LOGGED_BODY)
+                );
                 Outcome::Rejected
             }
         }
         Err(e) => {
-            log::warn!("afterglow sender: transport error, will retry: {e}");
+            // without_url: the URL may carry credentials (userinfo).
+            log::warn!(
+                "afterglow sender: transport error, will retry: {}",
+                e.without_url()
+            );
             Outcome::Retry
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncate_utf8_bounds_and_char_boundary() {
+        assert_eq!(truncate_utf8("abc", 512), "abc");
+        let long = "x".repeat(2000);
+        assert_eq!(truncate_utf8(&long, 512).len(), 512);
+        // 'é' is 2 bytes: cutting at 3 must back off to 2.
+        assert_eq!(truncate_utf8("ééé", 3), "é");
     }
 }

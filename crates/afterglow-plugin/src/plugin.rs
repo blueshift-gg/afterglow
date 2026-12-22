@@ -8,6 +8,7 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     path::Path,
     sync::{
+        Arc,
         atomic::{AtomicU64, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError},
     },
@@ -28,7 +29,7 @@ use agave_geyser_plugin_interface::{
 use crate::{
     config::{self, DEFAULT_EVENT_CHANNEL_CAPACITY, PluginConfig},
     pairing::{Event, Outcome, Pairer, PairingConfig},
-    sender::{Sender, SenderConfig},
+    sender::{Sender, SenderConfig, SenderStats},
 };
 
 /// How long the worker waits for an event before ticking the pairer.
@@ -38,6 +39,8 @@ const TICK: Duration = Duration::from_secs(1);
 const SENDER_SHUTDOWN: Duration = Duration::from_secs(5);
 /// Certificates seen but no root for this long: warn about `--rpc-port`.
 pub const MISSING_ROOTS_WARN_AFTER: Duration = Duration::from_secs(60);
+/// How often the worker logs a stats summary (only if something changed).
+pub const STATS_INTERVAL: Duration = Duration::from_secs(60);
 
 struct Loaded {
     events: SyncSender<Event>,
@@ -47,7 +50,8 @@ struct Loaded {
 #[derive(Default)]
 pub struct AfterglowPlugin {
     loaded: Option<Loaded>,
-    dropped: AtomicU64,
+    /// Shared with the worker for its periodic stats summary.
+    dropped: Arc<AtomicU64>,
 }
 
 impl std::fmt::Debug for AfterglowPlugin {
@@ -123,12 +127,13 @@ impl GeyserPlugin for AfterglowPlugin {
             .max(1);
         let (tx, rx) = mpsc::sync_channel(capacity);
         let pairer = Pairer::new(pairing_config(&cfg));
+        let dropped = self.dropped.clone();
 
         let worker = match thread::Builder::new()
             .name("afterglow-worker".into())
             .spawn(move || {
                 let r = catch_unwind(AssertUnwindSafe(|| {
-                    run_worker(&rx, pairer, &signer, &genesis, &sender)
+                    run_worker(&rx, pairer, &signer, &genesis, &sender, &dropped)
                 }));
                 if let Err(p) = r {
                     log::error!("afterglow: worker thread panicked: {}", panic_msg(&*p));
@@ -142,7 +147,7 @@ impl GeyserPlugin for AfterglowPlugin {
         self.loaded = Some(Loaded { events: tx, worker });
         log::info!(
             "afterglow: loaded (aggregator {}, identity {})",
-            cfg.aggregator_url,
+            redact_userinfo(&cfg.aggregator_url),
             cfg.identity
         );
         Ok(())
@@ -269,9 +274,12 @@ fn run_worker(
     signer: &AttestationSigner,
     genesis: &[u8; 32],
     sender: &Sender,
+    dropped_events: &AtomicU64,
 ) {
     let mut roots = RootWatch::default();
     let mut sender_dead_logged = false;
+    let mut skipped = 0u64;
+    let mut reporter = StatsReporter::new(Instant::now());
     loop {
         let outcomes = match rx.recv_timeout(TICK) {
             Ok(ev) => {
@@ -292,10 +300,16 @@ fn run_worker(
                     slot,
                     block_id,
                     reason,
-                } => log::warn!(
-                    "afterglow: skipped slot {slot} block {}: {reason:?}",
-                    hex32(&block_id)
-                ),
+                } => {
+                    skipped += 1;
+                    // Once the --rpc-port warning has fired it explains the
+                    // skips; logging each one at warn would only be noise.
+                    log::log!(
+                        skipped_log_level(roots.warned),
+                        "afterglow: skipped slot {slot} block {}: {reason:?}",
+                        hex32(&block_id)
+                    );
+                }
             }
         }
         if roots.should_warn(Instant::now()) {
@@ -306,10 +320,91 @@ fn run_worker(
                 MISSING_ROOTS_WARN_AFTER.as_secs()
             );
         }
+        let summary = StatsSummary {
+            sender: sender.stats(),
+            dropped_events: dropped_events.load(Ordering::Relaxed),
+            skipped,
+        };
+        if let Some(line) = reporter.poll(Instant::now(), summary) {
+            log::info!("{line}");
+        }
         if !sender_dead_logged && !sender.is_alive() {
             sender_dead_logged = true;
             log::error!("afterglow: sender thread has exited; attestations are not delivered");
         }
+    }
+}
+
+/// Skips log at warn until the `--rpc-port` warning has fired, then at debug.
+pub fn skipped_log_level(root_warning_fired: bool) -> log::Level {
+    if root_warning_fired {
+        log::Level::Debug
+    } else {
+        log::Level::Warn
+    }
+}
+
+/// Counters reported in the periodic summary.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StatsSummary {
+    pub sender: SenderStats,
+    pub dropped_events: u64,
+    pub skipped: u64,
+}
+
+impl std::fmt::Display for StatsSummary {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "afterglow: stats: sent {}, dropped overflow {}, dropped rejected {}, retries {}, \
+             dropped events {}, skipped {}",
+            self.sender.sent,
+            self.sender.dropped_overflow,
+            self.sender.dropped_rejected,
+            self.sender.retries,
+            self.dropped_events,
+            self.skipped
+        )
+    }
+}
+
+/// Emits a summary line every `STATS_INTERVAL`, only if a counter changed
+/// since the last summary (all-zero counts as unchanged from start).
+pub struct StatsReporter {
+    next_at: Instant,
+    last: StatsSummary,
+}
+
+impl StatsReporter {
+    pub fn new(now: Instant) -> Self {
+        Self {
+            next_at: now + STATS_INTERVAL,
+            last: StatsSummary::default(),
+        }
+    }
+
+    pub fn poll(&mut self, now: Instant, current: StatsSummary) -> Option<String> {
+        if now < self.next_at {
+            return None;
+        }
+        self.next_at = now + STATS_INTERVAL;
+        if current == self.last {
+            return None;
+        }
+        self.last = current;
+        Some(current.to_string())
+    }
+}
+
+/// Strips `user:pass@` from a URL's authority so credentials are not logged.
+pub fn redact_userinfo(url: &str) -> String {
+    let start = url.find("://").map_or(0, |i| i + 3);
+    let end = url[start..]
+        .find(['/', '?', '#'])
+        .map_or(url.len(), |i| start + i);
+    match url[start..end].rfind('@') {
+        Some(at) => format!("{}{}", &url[..start], &url[start + at + 1..]),
+        None => url.to_string(),
     }
 }
 
@@ -363,6 +458,41 @@ mod tests {
     use super::*;
 
     const W: Duration = MISSING_ROOTS_WARN_AFTER;
+
+    #[test]
+    fn redact_userinfo_strips_credentials() {
+        assert_eq!(
+            redact_userinfo("https://user:pa@ss@agg.example:8443/p?q=a@b"),
+            "https://agg.example:8443/p?q=a@b"
+        );
+        assert_eq!(redact_userinfo("http://u@h/"), "http://h/");
+        assert_eq!(redact_userinfo("http://h:1/a@b"), "http://h:1/a@b");
+        assert_eq!(redact_userinfo("http://127.0.0.1:1"), "http://127.0.0.1:1");
+    }
+
+    #[test]
+    fn skipped_level_drops_to_debug_after_root_warning() {
+        assert_eq!(skipped_log_level(false), log::Level::Warn);
+        assert_eq!(skipped_log_level(true), log::Level::Debug);
+    }
+
+    #[test]
+    fn stats_reporter_only_on_interval_and_change() {
+        let t0 = Instant::now();
+        let mut r = StatsReporter::new(t0);
+        let mut s = StatsSummary::default();
+        assert_eq!(r.poll(t0 + STATS_INTERVAL, s), None, "nothing happened");
+        s.sender.sent = 3;
+        assert_eq!(r.poll(t0 + STATS_INTERVAL, s), None, "interval not elapsed");
+        let line = r.poll(t0 + STATS_INTERVAL * 2, s).unwrap();
+        assert!(line.contains("sent 3"), "{line}");
+        assert_eq!(r.poll(t0 + STATS_INTERVAL * 3, s), None, "unchanged");
+        s.skipped = 1;
+        s.dropped_events = 2;
+        let line = r.poll(t0 + STATS_INTERVAL * 4, s).unwrap();
+        assert!(line.contains("skipped 1"), "{line}");
+        assert!(line.contains("dropped events 2"), "{line}");
+    }
 
     #[test]
     fn missing_roots_decision() {
