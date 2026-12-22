@@ -1,0 +1,250 @@
+# Afterglow: post-quantum attestations of Alpenglow finality
+
+Date: 2026-12-22
+
+## Intent
+
+Alpenglow finalizes blocks with BLS aggregate signatures, which are not
+quantum-safe. Afterglow adds a parallel, quantum-safe record of finality:
+each participating validator signs every block for which it sees a
+finality certificate, using its own ML-DSA-44 (FIPS 204) key, and sends that
+signature to an aggregator. The aggregator collects signatures per slot,
+weighs them by stake, and publishes a bundle anyone can verify once a slot
+has signatures covering enough stake ("PQ-finalized").
+
+**Only certificate slots are signed (decided).** Ancestors finalized
+implicitly, without their own certificate, are not signed. They are still
+covered: each block's `block_id` commits to its parent's, so a PQ-finalized
+block vouches for its whole ancestry. `/v1/finalized` therefore has gaps by
+design, and the API docs must say so. Consumers checking an uncovered slot
+walk back from the next PQ-finalized descendant.
+
+**Built for mainnet scale (decided).** Assume ~1,000+ signing validators and
+a certificate on most slots: on the order of 500 GB/day of raw ML-DSA
+signatures (~2.4 KB each). Storage and bundle design below follow from this.
+
+## Goals
+
+- A geyser plugin that runs inside an unmodified Agave (Alpenglow) validator,
+  learns finalized blocks from block footers, signs them with ML-DSA-44, and
+  posts the signatures to the aggregator.
+- An aggregator HTTP service that registers validators' ML-DSA keys,
+  accepts and verifies attestations, tracks stake per epoch, decides when a
+  slot is PQ-finalized, and serves verifiable bundles.
+- A shared crate defining the signed message, the crypto wrapper and the API
+  types, so plugin and aggregator cannot drift.
+
+## Non-goals
+
+- Patching Agave. No new validator callbacks; the plugin uses only the stock
+  geyser interface.
+- Sub-block latency. Attestations trail finality by one or more blocks (the
+  finality certificate rides in a later block's footer).
+- Checking whether the local validator itself voted. The certificate bitmap
+  can omit validators who did vote, and the bitmap index mapping is not yet
+  established. Deferred; may be added later as an informational field.
+- Replacing or verifying the BLS certificates.
+
+## Anti-goals
+
+- Anything that can stall, slow or crash the validator. Geyser callbacks
+  must return immediately; no network or disk I/O on the callback path.
+- The plugin touching the validator identity keypair.
+- Signing anything other than finalized blocks, or anything ambiguous about
+  which cluster or block it refers to.
+
+## Constraints and facts established
+
+- Target: `agave-geyser-plugin-interface` 8.0.0. It provides
+  `notify_block_footer(ReplicaBlockFooterInfoVersions, bank_id)`, gated by
+  `block_footer_notifications_enabled()`. The payload is
+  `VersionedBlockFooter::V1(BlockFooterV1)` with `bank_hash`,
+  `block_producer_time_nanos`, `block_user_agent`, and
+  `block_final_cert: Option<BlockFinalizationCert>` (`slot`, `block_id`,
+  `final_aggregate`, `notar_aggregate`). The certificate in a footer
+  finalizes an *earlier* slot than the footer's own.
+- Bank-scoped statuses (`Rooted`, `Confirmed`, `Processed`, `Dead`) arrive
+  via `update_bank_status(slot, parent, status, bank_id)`.
+- Geyser plugins are dynamically loaded Rust dylibs with no stable ABI: the
+  plugin must be built with the same Agave interface version and rustc as
+  the validator it loads into. The release process must document the
+  matching validator version.
+- Under Alpenglow votes are not transactions, so the plugin has no view of
+  the validator's own votes.
+
+## Approaches considered
+
+1. **Plugin-only, reading finality from block footers. Chosen.** Works on a
+   stock validator, single artifact for operators. Costs: attestation lag of
+   one or more blocks; signing and network code live inside the validator
+   process (mitigated by the anti-goals above).
+2. Patched Agave exposing Votor vote/certificate events. Immediate, exact
+   "I voted" check, but every operator must run a fork. Rejected for
+   adoption.
+3. Thin plugin forwarding footers to a local sidecar that holds the key and
+   does network I/O. Best isolation, but two things to deploy. Kept as the
+   upgrade path: the plugin's signer/sender should sit behind a boundary
+   that could later move out of process.
+
+## Design
+
+### Workspace
+
+One Cargo workspace in this directory:
+
+- `afterglow-core` (lib): attestation message encoding, ML-DSA-44
+  sign/verify wrapper, registration message, API request/response types.
+- `afterglow-plugin` (cdylib): the geyser plugin.
+- `afterglow-aggregator` (bin): the HTTP service.
+- `afterglow-cli` (bin), operator tooling: generate an ML-DSA key, build the
+  registration message, submit a signed registration. May be folded into
+  another crate at the builder's discretion.
+
+### The attestation message
+
+A fixed, domain-separated byte encoding, defined once in `afterglow-core`:
+
+```
+domain tag      "afterglow-attestation"   (fixed bytes)
+version         u8 = 1
+genesis_hash    [u8; 32]   cluster the block belongs to
+slot            u64 LE
+block_id        [u8; 32]   from the finality certificate
+bank_hash       [u8; 32]   from the finalized block's own footer
+```
+
+Signed with ML-DSA-44 (pure, not pre-hash) using a FIPS 204 context string
+equal to the domain tag. `genesis_hash` comes from plugin config (geyser
+does not expose it); the aggregator is configured with the same value and
+rejects mismatches.
+
+### Plugin behavior
+
+- **Footer intake:** on `notify_block_footer`, copy what is needed (slot,
+  bank_id, bank_hash, and the certificate's slot and block_id if present)
+  into owned values and push onto a bounded channel. Nothing else on the
+  callback path.
+- **Pairing:** a worker thread keeps a bounded map of recent footers keyed
+  by bank_id and by slot. When a certificate for slot S with block_id B
+  arrives, it needs the bank_hash of the finalized block at S. Use the
+  footer belonging to the bank that is rooted at slot S (from
+  `update_bank_status(.., Rooted, bank_id)`), so forks and duplicate blocks
+  at the same slot resolve to the right footer. If S has exactly one footer
+  and no root yet, wait a bounded time for the root before giving up and
+  logging the slot as skipped. Each (slot, block_id) is signed at most once.
+- **Signing:** produce the message above and sign with the configured key.
+- **Sending:** batch attestations and POST to the aggregator from a
+  background thread with retry and exponential backoff. The queue is bounded
+  and in-memory; on overflow drop the oldest and log/count it. Attestations
+  pending at shutdown are lost (acceptable for v1).
+- **Config (JSON, as geyser requires):** `libpath`, aggregator URL,
+  ML-DSA key file path, genesis hash, validator identity pubkey (sent with
+  each batch so the aggregator can look up the registered key), queue and
+  buffer limits.
+- **Key file:** the 32-byte ML-DSA-44 seed (`xi`), file mode 0600; the
+  expanded key is derived at load. Generated by `afterglow-cli`.
+
+### Registration
+
+1. Operator runs `afterglow-cli keygen` → key file + ML-DSA public key.
+2. `afterglow-cli registration-message` prints a message binding
+   (genesis_hash, validator identity pubkey, ML-DSA public key, a
+   timestamp).
+3. Operator signs it with the identity key using Solana's off-chain message
+   signing (`solana sign-offchain-message`), so the identity key never
+   touches Afterglow code.
+4. `afterglow-cli register` submits message + Ed25519 signature; the
+   aggregator verifies and stores it. A newer registration for the same
+   identity replaces the old key (key rotation); attestations are checked
+   against the key that was registered when they were received.
+
+### Aggregator behavior
+
+- **API (HTTP/JSON):**
+  - `POST /v1/registrations`: register or rotate a key.
+  - `POST /v1/attestations`: batch of {slot, block_id, bank_hash,
+    signature} plus the sender's identity pubkey. Each is verified against
+    the registered key; invalid ones are rejected individually.
+  - `GET /v1/slots/{slot}`: status (pending / PQ-finalized / conflicting),
+    stake covered, and when finalized the bundle.
+  - `GET /v1/finalized?from=&limit=`: list PQ-finalized slots (gaps
+    expected; see Intent).
+  - `GET /v1/slots/{slot}/bundle`: the frozen bundle (binary, or JSON via
+    `Accept`).
+  - `GET /v1/validators`: registered identities and keys.
+- **No trusted chain source for block contents.** The aggregator groups
+  signatures by the exact signed message. A slot becomes PQ-finalized when
+  one message for it has signatures covering at least the threshold
+  (configurable, default 60%) of the epoch's total active stake. If two
+  different messages for the same slot each get signatures, the slot is
+  flagged `conflicting` and both are kept as evidence.
+- **Stake:** fetched per epoch from a Solana RPC endpoint (`getVoteAccounts`,
+  activated stake by node identity) and frozen for that epoch. Only
+  validators with stake in that epoch count toward the threshold.
+- **Conflicts and equivocation** (designer's call): a slot with two or more
+  distinct signed messages is `conflicting` and is never reported as
+  PQ-finalized, even if one message passes the threshold; all messages are
+  kept as evidence. A validator that signs two different messages for the
+  same slot is recorded as equivocating, and its signatures do not count
+  toward any threshold for that slot.
+- **Bundle immutability** (designer's call): the bundle is frozen when the
+  slot first crosses the threshold. Later valid attestations are stored and
+  shown in the slot status, but never change the bundle, so it can be
+  cached indefinitely. A slot that later becomes `conflicting` stops being
+  served as PQ-finalized, with its status saying why.
+- **Stake snapshots** (designer's call): at the start of each epoch the
+  aggregator fetches and stores that epoch's stakes, and publishes them at
+  `GET /v1/epochs/{epoch}/stakes`. If the aggregator missed an epoch's
+  snapshot (it was down across the boundary), slots in that epoch are
+  stored but marked `no_stake_snapshot` and never PQ-finalized. Stake is
+  never borrowed from another epoch.
+- **Epoch registry** (designer's call): public keys (~1.3 KB) and
+  registrations are not repeated per slot. For each epoch the aggregator
+  publishes one registry at `GET /v1/epochs/{epoch}/registry`: an ordered
+  list of (signer index, identity, stake, ML-DSA public key, registration
+  message + Ed25519 signature), plus its hash. A key rotated mid-epoch gets
+  a new signer index appended, so indices are stable within an epoch.
+- **Bundle** (designer's call): compact binary encoding (defined in
+  `afterglow-core`, versioned): the message fields, genesis hash, epoch,
+  threshold, the epoch registry hash, a signer bitmap over registry
+  indices, and the ML-DSA signatures in index order. A consumer verifies
+  it offline with the epoch registry and a trusted stake snapshot. A JSON
+  view of the same data is served for debugging, not as the canonical form.
+- **Storage** (designer's call): Postgres holds metadata (registrations,
+  registries, stake snapshots, slot status, signer sets) and a hot window
+  of raw signatures (configurable, default 7 days) while slots are still
+  collecting. When a bundle freezes it is written once to S3-compatible
+  object storage, keyed by slot; late signatures are appended to a
+  per-epoch object rather than rewriting bundles. After the hot window,
+  raw signature rows are deleted; bundles and late-signature objects are
+  retained under a configurable policy (default: forever). Storage sits
+  behind a trait so a local filesystem backend can be used in tests and
+  dev.
+- **Ingest throughput:** ML-DSA-44 verification of ~2,500+ signatures per
+  second sustained, plus bursts after outages. Verification runs on a
+  worker pool sized to cores, not on request handlers; batches are
+  acknowledged after durable enqueue, and their verification results
+  become visible in slot status afterwards.
+- **Abuse:** attestations from unregistered identities are rejected without
+  verification; per-identity rate limits.
+
+### Stack (builder's calls unless noted)
+
+Rust throughout. HTTP server `axum`, client `reqwest` (blocking or a small
+dedicated runtime in the plugin; never on the callback thread). ML-DSA from
+a maintained FIPS 204 implementation (e.g. RustCrypto `ml-dsa`, `fips204`
+or `libcrux-ml-dsa`); pick one, pin it, and test against the NIST KATs.
+
+## Left to the builder
+
+- Verify that `Rooted` under Alpenglow corresponds to finalized blocks, and
+  that the rooted bank_id at slot S matches the certificate's block_id at S.
+  If the bank's block_id is obtainable, compare directly; if pairing proves
+  unreliable, raise it before going further.
+- Confirm whether Agave replay validates the certificate inside a footer
+  before the footer is passed to geyser. If not, the plugin is trusting the
+  block producer, and this must be raised.
+- Exact API field names, error formats, pagination.
+- Testing strategy for the plugin (unit tests with synthetic footers at
+  minimum; an Alpenglow local cluster run if feasible).
+- Metrics and logging detail.
