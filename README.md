@@ -60,9 +60,11 @@ plugin, `cdylib`), `afterglow-cli` (the `afterglow` operator tool).
   notifications to plugins, so the plugin signs nothing. It logs a warning
   after 60 s of certificates with no roots.
 - **ABI.** Geyser plugins are loaded as a Rust `cdylib` with no stable ABI.
-  Build the plugin with the same Agave geyser interface version and the same
-  rustc as the validator. Tested against Agave `v5.0.0-alpha.2`
-  (`agave-geyser-plugin-interface =8.0.0`) built with rustc 1.100.1.
+  The plugin is built against Agave `v5.0.0-alpha.2`
+  (`agave-geyser-plugin-interface =8.0.0`) with rustc 1.99.1 (pinned in
+  `rust-toolchain.toml`). It must be built with the same rustc and the same
+  interface version as the validator it is loaded into. It has not yet been
+  run against a live cluster.
 - **Key file.** A raw 32-byte seed, mode `0600`. `keygen` creates it that way
   and refuses to overwrite; the plugin and CLI refuse to load a key file with
   any group or other permission bits.
