@@ -223,7 +223,10 @@ If the store is unavailable, finalization continues and the outbox grows.
 signer (~2.4 MB with ~1,000 signers); at ~2.5 finalized slots per second that
 is ~6 MB/s, or ~20 GB per hour of store outage. Alert on
 `afterglow_bundle_outbox_rows` (growing) and
-`afterglow_bundle_outbox_failing_rows` (non-zero for long).
+`afterglow_bundle_outbox_failing_rows` (non-zero for long). Backoff is per
+row (at most every 5 minutes each), so retry load during an outage still
+grows with the backlog: after an hour (~8,000 rows) that is ~27 retries/s,
+each reading its bundle from Postgres.
 
 ```
 [object_store]

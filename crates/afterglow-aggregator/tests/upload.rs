@@ -217,15 +217,20 @@ async fn backoff_is_capped_at_five_minutes(db: PgPool) {
     let fx = fixture(&db).await;
     let slot = slot_in(10, 6);
     finalize(&fx, slot).await;
-    sqlx::query("UPDATE bundle_outbox SET attempts = 40")
-        .execute(&db)
-        .await
-        .unwrap();
     fx.flaky.fail_puts(true);
-    assert_eq!(upload::run_once(&fx.st).await.unwrap().error, 1);
-    assert_eq!(fx.outbox().await[0].2, 41);
-    let due = fx.outbox_due_in_secs().await[0];
-    assert!((299.0..=300.0).contains(&due), "{due}");
+    // 2000 attempts: 2^2001 overflows float8, so the cap must apply to the
+    // exponent, not only to the product.
+    for attempts in [40, 2000] {
+        sqlx::query("UPDATE bundle_outbox SET attempts = $1, next_attempt_at = now()")
+            .bind(attempts)
+            .execute(&db)
+            .await
+            .unwrap();
+        assert_eq!(upload::run_once(&fx.st).await.unwrap().error, 1);
+        assert_eq!(fx.outbox().await[0].2, attempts + 1);
+        let due = fx.outbox_due_in_secs().await[0];
+        assert!((299.0..=300.0).contains(&due), "attempts {attempts}: {due}");
+    }
 }
 
 #[sqlx::test(migrator = "afterglow_aggregator::db::MIGRATOR")]

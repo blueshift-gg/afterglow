@@ -221,11 +221,12 @@ async fn delete_row(state: &AppState, slot: i64, sha: &[u8]) -> anyhow::Result<(
 
 /// Count a failed attempt and back off: the row is next due after
 /// `upload_interval_ms * 2^attempts` (attempts after this one), at most
-/// [`MAX_BACKOFF_MS`].
+/// [`MAX_BACKOFF_MS`]. The exponent is capped too: 2^attempts overflows float8
+/// (a Postgres error, not infinity) once a row has failed ~1000 times.
 async fn record_failure(state: &AppState, slot: i64, sha: &[u8], err: &str) -> anyhow::Result<()> {
     sqlx::query(
         "UPDATE bundle_outbox SET attempts = attempts + 1, last_error = $3,
-                next_attempt_at = now() + least($4::float8 * power(2::float8, attempts + 1),
+                next_attempt_at = now() + least($4::float8 * power(2::float8, least(attempts + 1, 30)),
                                                 $5::float8) * interval '1 millisecond'
          WHERE slot = $1 AND sha256 = $2",
     )
