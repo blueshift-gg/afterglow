@@ -191,14 +191,25 @@ rotates the token.
 - **Ingest order.** `POST /v1/attestations` checks, in order: body shape and
   size, 403 `unregistered`, 401 `unauthorized` (Bearer token must hash to the
   registration's `api-token-sha256`), 503 `not_ready`, 429 `rate_limited`,
-  then per item: length, slot range, stake, already-held, message cap,
-  ML-DSA verification.
+  then per item: length, slot range, stake, already-held, message cap; then,
+  if any item needs verification, 429 `concurrent_request`, 429
+  `rate_limited` (charge), 503 `busy`, and ML-DSA verification.
 - **Per-validator storage rule.** At most one row per (block_id, bank_hash)
   for a given (slot, identity), and at most 2 distinct messages per (slot,
   identity); further ones are rejected per item as `too_many_messages`. An
   item the aggregator already holds is not re-verified or charged and counts
-  as queued. Every item that reaches ML-DSA verification is charged a
-  rate-limit token, pass or fail; only the token holder can spend the budget.
+  as queued. Every item that needs ML-DSA verification is charged a
+  rate-limit token before it is verified, pass or fail (atomically with the
+  balance check, so concurrent requests cannot overspend); the charge is
+  refunded if the request ends 503 `busy`. Only the token holder can spend
+  the budget.
+- **One verifying request per identity.** A request with items to verify
+  holds the identity's in-flight slot from the pre-verification filter
+  (re-run under the slot) until its rows are committed; a concurrent one is
+  refused with 429 `concurrent_request` (the plugin retries). Requests whose
+  items are all already held never take the slot. Serializing per identity
+  keeps the two-message cap and one row per message exact, even for hedged
+  signatures.
 - **Bounded wait.** Verification slots are bounded. A request waits at most
   `verify_wait_ms` (default 1000) for one, then fails with 503 `busy`; the
   plugin retries.
@@ -266,8 +277,9 @@ rotates the token.
   request handlers, before the durable enqueue and the 202; items that fail
   are rejected individually (`bad_signature`) and never stored. The worker
   re-verifies every stored row as defense in depth, and slot status
-  reflects the results afterwards. Rate-limit tokens are charged for every
-  item that reaches verification (a batch needs one token up front); ingest
+  reflects the results afterwards. Rate-limit tokens are charged, before
+  verification, for every item to verify (a batch needs one token up front;
+  refunded on 503 `busy`); ingest
   requires the validator's API token, so a third party cannot spend that
   validator's budget.
 - **Abuse:** attestations from unregistered identities or without the

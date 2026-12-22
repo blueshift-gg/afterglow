@@ -147,6 +147,12 @@ impl GeyserPlugin for AfterglowPlugin {
         };
 
         self.loaded = Some(Loaded { events: tx, worker });
+        if cleartext_remote(&cfg.aggregator_url) {
+            log::warn!(
+                "afterglow: aggregator_url {} is plain http to a non-loopback host: the API token is sent in cleartext; use https",
+                redact_userinfo(&cfg.aggregator_url)
+            );
+        }
         log::info!(
             "afterglow: loaded (aggregator {}, identity {})",
             redact_userinfo(&cfg.aggregator_url),
@@ -410,6 +416,22 @@ pub fn redact_userinfo(url: &str) -> String {
     }
 }
 
+/// Pure decision: would the API token cross the network unencrypted? True for
+/// an `http://` URL whose host is not loopback (127.0.0.0/8, ::1, localhost).
+pub fn cleartext_remote(url: &str) -> bool {
+    let Ok(u) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    let Some(host) = u.host_str().filter(|_| u.scheme() == "http") else {
+        return false;
+    };
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    match bare.parse::<std::net::IpAddr>() {
+        Ok(ip) => !ip.is_loopback(),
+        Err(_) => !bare.eq_ignore_ascii_case("localhost"),
+    }
+}
+
 fn hex32(b: &[u8; 32]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
@@ -470,6 +492,28 @@ mod tests {
         assert_eq!(redact_userinfo("http://u@h/"), "http://h/");
         assert_eq!(redact_userinfo("http://h:1/a@b"), "http://h:1/a@b");
         assert_eq!(redact_userinfo("http://127.0.0.1:1"), "http://127.0.0.1:1");
+    }
+
+    #[test]
+    fn cleartext_remote_only_for_http_to_non_loopback() {
+        for url in [
+            "http://agg.example.com",
+            "http://10.0.0.5:8080/",
+            "http://[2001:db8::1]:80",
+            "http://user:pw@agg.example.com",
+        ] {
+            assert!(cleartext_remote(url), "{url}");
+        }
+        for url in [
+            "https://agg.example.com",
+            "http://127.0.0.1:8080",
+            "http://localhost:8080",
+            "http://LOCALHOST",
+            "http://[::1]:8080",
+            "not a url",
+        ] {
+            assert!(!cleartext_remote(url), "{url}");
+        }
     }
 
     #[test]

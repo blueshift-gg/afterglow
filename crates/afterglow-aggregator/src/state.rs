@@ -1,7 +1,7 @@
 //! Shared application state.
 
-use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, RwLock};
 
 use object_store::ObjectStore;
 use sqlx::PgPool;
@@ -22,6 +22,8 @@ pub struct Inner {
     pub limiter: RateLimiter,
     /// Bounds concurrent ingest verification: one permit per batch being verified.
     pub verify_permits: Arc<Semaphore>,
+    /// Identities with an ingest request past the pre-verification filter.
+    pub in_flight: InFlight,
 }
 
 impl Inner {
@@ -42,7 +44,58 @@ impl Inner {
             store,
             limiter,
             verify_permits: Arc::new(Semaphore::new(cpus)),
+            in_flight: InFlight::default(),
         })
+    }
+}
+
+/// At most one ingest request per identity may be verifying (and storing) at a
+/// time. Locks are never held across `.await`.
+#[derive(Default)]
+pub struct InFlight {
+    set: Mutex<HashSet<[u8; 32]>>,
+}
+
+impl InFlight {
+    /// Claim `identity`'s slot, or `None` if another request holds it. The slot
+    /// is released when the guard drops.
+    pub fn try_acquire(&self, identity: [u8; 32]) -> Option<InFlightGuard<'_>> {
+        let inserted = self
+            .set
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(identity);
+        // Build the guard only on success: dropping one releases the slot.
+        if inserted {
+            Some(InFlightGuard {
+                owner: self,
+                identity,
+            })
+        } else {
+            None
+        }
+    }
+
+    pub fn contains(&self, identity: &[u8; 32]) -> bool {
+        self.set
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(identity)
+    }
+}
+
+pub struct InFlightGuard<'a> {
+    owner: &'a InFlight,
+    identity: [u8; 32],
+}
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        self.owner
+            .set
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.identity);
     }
 }
 
@@ -81,6 +134,9 @@ impl KeyCache {
                 .map_err(|_| anyhow::anyhow!("stored identity is not 32 bytes"))?;
             let reg = afterglow_core::registration::parse(&message, pk.clone())
                 .map_err(|e| anyhow::anyhow!("stored registration {id} does not parse: {e}"))?;
+            if reg.identity != identity {
+                anyhow::bail!("stored registration {id}: message identity does not match its row");
+            }
             cache.insert(identity, id, Arc::new(pk), reg.api_token_sha256);
         }
         Ok(cache)
@@ -155,6 +211,21 @@ mod tests {
         assert_eq!(c.key_for(9).as_deref(), Some(&vec![9]));
     }
 
+    #[test]
+    fn in_flight_is_exclusive_per_identity_and_released_on_drop() {
+        let f = InFlight::default();
+        let (a, b) = ([1u8; 32], [2u8; 32]);
+        let g = f.try_acquire(a).unwrap();
+        assert!(f.contains(&a));
+        assert!(f.try_acquire(a).is_none());
+        let h = f.try_acquire(b).unwrap();
+        drop(g);
+        assert!(!f.contains(&a));
+        assert!(f.try_acquire(a).is_some());
+        drop(h);
+        assert!(!f.contains(&b));
+    }
+
     #[sqlx::test(migrator = "crate::db::MIGRATOR")]
     async fn load_recovers_token_hash_from_message(db: PgPool) {
         use afterglow_core::crypto::AttestationSigner;
@@ -200,5 +271,32 @@ mod tests {
         .unwrap();
         let err = KeyCache::load(&db).await.err().unwrap().to_string();
         assert!(err.contains(&bad.to_string()), "{err}");
+        sqlx::query("DELETE FROM registrations WHERE id = $1")
+            .bind(bad)
+            .execute(&db)
+            .await
+            .unwrap();
+
+        // A message naming a different identity than its row is a load error
+        // naming the registration.
+        let other = Registration {
+            identity: [6; 32],
+            ..reg
+        };
+        let mismatched: i64 = sqlx::query_scalar(
+            "INSERT INTO registrations (identity, mldsa44_public_key, message, identity_signature, timestamp)
+             VALUES ($1, $2, $3, $4, $5) RETURNING id",
+        )
+        .bind([5u8; 32].to_vec())
+        .bind(key.public_key())
+        .bind(other.to_message())
+        .bind(vec![0u8; 64])
+        .bind(other.timestamp as i64)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        let err = KeyCache::load(&db).await.err().unwrap().to_string();
+        assert!(err.contains(&mismatched.to_string()), "{err}");
+        assert!(err.contains("identity"), "{err}");
     }
 }

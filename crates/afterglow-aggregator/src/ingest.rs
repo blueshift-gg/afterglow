@@ -6,14 +6,18 @@
 //! cannot store rows under an identity it does not hold the key for. The workers
 //! verify again after the rows are committed, as defense in depth.
 //!
-//! The rate limiter charges one token per item that reaches ML-DSA verification,
-//! whether it passes or fails, so a token holder cannot send junk for free.
-//!
 //! Before verification, items are filtered against what the identity already
 //! has stored: a message (slot, block_id, bank_hash) already stored is a
 //! duplicate and costs nothing, and a third distinct message for one slot is
 //! refused with `too_many_messages`. A second distinct message is kept so the
 //! workers see the equivocation.
+//!
+//! A request with items left to verify then claims the identity's in-flight
+//! slot (one such request per identity at a time, else 429
+//! `concurrent_request`) and is charged one rate-limit token per item to verify,
+//! before waiting for the verifier, whether the items later pass or fail. So a
+//! token holder cannot send junk for free, nor race many requests past one
+//! bucket check. If the verifier is busy the charge is refunded.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -35,6 +39,7 @@ use crate::http::ApiError;
 use crate::state::AppState;
 
 /// An item that passed the structural checks.
+#[derive(Clone)]
 struct Survivor {
     index: usize,
     epoch: u64,
@@ -72,10 +77,14 @@ struct Filtered {
 }
 
 /// Drops duplicates and enforces the per-slot message cap before any
-/// verification work. Concurrent requests for the same identity can each pass
-/// this filter; the table's unique constraint still dedupes identical
-/// signatures, and any extra verification is charged to that identity's own
-/// budget.
+/// verification work. The view is only authoritative while the identity's
+/// in-flight slot is held: `ingest` runs this once unguarded (so requests with
+/// nothing to verify never contend for the slot) and, if anything is left to
+/// verify, again under the slot. Since the slot is held until the rows are
+/// committed, requests that verify are serialized per identity and each sees
+/// every earlier one's rows, so the two-message cap and one row per message
+/// hold even for hedged ML-DSA signatures (distinct bytes for the same
+/// message), which the table's signature-hash constraint alone would not catch.
 async fn filter_known(
     st: &AppState,
     identity: &[u8; 32],
@@ -174,7 +183,7 @@ pub async fn ingest(
         )
     })?;
     // Refuse before any work if the identity's bucket is empty. The bucket is
-    // charged below for every item that reaches ML-DSA verification.
+    // charged below, before verification, for every item to verify.
     if !st.limiter.has_tokens(&batch.identity, Instant::now()) {
         metrics::counter!("afterglow_attestations_rejected_total", "reason" => "rate_limited")
             .increment(n as u64);
@@ -251,12 +260,32 @@ pub async fn ingest(
 
     // Pass 3: drop messages already stored (or repeated in this batch) and
     // refuse a third distinct message per slot, before any verification cost.
+    // If anything is left to verify, claim the identity's in-flight slot and
+    // filter again under it (see `filter_known`). The slot is held until the
+    // response, so the rows below are committed before another request of this
+    // identity can filter.
+    let pre = filter_known(&st, &batch.identity, staked_items.clone()).await?;
+    let (filtered, _in_flight) = if pre.to_verify.is_empty() {
+        (pre, None)
+    } else {
+        let Some(guard) = st.in_flight.try_acquire(batch.identity) else {
+            metrics::counter!("afterglow_attestations_rejected_total", "reason" => "concurrent_request")
+                .increment(n as u64);
+            return Err(ApiError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "concurrent_request",
+                "another batch from this identity is being verified",
+            ));
+        };
+        let fresh = filter_known(&st, &batch.identity, staked_items).await?;
+        (fresh, Some(guard))
+    };
     let Filtered {
         to_verify: staked_items,
         stored_dups,
         batch_dups,
         too_many,
-    } = filter_known(&st, &batch.identity, staked_items).await?;
+    } = filtered;
     for i in too_many {
         reject(i, "too_many_messages");
     }
@@ -268,13 +297,27 @@ pub async fn ingest(
     // Per-item outcome of verified items, keyed by batch index (`None` = queued).
     let mut outcome: HashMap<usize, Option<&'static str>> = HashMap::new();
     if !staked_items.is_empty() {
+        // Charge before verifying: atomic with the balance check, so concurrent
+        // requests cannot all pass one check and then all verify.
+        let cost = staked_items.len() as u64;
+        if !st.limiter.try_charge(&batch.identity, cost, Instant::now()) {
+            metrics::counter!("afterglow_attestations_rejected_total", "reason" => "rate_limited")
+                .increment(n as u64);
+            return Err(ApiError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate_limited",
+                "rate limit exceeded",
+            ));
+        }
         let wait = Duration::from_millis(st.config.verify_wait_ms);
         let permit =
             match tokio::time::timeout(wait, st.verify_permits.clone().acquire_owned()).await {
                 Ok(p) => p.map_err(ApiError::internal)?,
                 Err(_) => {
+                    // Nothing was verified; the validator is not at fault.
+                    st.limiter.refund(&batch.identity, cost, Instant::now());
                     metrics::counter!("afterglow_attestations_rejected_total", "reason" => "busy")
-                        .increment(n as u64);
+                        .increment(cost);
                     return Err(ApiError::new(
                         StatusCode::SERVICE_UNAVAILABLE,
                         "busy",
@@ -294,8 +337,6 @@ pub async fn ingest(
         })
         .await
         .map_err(ApiError::internal)?;
-        st.limiter
-            .charge(&batch.identity, items.len() as u64, Instant::now());
         for (s, ok) in items.into_iter().zip(ok) {
             if ok {
                 outcome.insert(s.index, None);

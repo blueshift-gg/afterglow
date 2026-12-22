@@ -442,9 +442,9 @@ async fn no_snapshot_at_all_is_unstaked(db: PgPool) {
 
 #[sqlx::test(migrator = "afterglow_aggregator::db::MIGRATOR")]
 async fn junk_with_valid_token_is_charged(db: PgPool) {
-    // rate_limit_per_sec is 1 (the minimum config allows), so refill between
-    // batches is negligible next to the batch size.
-    let st = state_with(&db, 4, 8, Some(10));
+    // Burst 5, batches of 4, 1 token/s: 5 -> 1 -> -3. The third send is
+    // refused unless about 3 s pass, which leaves ample slack for slow runs.
+    let st = state_with(&db, 4, 5, Some(10));
     register(&db, &st, IDENTITY).await;
     snapshot(&db, 10, &[(IDENTITY, 100)]).await;
     for round in 0..2u8 {
@@ -743,20 +743,151 @@ async fn in_batch_duplicate_of_rejected_item_is_rejected_alike(db: PgPool) {
 
 #[sqlx::test(migrator = "afterglow_aggregator::db::MIGRATOR")]
 async fn saturated_verifier_is_503_busy(db: PgPool) {
-    let mut cfg = config(256, 20_000);
+    // Burst 1: a busy answer that kept its charge would leave the bucket empty
+    // and the retry below would be 429.
+    let mut cfg = config(256, 1);
     cfg.verify_wait_ms = 50;
     let st = state_with_config(&db, cfg, Some(10));
     register(&db, &st, IDENTITY).await;
     snapshot(&db, 10, &[(IDENTITY, 100)]).await;
     let n = st.verify_permits.available_permits() as u32;
-    let _held = st
+    let held = st
         .verify_permits
         .clone()
         .acquire_many_owned(n)
         .await
         .unwrap();
-    let (s, b) = post_batch(&st, IDENTITY, vec![item(slot_in(10, 1), 1)]).await;
+    let items = vec![item(slot_in(10, 1), 1)];
+    let (s, b) = post_batch(&st, IDENTITY, items.clone()).await;
     assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(code(&b), "busy");
     assert_eq!(rows(&db).await, 0);
+    drop(held);
+    let (s, b) = post_batch(&st, IDENTITY, items).await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{}", String::from_utf8_lossy(&b));
+    assert_eq!(resp(&b).queued, 1);
+    assert_eq!(rows(&db).await, 1);
+}
+
+#[sqlx::test(migrator = "afterglow_aggregator::db::MIGRATOR")]
+async fn concurrent_batches_cannot_overspend_budget(db: PgPool) {
+    // Burst is one full batch. Eight distinct full batches race; at most one
+    // batch's worth may be verified and stored, the rest are refused with 429.
+    let st = state_with(&db, 4, 4, Some(10));
+    register(&db, &st, IDENTITY).await;
+    snapshot(&db, 10, &[(IDENTITY, 100)]).await;
+    let sends = (0..8u8).map(|r| {
+        let items: Vec<_> = (0..4u8)
+            .map(|i| {
+                let tag = r * 4 + i;
+                item(slot_in(10, u64::from(tag)), tag)
+            })
+            .collect();
+        let st = st.clone();
+        tokio::spawn(async move { post_batch(&st, IDENTITY, items).await })
+    });
+    let results = futures_util::future::join_all(sends).await;
+    let mut accepted = 0;
+    for r in results {
+        let (s, b) = r.unwrap();
+        if s == StatusCode::ACCEPTED {
+            accepted += 1;
+        } else {
+            assert_eq!(
+                s,
+                StatusCode::TOO_MANY_REQUESTS,
+                "{}",
+                String::from_utf8_lossy(&b)
+            );
+            let c = code(&b);
+            assert!(c == "rate_limited" || c == "concurrent_request", "{c}");
+        }
+    }
+    assert!(accepted <= 1, "{accepted} batches accepted");
+    assert!(rows(&db).await <= 4, "{} rows stored", rows(&db).await);
+}
+
+#[sqlx::test(migrator = "afterglow_aggregator::db::MIGRATOR")]
+async fn verification_in_flight_refuses_second_request(db: PgPool) {
+    let mut cfg = config(256, 20_000);
+    cfg.verify_wait_ms = 2_000;
+    let st = state_with_config(&db, cfg, Some(10));
+    register(&db, &st, IDENTITY).await;
+    snapshot(&db, 10, &[(IDENTITY, 100)]).await;
+    // Hold every verification permit so the first request parks while holding
+    // the identity's in-flight slot.
+    let n = st.verify_permits.available_permits() as u32;
+    let held = st
+        .verify_permits
+        .clone()
+        .acquire_many_owned(n)
+        .await
+        .unwrap();
+    let first = {
+        let st = st.clone();
+        tokio::spawn(async move { post_batch(&st, IDENTITY, vec![item(slot_in(10, 1), 1)]).await })
+    };
+    // Let the first request reach the permit wait.
+    for _ in 0..200 {
+        tokio::task::yield_now().await;
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        if st.in_flight.contains(&IDENTITY) {
+            break;
+        }
+    }
+    assert!(st.in_flight.contains(&IDENTITY));
+    let (s, b) = post_batch(&st, IDENTITY, vec![item(slot_in(10, 2), 2)]).await;
+    assert_eq!(s, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(code(&b), "concurrent_request");
+    drop(held);
+    let (s, b) = first.await.unwrap();
+    assert_eq!(s, StatusCode::ACCEPTED, "{}", String::from_utf8_lossy(&b));
+    // The in-flight slot was released: the refused batch now goes through.
+    let (s, _) = post_batch(&st, IDENTITY, vec![item(slot_in(10, 2), 2)]).await;
+    assert_eq!(s, StatusCode::ACCEPTED);
+    assert_eq!(rows(&db).await, 2);
+}
+
+#[sqlx::test(migrator = "afterglow_aggregator::db::MIGRATOR")]
+async fn missing_token_is_401_before_not_ready(db: PgPool) {
+    let st = state_with(&db, 256, 20_000, None);
+    register(&db, &st, IDENTITY).await;
+    let b = batch_of(IDENTITY, vec![item(slot_in(10, 1), 1)]);
+    let (s, b) = post_batch_with_auth(&st, b, None).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    assert_eq!(code(&b), "unauthorized");
+}
+
+#[sqlx::test(migrator = "afterglow_aggregator::db::MIGRATOR")]
+async fn mixed_batch_outcomes(db: PgPool) {
+    let (st, _) = setup(&db).await;
+    let slot = slot_in(10, 7);
+    // Store two messages for `slot` so a third is refused.
+    let stored = msg(slot, 1);
+    let (s, _) = post_batch(&st, IDENTITY, vec![stored.clone(), msg(slot, 3)]).await;
+    assert_eq!(s, StatusCode::ACCEPTED);
+    let new = msg(slot_in(10, 8), 1);
+    let mut bad = msg(slot_in(10, 9), 1);
+    bad.signature[100] ^= 0x01;
+    let items = vec![
+        stored,       // 0: stored duplicate -> queued
+        new.clone(),  // 1: new valid -> queued
+        new,          // 2: in-batch duplicate of 1 -> queued
+        msg(slot, 5), // 3: third message -> too_many_messages
+        bad,          // 4: bad_signature
+    ];
+    let (s, b) = post_batch(&st, IDENTITY, items).await;
+    assert_eq!(s, StatusCode::ACCEPTED);
+    let r = |index, reason: &str| Rejected {
+        index,
+        reason: reason.into(),
+    };
+    assert_eq!(
+        resp(&b),
+        AttestationBatchResponse {
+            queued: 3,
+            rejected: vec![r(3, "too_many_messages"), r(4, "bad_signature")]
+        }
+    );
+    assert_eq!(rows(&db).await, 3);
 }

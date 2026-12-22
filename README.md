@@ -101,8 +101,16 @@ under *Requirements and behaviour*.
   with a 4xx other than 429 (for example because the identity is not
   registered yet, or 401 because the token does not match the current
   registration), that batch is discarded and logged. A 401 means you rotated
-  the key or registered a different key file: re-register with this key file. 429, 5xx and transport
-  errors are retried with backoff. So register before enabling the plugin.
+  the key or registered a different key file: re-register with this key
+  file. 429, 5xx and transport errors are retried with backoff. So register
+  before enabling the plugin.
+- **Use HTTPS for `aggregator_url`.** Every batch carries the validator's API
+  token in its `Authorization` header. The plugin logs a warning at load if
+  `aggregator_url` is plain `http://` to a host other than loopback
+  (`127.0.0.1`, `::1`, `localhost`).
+- **Registration v1 is no longer accepted.** Aggregator databases holding v1
+  registrations from before ingest authentication fail to load: wipe dev
+  databases created before this change and re-register.
 - **Config limits.** Optional limits are checked on load: `max_tracked_slots`
   must be at least 64; `pair_timeout_ms`, `max_batch`, `flush_interval_ms`,
   `max_queued_attestations` and `event_channel_capacity` must be greater
@@ -235,7 +243,7 @@ unknown fields.
 | Endpoint | Success | Errors (status `code`) |
 | --- | --- | --- |
 | `POST /v1/registrations` | 200 `{identity, registration_id, replaced}` | 400 `bad_json`, `bad_public_key`, `bad_registration`, `wrong_genesis`, `timestamp_in_future`; 401 `bad_identity_signature`; 409 `stale_registration`; 429 `rotation_too_soon` |
-| `POST /v1/attestations` | 202 `{queued, rejected: [{index, reason}]}` | 400 `bad_json`, `empty_batch`; 401 `unauthorized`; 403 `unregistered`; 413 `batch_too_large`; 429 `rate_limited`; 503 `not_ready`, `busy` |
+| `POST /v1/attestations` | 202 `{queued, rejected: [{index, reason}]}` | 400 `bad_json`, `empty_batch`; 401 `unauthorized`; 403 `unregistered`; 413 `batch_too_large`; 429 `rate_limited`, `concurrent_request`; 503 `not_ready`, `busy` |
 | `GET /v1/slots/{slot}` | 200 status, tallies, bundle reference | 400 `bad_slot`; 404 `unknown_slot` |
 | `GET /v1/slots/{slot}/bundle` | 200 bundle bytes (`application/octet-stream`), or JSON with `Accept: application/json` | 400 `bad_slot`; 404 `not_finalized`; 409 `conflicting` |
 | `GET /v1/finalized?from=&limit=` | 200 `{slots, next}`; `limit` 1..=1000 (default 100) | 400 `bad_from`, `bad_limit` |
@@ -255,7 +263,8 @@ Notes:
   current registration. A missing, malformed or wrong header gives 401
   `unauthorized`. Checks run in this order: `bad_json`/`empty_batch`/
   `batch_too_large`, 403 `unregistered`, 401 `unauthorized`, 503 `not_ready`,
-  429 `rate_limited`. Rotating the key rotates the token.
+  429 `rate_limited`, then (only if some item needs verification) 429
+  `concurrent_request` and 503 `busy`. Rotating the key rotates the token.
 - **Attestations are acknowledged (202) only after the rows are committed.**
   Per-item rejections are listed in `rejected` by index, checked in this
   order: `bad_signature_length`, `slot_out_of_range` (outside epochs
@@ -271,6 +280,10 @@ Notes:
   verification. `queued` counts the items that passed or were already held.
   Verification runs on a bounded pool; if no slot frees up within
   `verify_wait_ms` the request fails with 503 `busy` and the plugin retries.
+  Only one request per identity may be verifying at a time: a second one
+  that has items to verify is refused with 429 `concurrent_request` (the
+  plugin retries). A request whose items are all already held is never
+  refused this way.
 - **Stake check.** An item's identity must have positive stake in the stake
   snapshot of the item's epoch or, if that epoch has no snapshot yet (for
   example the next epoch), in the latest earlier snapshot. With no such
@@ -278,12 +291,13 @@ Notes:
   unstaked identities.
 - **Rate limit.** Each identity has a token bucket (`rate_limit_per_sec`,
   `rate_limit_burst`). A batch is refused with 429 `rate_limited` only when
-  the bucket holds less than one token; afterwards it is charged one token
-  for every item that reaches ML-DSA verification, whether it passes or
-  fails, which may leave the bucket in debt (down to `-rate_limit_burst`).
-  Items already held for that validator and items refused before
-  verification cost nothing. Only the holder of the API token can spend a
-  validator's budget.
+  the bucket holds less than one token. Otherwise, before verification, it is
+  charged one token for every item that needs ML-DSA verification, whether
+  the item then passes or fails, which may leave the bucket in debt (down to
+  `-rate_limit_burst`). If the request then fails with 503 `busy`, the charge
+  is refunded. Items already held for that validator and items refused
+  before verification cost nothing. Only the holder of the API token can
+  spend a validator's budget.
 - **Slot status** is one of `pending`, `finalized`, `conflicting`,
   `no_stake_snapshot`. A `conflicting` slot carries a reason:
   `multiple_messages`, `conflict_after_finalization`, or

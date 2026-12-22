@@ -88,13 +88,6 @@ fn registration_message_matches_core() {
     let token_sha = ApiToken::from_seed(&keyfile::load(&p).unwrap()).sha256();
     let expected = message_for(&pk, token_sha, &id, [7; 32], 1766400000);
     let out = String::from_utf8(out).unwrap();
-    assert!(out.contains(&format!(
-            "\napi-token-sha256: {}\n",
-            token_sha
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect::<String>()
-        )));
     assert_eq!(out, expected);
 }
 

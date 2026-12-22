@@ -192,6 +192,25 @@ mod tests {
     }
 
     #[test]
+    fn parse_rejects_malformed_token_hash_line() {
+        let m = reg().to_message();
+        let line = format!("api-token-sha256: {}", hex::encode([4u8; 32]));
+        let short = format!("api-token-sha256: {}", hex::encode([4u8; 31]));
+        let long = format!("api-token-sha256: {}", hex::encode([4u8; 33]));
+        let non_hex = format!("api-token-sha256: {}", "zz".repeat(32));
+        let no_prefix = hex::encode([4u8; 32]);
+        for bad in [short, long, non_hex, no_prefix] {
+            let m2 = m.replace(&line, &bad);
+            assert_ne!(m, m2);
+            assert_eq!(
+                parse(&m2, vec![3; 1312]),
+                Err(RegistrationError::Malformed("api-token line")),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
     fn identity_signature_verifies() {
         let kp = Keypair::new();
         let identity: [u8; 32] = kp.pubkey().to_bytes();
