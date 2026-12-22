@@ -37,6 +37,7 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
+libc = "0.2"
 afterglow-plugin = { path = "../afterglow-plugin" }
 futures-util.workspace = true
 mockito.workspace = true

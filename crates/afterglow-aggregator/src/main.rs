@@ -44,8 +44,8 @@ async fn main() -> anyhow::Result<()> {
     match tokio::time::timeout(Duration::from_secs(10), handle).await {
         Ok(r) => r?,
         Err(_) => {
-            tracing::warn!("shutdown timed out after 10s");
-            Ok(())
+            tracing::error!("shutdown timed out after 10s");
+            anyhow::bail!("shutdown timed out after 10s")
         }
     }
 }
