@@ -44,3 +44,5 @@ http-body-util = "0.1"
 object_store = { version = "0.14", features = ["aws"] }
 rayon = "1"
 bytes = "1"
+futures-util = "0.3"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }

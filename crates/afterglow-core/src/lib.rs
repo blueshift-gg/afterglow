@@ -1,4 +1,5 @@
 pub mod api;
+pub mod archive;
 pub mod bundle;
 pub mod crypto;
 pub mod encoding;

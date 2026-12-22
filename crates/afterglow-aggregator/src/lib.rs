@@ -4,6 +4,7 @@ pub mod db;
 pub mod epoch;
 pub mod http;
 pub mod ingest;
+pub mod prune;
 pub mod ratelimit;
 pub mod read;
 pub mod registrations;
