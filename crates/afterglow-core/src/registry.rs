@@ -5,7 +5,7 @@ use sha2::{Digest, Sha256};
 
 const REGISTRY_DOMAIN: &[u8] = b"afterglow-registry";
 const REGISTRY_VERSION: u8 = 1;
-const MLDSA44_PK_LEN: usize = 1312;
+pub const MLDSA44_PK_LEN: usize = 1312;
 
 /// One registered validator key in an epoch's registry.
 #[derive(Clone, Debug, PartialEq, Eq)]

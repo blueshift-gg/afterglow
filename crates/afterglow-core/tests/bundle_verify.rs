@@ -216,3 +216,14 @@ fn untrusted_bundle_stake_ignored() {
         Err(BundleError::BelowThreshold { signed: 10, .. })
     ));
 }
+
+#[test]
+fn oversized_registry_key_is_error_not_panic() {
+    let mut f = fixture();
+    let b = bundle(&f, &[0], 6000);
+    f.registry[1].mldsa44_public_key = vec![0; 70_000];
+    assert_eq!(
+        verify_bundle(&b, &f.registry, &f.stakes, 100, 6000),
+        Err(BundleError::BadRegistryEntry(1))
+    );
+}

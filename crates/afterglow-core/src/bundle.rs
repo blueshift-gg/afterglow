@@ -2,7 +2,7 @@
 
 use crate::crypto::verify_attestation;
 use crate::message::Attestation;
-use crate::registry::{RegistryEntry, registry_hash, verify_entry};
+use crate::registry::{MLDSA44_PK_LEN, RegistryEntry, registry_hash, verify_entry};
 use std::collections::{HashMap, HashSet};
 
 pub const BUNDLE_MAGIC: &[u8; 8] = b"AGLWBNDL";
@@ -198,11 +198,12 @@ pub fn verify_bundle(
         return Err(BundleError::RegistryTooShort);
     }
     let prefix = &registry[..len];
-    if let Some(i) = prefix
-        .iter()
-        .enumerate()
-        .position(|(i, e)| e.index as usize != i)
-    {
+    // Reject entries that cannot be encoded before hashing them (untrusted input).
+    if let Some(i) = prefix.iter().enumerate().position(|(i, e)| {
+        e.index as usize != i
+            || e.mldsa44_public_key.len() != MLDSA44_PK_LEN
+            || e.registration_message.len() > u32::MAX as usize
+    }) {
         return Err(BundleError::BadRegistryEntry(i as u32));
     }
     if registry_hash(&b.genesis_hash, b.epoch, prefix) != b.registry_hash {
