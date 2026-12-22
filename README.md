@@ -137,7 +137,7 @@ Keys without a default are required.
 | `rpc_url` | required | Solana JSON-RPC endpoint (stake and epoch data) |
 | `threshold_bps` | `6000` | stake fraction (1..=10000) needed to finalize a slot |
 | `conflict_threshold_bps` | `2000` | stake fraction on a second message that marks a slot conflicting |
-| `hot_window_secs` | `604800` | how long attestation rows stay in Postgres before archiving |
+| `hot_window_secs` | `604800` | how long attestation rows stay in Postgres before archiving; must be at least two epochs at 400 ms per slot plus one day (432000 on mainnet), or start-up fails |
 | `workers` | `2` | verification worker loops |
 | `claim_batch` | `512` | rows a worker claims per pass |
 | `max_batch_items` | `256` | max attestations per submitted batch (at most 4096) |

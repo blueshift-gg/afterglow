@@ -27,6 +27,22 @@ use tokio_util::sync::CancellationToken;
 use crate::epoch::{ChainView, EpochClock};
 use crate::state::{Inner, KeyCache};
 
+/// Ingest accepts slots from epochs current−1 through current+1, so a row can
+/// still be collecting for up to two epochs after it arrives. Rows must stay in
+/// Postgres at least that long (at 400 ms per slot) plus a day of margin, or
+/// the pruner would delete rows of slots that are still open.
+fn check_hot_window(hot_window_secs: u64, slots_per_epoch: u64) -> anyhow::Result<()> {
+    let min = (slots_per_epoch.saturating_mul(2 * 400) / 1000).saturating_add(86_400);
+    if hot_window_secs < min {
+        anyhow::bail!(
+            "hot_window_secs ({hot_window_secs}) must be at least {min}: two epochs of \
+             {slots_per_epoch} slots at 400 ms plus one day, the time an attestation can \
+             still count toward its slot"
+        );
+    }
+    Ok(())
+}
+
 /// Connect to Postgres (running migrations) and serve. See [`serve_with_pool`].
 pub async fn serve(
     config: config::Config,
@@ -68,6 +84,7 @@ pub async fn serve_with_pool(
         .get_epoch_schedule()
         .await
         .context("fetching epoch schedule")?;
+    check_hot_window(config.hot_window_secs, schedule.slots_per_epoch)?;
     let chain = Arc::new(ChainView::new(EpochClock::new(schedule)));
     let keys = KeyCache::load(&db).await?;
     // One attempt before serving; the poller retries on failure.

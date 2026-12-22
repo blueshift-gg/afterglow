@@ -92,6 +92,32 @@ async fn genesis_mismatch_refuses_to_start(db: PgPool) {
 }
 
 #[sqlx::test(migrator = "afterglow_aggregator::db::MIGRATOR")]
+async fn hot_window_shorter_than_acceptance_refuses_to_start(db: PgPool) {
+    let mut rpc = Server::new_async().await;
+    mock_chain(&mut rpc, GENESIS, &[]).await;
+    let mut cfg = config();
+    cfg.rpc_url = rpc.url();
+    // Two epochs of 432,000 slots at 400 ms, plus one day: 345,600 + 86,400.
+    let min = 432_000u64;
+    cfg.hot_window_secs = min - 1;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shutdown = CancellationToken::new();
+    match serve_with_pool(cfg, db, listener, store, shutdown.clone()).await {
+        Ok(_) => {
+            shutdown.cancel();
+            panic!("must refuse to start");
+        }
+        Err(err) => {
+            let msg = format!("{err:#}");
+            assert!(msg.contains("hot_window_secs"), "{msg}");
+            assert!(msg.contains(&(min - 1).to_string()), "{msg}");
+            assert!(msg.contains(&min.to_string()), "{msg}");
+        }
+    }
+}
+
+#[sqlx::test(migrator = "afterglow_aggregator::db::MIGRATOR")]
 async fn e2e_plugin_to_bundle(db: PgPool) {
     let kps: Vec<Keypair> = (0..4).map(|_| Keypair::new()).collect();
     let ids: Vec<[u8; 32]> = kps.iter().map(|k| k.pubkey().to_bytes()).collect();

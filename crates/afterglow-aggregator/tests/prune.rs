@@ -292,3 +292,53 @@ async fn retry_with_changed_records_writes_new_object(db: PgPool) {
     };
     assert_eq!(sizes, vec![1, 2]);
 }
+
+#[sqlx::test(migrator = "afterglow_aggregator::db::MIGRATOR")]
+async fn prune_skips_rows_changed_after_select(db: PgPool) {
+    let fx = fixture(&db).await;
+    let slot = slot_in(10, 1);
+    // Both rows are pending, with no slots row, when the pruner selects them.
+    let changed = fx.sign(0, slot, MSG_A).await;
+    let unchanged = fx.sign(1, slot_in(10, 2), MSG_A).await;
+    let seen = |id| prune::Observed {
+        id,
+        state: 0,
+        in_bundle: false,
+        status: None,
+    };
+    // Between the select and the delete, the worker verifies `changed`.
+    sqlx::query("UPDATE attestations SET state = 1 WHERE id = $1")
+        .bind(changed)
+        .execute(&db)
+        .await
+        .unwrap();
+    let deleted = prune::delete_unchanged(&db, &[seen(changed), seen(unchanged)])
+        .await
+        .unwrap();
+    assert_eq!(deleted, 1);
+    let left: Vec<i64> = sqlx::query_scalar("SELECT id FROM attestations ORDER BY id")
+        .fetch_all(&db)
+        .await
+        .unwrap();
+    assert_eq!(left, vec![changed]);
+
+    // A slot status change alone also counts as a change.
+    let other = fx.sign(2, slot_in(10, 3), MSG_A).await;
+    sqlx::query("INSERT INTO slots (slot, epoch, status) VALUES ($1, 10, 0)")
+        .bind(slot_in(10, 3) as i64)
+        .execute(&db)
+        .await
+        .unwrap();
+    assert_eq!(
+        prune::delete_unchanged(&db, &[seen(other)]).await.unwrap(),
+        0
+    );
+    let with_status = prune::Observed {
+        status: Some(0),
+        ..seen(other)
+    };
+    assert_eq!(
+        prune::delete_unchanged(&db, &[with_status]).await.unwrap(),
+        1
+    );
+}

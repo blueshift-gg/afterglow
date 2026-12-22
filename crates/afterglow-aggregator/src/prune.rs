@@ -9,7 +9,10 @@
 //!
 //! `slots`, `slot_messages` and `equivocations` are kept forever. Objects are
 //! written before the delete, so a crash in between only repeats a `put_once`
-//! of the same key, which counts as success.
+//! of the same key, which counts as success. The delete re-checks each row's
+//! classification (`state`, `in_bundle`, slot status) against what was
+//! selected, so a row the worker changed in between is kept for the next pass
+//! (and may then also appear in a second archive object; consumers dedupe).
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -20,7 +23,7 @@ use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use object_store::path::Path;
 use sha2::{Digest, Sha256};
-use sqlx::Row;
+use sqlx::{PgPool, Row};
 use tokio_util::sync::CancellationToken;
 
 use crate::blobs;
@@ -74,6 +77,7 @@ pub async fn run_once(state: &AppState, now: DateTime<Utc>) -> anyhow::Result<Pr
     loop {
         let rows = sqlx::query(
             "SELECT a.id, a.slot, a.epoch, a.block_id, a.bank_hash, a.identity, s.status,
+                    a.state, a.in_bundle,
                     CASE WHEN a.state = 1 AND (s.status = 2 OR (s.status = 1 AND NOT a.in_bundle))
                          THEN a.signature END AS signature,
                     CASE WHEN a.state = 1 AND (s.status = 2 OR (s.status = 1 AND NOT a.in_bundle))
@@ -94,13 +98,18 @@ pub async fn run_once(state: &AppState, now: DateTime<Utc>) -> anyhow::Result<Pr
             return Ok(stats);
         }
 
-        let mut ids = Vec::with_capacity(rows.len());
+        let mut observed = Vec::with_capacity(rows.len());
         // Each group: (max id, records ordered by id).
         let mut late: BTreeMap<i64, (i64, Vec<ArchiveRecord>)> = BTreeMap::new();
         let mut evidence: BTreeMap<i64, (i64, Vec<ArchiveRecord>)> = BTreeMap::new();
         for row in &rows {
             let id: i64 = row.try_get("id")?;
-            ids.push(id);
+            observed.push(Observed {
+                id,
+                state: row.try_get("state")?,
+                in_bundle: row.try_get("in_bundle")?,
+                status: row.try_get("status")?,
+            });
             let (Some(signature), Some(pk)) = (
                 row.try_get::<Option<Vec<u8>>, _>("signature")?,
                 row.try_get::<Option<Vec<u8>>, _>("pk")?,
@@ -137,16 +146,51 @@ pub async fn run_once(state: &AppState, now: DateTime<Utc>) -> anyhow::Result<Pr
             archived_evidence += recs.len() as u64;
         }
 
-        let deleted = sqlx::query("DELETE FROM attestations WHERE id = ANY($1)")
-            .bind(&ids)
-            .execute(&state.db)
-            .await
-            .context("deleting pruned rows")?
-            .rows_affected();
+        let deleted = delete_unchanged(&state.db, &observed).await?;
         stats.archived_late += archived_late;
         stats.archived_evidence += archived_evidence;
         stats.deleted += deleted;
+        if deleted == 0 {
+            // Every selected row changed under us; leave them for the next run.
+            return Ok(stats);
+        }
     }
+}
+
+/// A selected row's classification inputs as the pruner saw them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Observed {
+    pub id: i64,
+    pub state: i16,
+    pub in_bundle: bool,
+    /// The slot's status, `None` when the slot has no `slots` row.
+    pub status: Option<i16>,
+}
+
+/// Delete the observed rows that are still exactly as observed: same `state`,
+/// `in_bundle` and slot status. A row the worker changed after the select (so it
+/// may now need a different archive, or none) is left for the next pass.
+/// Returns how many rows were deleted.
+pub async fn delete_unchanged(db: &PgPool, rows: &[Observed]) -> anyhow::Result<u64> {
+    let ids: Vec<i64> = rows.iter().map(|r| r.id).collect();
+    let states: Vec<i16> = rows.iter().map(|r| r.state).collect();
+    let in_bundle: Vec<bool> = rows.iter().map(|r| r.in_bundle).collect();
+    let statuses: Vec<Option<i16>> = rows.iter().map(|r| r.status).collect();
+    Ok(sqlx::query(
+        "DELETE FROM attestations a
+         USING UNNEST($1::bigint[], $2::smallint[], $3::bool[], $4::smallint[])
+               AS u(id, state, in_bundle, status)
+         WHERE a.id = u.id AND a.state = u.state AND a.in_bundle = u.in_bundle
+           AND (SELECT s.status FROM slots s WHERE s.slot = a.slot) IS NOT DISTINCT FROM u.status",
+    )
+    .bind(&ids)
+    .bind(&states)
+    .bind(&in_bundle)
+    .bind(&statuses)
+    .execute(db)
+    .await
+    .context("deleting pruned rows")?
+    .rows_affected())
 }
 
 /// Write one archive object at `{prefix}-{h}.bin`, where `h` is the first 16 hex
