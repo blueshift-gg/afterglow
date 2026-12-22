@@ -101,7 +101,7 @@ pub async fn run_once(state: &AppState) -> anyhow::Result<usize> {
         return Ok(0);
     }
     let handled = rows.len();
-    let (valid, invalid) = verify(state, rows).await?;
+    let (valid, invalid) = verify(&mut tx, state, rows).await?;
     let (n_valid, n_invalid) = (valid.len() as u64, invalid.len() as u64);
     record_invalid(&mut tx, invalid).await?;
 
@@ -169,10 +169,33 @@ async fn claim(tx: &mut PgConnection, state: &AppState) -> anyhow::Result<Vec<Cl
 }
 
 /// Split rows into (valid, invalid) by ML-DSA-44 verification on the blocking pool.
+///
+/// A registration missing from the in-process cache (e.g. written by another
+/// instance during an overlapping deploy) is loaded from Postgres. Only a
+/// registration id that does not exist at all makes its rows invalid.
 async fn verify(
+    tx: &mut PgConnection,
     state: &AppState,
     rows: Vec<Claimed>,
 ) -> anyhow::Result<(Vec<Claimed>, Vec<Claimed>)> {
+    let mut missing: Vec<i64> = rows
+        .iter()
+        .map(|r| r.registration_id)
+        .filter(|id| state.keys.key_for(*id).is_none())
+        .collect();
+    missing.sort_unstable();
+    missing.dedup();
+    if !missing.is_empty() {
+        let loaded: Vec<(i64, Vec<u8>)> =
+            sqlx::query_as("SELECT id, mldsa44_public_key FROM registrations WHERE id = ANY($1)")
+                .bind(&missing)
+                .fetch_all(&mut *tx)
+                .await?;
+        for (id, pk) in loaded {
+            tracing::info!(registration_id = id, "loaded key missing from cache");
+            state.keys.insert_by_id(id, Arc::new(pk));
+        }
+    }
     let keys: Vec<Option<Arc<Vec<u8>>>> = rows
         .iter()
         .map(|r| {
@@ -181,7 +204,7 @@ async fn verify(
                 tracing::warn!(
                     id = r.id,
                     registration_id = r.registration_id,
-                    "no key cached for registration; treating attestation as invalid"
+                    "registration does not exist; treating attestation as invalid"
                 );
             }
             k

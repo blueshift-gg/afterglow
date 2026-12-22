@@ -478,3 +478,47 @@ async fn equivocation_after_finalization_with_enough_honest_stake_stays(db: PgPo
     assert_eq!(fx.bundle_bytes(slot).await.unwrap(), before);
     assert_eq!(messages(&db, slot).await, vec![(MSG_A.0.to_vec(), 65, 3)]);
 }
+
+#[sqlx::test(migrator = "afterglow_aggregator::db::MIGRATOR")]
+async fn worker_loads_key_missing_from_cache(db: PgPool) {
+    let fx = fixture(&db).await;
+    // A registration written by another process (e.g. during an overlapping
+    // deploy): it is in Postgres and the registry, but not in this cache.
+    let key = afterglow_core::crypto::AttestationSigner::from_seed([42; 32]);
+    let identity = [42u8; 32];
+    let reg_id: i64 = sqlx::query_scalar(
+        "INSERT INTO registrations (identity, mldsa44_public_key, message, identity_signature, timestamp)
+         VALUES ($1, $2, 'm', $3, 1) RETURNING id",
+    )
+    .bind(identity.to_vec())
+    .bind(key.public_key())
+    .bind(vec![0u8; 64])
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO registry_entries (epoch, idx, registration_id, stake, hash_after) VALUES (10, 5, $1, 1, $2)")
+        .bind(reg_id)
+        .bind(vec![0u8; 32])
+        .execute(&db)
+        .await
+        .unwrap();
+    assert!(fx.st.keys.key_for(reg_id).is_none());
+    assert!(fx.st.keys.current(&identity).is_none());
+
+    let slot = slot_in(10, 7);
+    let sig = key.sign(&att(slot, MSG_A), &GENESIS);
+    let id = insert_row(&db, identity, reg_id, slot, MSG_A, &sig).await;
+    assert_eq!(worker::run_once(&fx.st).await.unwrap(), 1);
+    assert_eq!(row_state(&db, id).await, Some((1, Some(5), false)));
+    let stats: i64 = sqlx::query_scalar("SELECT count(*) FROM validator_stats")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(stats, 0);
+    // Loaded into by_id only: ingest's notion of the current key is unchanged.
+    assert_eq!(
+        fx.st.keys.key_for(reg_id).as_deref(),
+        Some(&key.public_key())
+    );
+    assert!(fx.st.keys.current(&identity).is_none());
+}

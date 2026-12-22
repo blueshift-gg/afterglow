@@ -90,18 +90,56 @@ impl KeyCache {
         self.by_id.read().unwrap().get(&registration_id).cloned()
     }
 
-    /// Record a registration. It becomes the identity's current key.
+    /// Record a registration. It becomes the identity's current key unless the
+    /// cache already holds a newer (higher id) registration for that identity.
     pub fn insert(&self, identity: [u8; 32], registration_id: i64, public_key: Arc<Vec<u8>>) {
+        self.insert_by_id(registration_id, public_key.clone());
+        let mut current = self.current.write().unwrap();
+        let newer = current
+            .get(&identity)
+            .is_none_or(|c| registration_id > c.registration_id);
+        if newer {
+            current.insert(
+                identity,
+                CurrentKey {
+                    registration_id,
+                    public_key,
+                },
+            );
+        }
+    }
+
+    /// Record a registration's key for lookups by id only; the identity's
+    /// current key is not touched.
+    pub fn insert_by_id(&self, registration_id: i64, public_key: Arc<Vec<u8>>) {
         self.by_id
             .write()
             .unwrap()
-            .insert(registration_id, public_key.clone());
-        self.current.write().unwrap().insert(
-            identity,
-            CurrentKey {
-                registration_id,
-                public_key,
-            },
-        );
+            .insert(registration_id, public_key);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn key_cache_insert_never_regresses() {
+        let c = KeyCache::new();
+        let id = [1u8; 32];
+        c.insert(id, 5, Arc::new(vec![5]));
+        c.insert(id, 3, Arc::new(vec![3]));
+        let cur = c.current(&id).unwrap();
+        assert_eq!(cur.registration_id, 5);
+        assert_eq!(*cur.public_key, vec![5]);
+        // The older key is still available by id.
+        assert_eq!(c.key_for(3).as_deref(), Some(&vec![3]));
+        c.insert(id, 5, Arc::new(vec![5]));
+        assert_eq!(c.current(&id).unwrap().registration_id, 5);
+        c.insert(id, 7, Arc::new(vec![7]));
+        assert_eq!(c.current(&id).unwrap().registration_id, 7);
+        c.insert_by_id(9, Arc::new(vec![9]));
+        assert_eq!(c.current(&id).unwrap().registration_id, 7);
+        assert_eq!(c.key_for(9).as_deref(), Some(&vec![9]));
     }
 }
