@@ -1,0 +1,528 @@
+//! Verification worker: claims pending attestations, verifies them with ML-DSA-44,
+//! tallies each slot and freezes an immutable bundle when a slot first reaches
+//! the threshold.
+//!
+//! Everything from claim to commit happens in one transaction. Slots are processed
+//! in ascending order so concurrent workers lock `slots` rows in the same order.
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+use std::time::Duration;
+
+use afterglow_core::bundle::Bundle;
+use afterglow_core::crypto::verify_attestation;
+use afterglow_core::message::Attestation;
+use anyhow::{Context, anyhow, bail};
+use bytes::Bytes;
+use rayon::prelude::*;
+use sha2::{Digest, Sha256};
+use sqlx::{PgConnection, Row};
+use tokio_util::sync::CancellationToken;
+
+use crate::blobs::{self, PutOutcome};
+use crate::registry;
+use crate::slots::{Decision, Message, SlotStatus, Tally, Vote, decide, tally};
+use crate::state::AppState;
+
+const IDLE: Duration = Duration::from_millis(200);
+const BACKOFF: Duration = Duration::from_secs(1);
+
+/// Loop `run_once` until `shutdown` is cancelled.
+pub async fn run(state: AppState, shutdown: CancellationToken) {
+    loop {
+        if shutdown.is_cancelled() {
+            return;
+        }
+        let pause = match run_once(&state).await {
+            Ok(0) => Some(IDLE),
+            Ok(_) => None,
+            Err(e) => {
+                tracing::error!(error = %format!("{e:#}"), "verification worker failed");
+                Some(BACKOFF)
+            }
+        };
+        if let Some(d) = pause {
+            tokio::select! {
+                _ = shutdown.cancelled() => return,
+                _ = tokio::time::sleep(d) => {}
+            }
+        }
+    }
+}
+
+struct Claimed {
+    id: i64,
+    identity: [u8; 32],
+    registration_id: i64,
+    slot: u64,
+    epoch: u64,
+    block_id: [u8; 32],
+    bank_hash: [u8; 32],
+    signature: Vec<u8>,
+}
+
+fn arr32(v: Vec<u8>, what: &str) -> anyhow::Result<[u8; 32]> {
+    v.try_into()
+        .map_err(|_| anyhow!("stored {what} is not 32 bytes"))
+}
+
+fn to_u64(v: i64, what: &str) -> anyhow::Result<u64> {
+    u64::try_from(v).map_err(|_| anyhow!("stored {what} {v} is negative"))
+}
+
+fn to_i64(v: u64, what: &str) -> anyhow::Result<i64> {
+    i64::try_from(v).map_err(|_| anyhow!("{what} {v} exceeds i64::MAX"))
+}
+
+/// Process one claim of pending rows. Returns how many rows were handled.
+pub async fn run_once(state: &AppState) -> anyhow::Result<usize> {
+    let mut tx = state.db.begin().await?;
+    let rows = claim(&mut tx, state).await?;
+    if rows.is_empty() {
+        return Ok(0);
+    }
+    let handled = rows.len();
+    let (valid, invalid) = verify(state, rows).await?;
+    record_invalid(&mut tx, invalid).await?;
+
+    let mut by_slot: BTreeMap<u64, Vec<Claimed>> = BTreeMap::new();
+    for r in valid {
+        by_slot.entry(r.slot).or_default().push(r);
+    }
+    for (slot, rows) in by_slot {
+        process_slot(&mut tx, state, slot, &rows)
+            .await
+            .with_context(|| format!("processing slot {slot}"))?;
+    }
+    tx.commit().await?;
+    Ok(handled)
+}
+
+async fn claim(tx: &mut PgConnection, state: &AppState) -> anyhow::Result<Vec<Claimed>> {
+    const CLAIM_WITH_CURRENT: &str =
+        "SELECT id, identity, registration_id, slot, epoch, block_id, bank_hash, signature
+         FROM attestations
+         WHERE state = 0 AND (epoch IN (SELECT epoch FROM epochs) OR epoch < $1)
+         ORDER BY id LIMIT $2 FOR UPDATE SKIP LOCKED";
+    const CLAIM_SNAPSHOT_ONLY: &str =
+        "SELECT id, identity, registration_id, slot, epoch, block_id, bank_hash, signature
+         FROM attestations
+         WHERE state = 0 AND epoch IN (SELECT epoch FROM epochs)
+         ORDER BY id LIMIT $1 FOR UPDATE SKIP LOCKED";
+    let limit = i64::from(state.config.claim_batch);
+    let rows = match state.chain.current() {
+        Some(current) => {
+            sqlx::query(CLAIM_WITH_CURRENT)
+                .bind(to_i64(current, "current epoch")?)
+                .bind(limit)
+                .fetch_all(&mut *tx)
+                .await?
+        }
+        None => {
+            sqlx::query(CLAIM_SNAPSHOT_ONLY)
+                .bind(limit)
+                .fetch_all(&mut *tx)
+                .await?
+        }
+    };
+    rows.iter()
+        .map(|r| {
+            Ok(Claimed {
+                id: r.try_get("id")?,
+                identity: arr32(r.try_get("identity")?, "identity")?,
+                registration_id: r.try_get("registration_id")?,
+                slot: to_u64(r.try_get("slot")?, "slot")?,
+                epoch: to_u64(r.try_get("epoch")?, "epoch")?,
+                block_id: arr32(r.try_get("block_id")?, "block_id")?,
+                bank_hash: arr32(r.try_get("bank_hash")?, "bank_hash")?,
+                signature: r.try_get("signature")?,
+            })
+        })
+        .collect()
+}
+
+/// Split rows into (valid, invalid) by ML-DSA-44 verification on the blocking pool.
+async fn verify(
+    state: &AppState,
+    rows: Vec<Claimed>,
+) -> anyhow::Result<(Vec<Claimed>, Vec<Claimed>)> {
+    let keys: Vec<Option<Arc<Vec<u8>>>> = rows
+        .iter()
+        .map(|r| {
+            let k = state.keys.key_for(r.registration_id);
+            if k.is_none() {
+                tracing::warn!(
+                    id = r.id,
+                    registration_id = r.registration_id,
+                    "no key cached for registration; treating attestation as invalid"
+                );
+            }
+            k
+        })
+        .collect();
+    let genesis = state.config.genesis_hash;
+    let (rows, ok) = tokio::task::spawn_blocking(move || {
+        let ok: Vec<bool> = rows
+            .par_iter()
+            .zip(keys.par_iter())
+            .map(|(r, k)| {
+                k.as_ref().is_some_and(|pk| {
+                    let a = Attestation {
+                        slot: r.slot,
+                        block_id: r.block_id,
+                        bank_hash: r.bank_hash,
+                    };
+                    verify_attestation(pk, &a, &genesis, &r.signature)
+                })
+            })
+            .collect();
+        (rows, ok)
+    })
+    .await
+    .context("verification task panicked")?;
+    let (valid, invalid): (Vec<_>, Vec<_>) = rows.into_iter().zip(ok).partition(|(_, ok)| *ok);
+    Ok((
+        valid.into_iter().map(|(r, _)| r).collect(),
+        invalid.into_iter().map(|(r, _)| r).collect(),
+    ))
+}
+
+/// Delete invalid rows and count them against their identity.
+async fn record_invalid(tx: &mut PgConnection, mut invalid: Vec<Claimed>) -> anyhow::Result<()> {
+    if invalid.is_empty() {
+        return Ok(());
+    }
+    // Stable lock order on validator_stats across workers.
+    invalid.sort_by_key(|r| (r.identity, r.id));
+    let ids: Vec<i64> = invalid.iter().map(|r| r.id).collect();
+    sqlx::query("DELETE FROM attestations WHERE id = ANY($1)")
+        .bind(&ids)
+        .execute(&mut *tx)
+        .await?;
+    for r in &invalid {
+        tracing::warn!(id = r.id, slot = r.slot, "invalid attestation signature");
+        sqlx::query(
+            "INSERT INTO validator_stats (identity, invalid_signatures, last_invalid_slot)
+             VALUES ($1, 1, $2)
+             ON CONFLICT (identity) DO UPDATE
+               SET invalid_signatures = validator_stats.invalid_signatures + 1,
+                   last_invalid_slot = EXCLUDED.last_invalid_slot",
+        )
+        .bind(r.identity.to_vec())
+        .bind(to_i64(r.slot, "slot")?)
+        .execute(&mut *tx)
+        .await?;
+    }
+    Ok(())
+}
+
+async fn process_slot(
+    tx: &mut PgConnection,
+    state: &AppState,
+    slot: u64,
+    rows: &[Claimed],
+) -> anyhow::Result<()> {
+    let slot_i = to_i64(slot, "slot")?;
+    let epoch = rows[0].epoch;
+    let epoch_i = to_i64(epoch, "epoch")?;
+    sqlx::query(
+        "INSERT INTO slots (slot, epoch, status) VALUES ($1, $2, 0) ON CONFLICT (slot) DO NOTHING",
+    )
+    .bind(slot_i)
+    .bind(epoch_i)
+    .execute(&mut *tx)
+    .await?;
+    let status: i16 = sqlx::query_scalar("SELECT status FROM slots WHERE slot = $1 FOR UPDATE")
+        .bind(slot_i)
+        .fetch_one(&mut *tx)
+        .await?;
+    let status =
+        SlotStatus::from_i16(status).ok_or_else(|| anyhow!("unknown slot status {status}"))?;
+
+    let total: Option<i64> = sqlx::query_scalar("SELECT total_stake FROM epochs WHERE epoch = $1")
+        .bind(epoch_i)
+        .fetch_optional(&mut *tx)
+        .await?;
+    let ids: Vec<i64> = rows.iter().map(|r| r.id).collect();
+    let Some(total) = total else {
+        sqlx::query("UPDATE attestations SET state = 1 WHERE id = ANY($1)")
+            .bind(&ids)
+            .execute(&mut *tx)
+            .await?;
+        if status == SlotStatus::Pending {
+            set_status(tx, slot_i, SlotStatus::NoStakeSnapshot, None).await?;
+        }
+        return Ok(());
+    };
+    let total = to_u64(total, "total_stake")?;
+
+    let mut index_of: HashMap<i64, Option<i32>> = HashMap::new();
+    let mut indices = Vec::with_capacity(rows.len());
+    for r in rows {
+        let idx = match index_of.get(&r.registration_id) {
+            Some(i) => *i,
+            None => {
+                let i = registry::lookup(tx, epoch, r.registration_id)
+                    .await?
+                    .map(|(i, _)| i32::try_from(i))
+                    .transpose()?;
+                index_of.insert(r.registration_id, i);
+                i
+            }
+        };
+        indices.push(idx);
+    }
+    sqlx::query(
+        "UPDATE attestations a SET state = 1, signer_index = u.idx
+         FROM UNNEST($1::bigint[], $2::int[]) AS u(id, idx) WHERE a.id = u.id",
+    )
+    .bind(&ids)
+    .bind(&indices)
+    .execute(&mut *tx)
+    .await?;
+
+    let votes = load_votes(tx, slot_i).await?;
+    let (tallies, equivocators) = tally(&votes);
+    write_tallies(tx, slot_i, &tallies, &equivocators).await?;
+
+    match decide(
+        status,
+        &tallies,
+        total,
+        state.config.threshold_bps,
+        state.config.conflict_threshold_bps,
+    ) {
+        Decision::Stay => {}
+        Decision::Conflict { reason } => {
+            tracing::warn!(slot, reason, "slot is conflicting");
+            set_status(tx, slot_i, SlotStatus::Conflicting, Some(reason)).await?;
+        }
+        Decision::Freeze { message } => {
+            let t = tallies
+                .iter()
+                .find(|t| t.message == message)
+                .ok_or_else(|| anyhow!("frozen message has no tally"))?;
+            freeze(tx, state, slot, epoch, total, t, &equivocators).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn set_status(
+    tx: &mut PgConnection,
+    slot: i64,
+    status: SlotStatus,
+    reason: Option<&str>,
+) -> anyhow::Result<()> {
+    sqlx::query("UPDATE slots SET status = $2, reason = $3, updated_at = now() WHERE slot = $1")
+        .bind(slot)
+        .bind(status.as_i16())
+        .bind(reason)
+        .execute(&mut *tx)
+        .await?;
+    Ok(())
+}
+
+/// (identity, block_id, bank_hash, registry stake)
+type VoteRow = (Vec<u8>, Vec<u8>, Vec<u8>, Option<i64>);
+
+/// Every valid row of the slot (including earlier batches) as a vote.
+async fn load_votes(tx: &mut PgConnection, slot: i64) -> anyhow::Result<Vec<Vote>> {
+    let rows: Vec<VoteRow> = sqlx::query_as(
+        "SELECT a.identity, a.block_id, a.bank_hash, e.stake
+         FROM attestations a
+         LEFT JOIN registry_entries e ON e.epoch = a.epoch AND e.idx = a.signer_index
+         WHERE a.slot = $1 AND a.state = 1",
+    )
+    .bind(slot)
+    .fetch_all(&mut *tx)
+    .await?;
+    rows.into_iter()
+        .map(|(id, b, h, stake)| {
+            Ok(Vote {
+                identity: arr32(id, "identity")?,
+                message: (arr32(b, "block_id")?, arr32(h, "bank_hash")?),
+                stake: to_u64(stake.unwrap_or(0), "stake")?,
+            })
+        })
+        .collect()
+}
+
+async fn write_tallies(
+    tx: &mut PgConnection,
+    slot: i64,
+    tallies: &[Tally],
+    equivocators: &[[u8; 32]],
+) -> anyhow::Result<()> {
+    sqlx::query("DELETE FROM slot_messages WHERE slot = $1")
+        .bind(slot)
+        .execute(&mut *tx)
+        .await?;
+    for t in tallies {
+        sqlx::query(
+            "INSERT INTO slot_messages (slot, block_id, bank_hash, signed_stake, signers)
+             VALUES ($1, $2, $3, $4, $5)",
+        )
+        .bind(slot)
+        .bind(t.message.0.to_vec())
+        .bind(t.message.1.to_vec())
+        .bind(to_i64(t.signed_stake, "signed_stake")?)
+        .bind(i32::try_from(t.signers).unwrap_or(i32::MAX))
+        .execute(&mut *tx)
+        .await?;
+    }
+    for id in equivocators {
+        sqlx::query(
+            "INSERT INTO equivocations (slot, identity) VALUES ($1, $2) ON CONFLICT DO NOTHING",
+        )
+        .bind(slot)
+        .bind(id.to_vec())
+        .execute(&mut *tx)
+        .await?;
+    }
+    Ok(())
+}
+
+/// Build and store the bundle for `t.message`, then mark the slot finalized.
+/// If a different bundle already exists at the key, log and leave the slot pending.
+async fn freeze(
+    tx: &mut PgConnection,
+    state: &AppState,
+    slot: u64,
+    epoch: u64,
+    total: u64,
+    t: &Tally,
+    equivocators: &[[u8; 32]],
+) -> anyhow::Result<()> {
+    let bundle = build_bundle(tx, state, slot, epoch, total, t, equivocators).await?;
+    let encoded = Bytes::from(bundle.encode());
+    let key = blobs::bundle_key(slot);
+    let (bytes, frozen) = match blobs::put_once(state.store.as_ref(), &key, encoded.clone()).await?
+    {
+        PutOutcome::Created => (encoded, bundle),
+        PutOutcome::AlreadyExists(existing) => match Bundle::decode(&existing) {
+            Ok(b) if b.attestation == bundle.attestation => {
+                tracing::info!(slot, "adopting existing bundle object");
+                (existing, b)
+            }
+            Ok(b) => {
+                tracing::error!(
+                    slot,
+                    existing_block_id = %bs58::encode(b.attestation.block_id).into_string(),
+                    "existing bundle object is for a different message; leaving slot pending"
+                );
+                return Ok(());
+            }
+            Err(e) => {
+                tracing::error!(slot, error = %e, "existing bundle object does not decode; leaving slot pending");
+                return Ok(());
+            }
+        },
+    };
+
+    let slot_i = to_i64(slot, "slot")?;
+    let (block_id, bank_hash) = t.message;
+    sqlx::query(
+        "UPDATE slots SET status = 1, reason = NULL, block_id = $2, bank_hash = $3,
+                bundle_sha256 = $4, bundle_signed_stake = $5, frozen_at = now(), updated_at = now()
+         WHERE slot = $1",
+    )
+    .bind(slot_i)
+    .bind(block_id.to_vec())
+    .bind(bank_hash.to_vec())
+    .bind(Sha256::digest(&bytes).to_vec())
+    .bind(to_i64(frozen.signed_stake, "signed_stake")?)
+    .execute(&mut *tx)
+    .await?;
+
+    let idx: Vec<i32> = frozen
+        .signers
+        .iter()
+        .map(|(i, _)| i32::try_from(*i))
+        .collect::<Result<_, _>>()?;
+    let sigs: Vec<Vec<u8>> = frozen.signers.iter().map(|(_, s)| s.clone()).collect();
+    sqlx::query(
+        "UPDATE attestations a SET in_bundle = true
+         FROM UNNEST($4::int[], $5::bytea[]) AS u(idx, sig)
+         WHERE a.slot = $1 AND a.state = 1 AND a.block_id = $2 AND a.bank_hash = $3
+           AND a.signer_index = u.idx AND a.signature = u.sig",
+    )
+    .bind(slot_i)
+    .bind(block_id.to_vec())
+    .bind(bank_hash.to_vec())
+    .bind(&idx)
+    .bind(&sigs)
+    .execute(&mut *tx)
+    .await?;
+    tracing::info!(slot, signed_stake = frozen.signed_stake, "slot finalized");
+    Ok(())
+}
+
+async fn build_bundle(
+    tx: &mut PgConnection,
+    state: &AppState,
+    slot: u64,
+    epoch: u64,
+    total: u64,
+    t: &Tally,
+    equivocators: &[[u8; 32]],
+) -> anyhow::Result<Bundle> {
+    let epoch_i = to_i64(epoch, "epoch")?;
+    let len: i64 = sqlx::query_scalar("SELECT count(*) FROM registry_entries WHERE epoch = $1")
+        .bind(epoch_i)
+        .fetch_one(&mut *tx)
+        .await?;
+    if len == 0 {
+        bail!("epoch {epoch} has an empty registry");
+    }
+    // `idx` is bound as i64 on purpose: registry::append prepares this exact SQL
+    // text with an i64, and the connection's statement cache is keyed by text.
+    let registry_hash: Vec<u8> =
+        sqlx::query_scalar("SELECT hash_after FROM registry_entries WHERE epoch = $1 AND idx = $2")
+            .bind(epoch_i)
+            .bind(len - 1)
+            .fetch_one(&mut *tx)
+            .await?;
+
+    let message: Message = t.message;
+    // One row per identity, lowest id wins.
+    let rows: Vec<(Vec<u8>, i32, Vec<u8>)> = sqlx::query_as(
+        "SELECT DISTINCT ON (identity) identity, signer_index, signature
+         FROM attestations
+         WHERE slot = $1 AND state = 1 AND block_id = $2 AND bank_hash = $3
+           AND signer_index IS NOT NULL
+         ORDER BY identity, id",
+    )
+    .bind(to_i64(slot, "slot")?)
+    .bind(message.0.to_vec())
+    .bind(message.1.to_vec())
+    .fetch_all(&mut *tx)
+    .await?;
+    let mut signers = Vec::with_capacity(rows.len());
+    for (identity, idx, sig) in rows {
+        if equivocators
+            .binary_search(&arr32(identity, "identity")?)
+            .is_ok()
+        {
+            continue;
+        }
+        signers.push((u32::try_from(idx)?, sig));
+    }
+    signers.sort_by_key(|(i, _)| *i);
+
+    Ok(Bundle {
+        genesis_hash: state.config.genesis_hash,
+        epoch,
+        attestation: Attestation {
+            slot,
+            block_id: message.0,
+            bank_hash: message.1,
+        },
+        threshold_bps: state.config.threshold_bps,
+        total_stake: total,
+        signed_stake: t.signed_stake,
+        registry_len: u32::try_from(len)?,
+        registry_hash: arr32(registry_hash, "hash_after")?,
+        signers,
+    })
+}

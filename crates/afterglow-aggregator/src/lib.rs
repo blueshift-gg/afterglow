@@ -1,3 +1,4 @@
+pub mod blobs;
 pub mod config;
 pub mod db;
 pub mod epoch;
@@ -10,3 +11,4 @@ pub mod rpc;
 pub mod slots;
 pub mod stakes;
 pub mod state;
+pub mod worker;
