@@ -60,6 +60,9 @@ pub struct Pairer {
     signed: HashSet<(u64, [u8; 32])>,
     /// Certificates already reported as skipped; never re-queued.
     skipped: HashSet<(u64, [u8; 32])>,
+    /// Monotonic eviction floor: events for slots below it are ignored, so an
+    /// evicted (slot, block_id) can never be signed or skipped a second time.
+    floor: u64,
 }
 
 impl Pairer {
@@ -71,6 +74,7 @@ impl Pairer {
             pending: HashMap::new(),
             signed: HashSet::new(),
             skipped: HashSet::new(),
+            floor: 0,
         }
     }
 
@@ -82,8 +86,11 @@ impl Pairer {
                 bank_hash,
                 cert,
             } => {
-                self.footers.insert(bank_id, (slot, bank_hash));
+                if slot >= self.floor {
+                    self.footers.insert(bank_id, (slot, bank_hash));
+                }
                 if let Some(key) = cert
+                    && key.0 >= self.floor
                     && !self.signed.contains(&key)
                     && !self.skipped.contains(&key)
                 {
@@ -91,7 +98,9 @@ impl Pairer {
                 }
             }
             Event::Rooted { slot, bank_id } => {
-                self.rooted.insert(slot, bank_id);
+                if slot >= self.floor {
+                    self.rooted.insert(slot, bank_id);
+                }
             }
         }
         let out = self.resolve(now);
@@ -162,6 +171,7 @@ impl Pairer {
         let Some(&min_keep) = slots.iter().nth(excess) else {
             return;
         };
+        self.floor = self.floor.max(min_keep);
         self.footers.retain(|_, (slot, _)| *slot >= min_keep);
         self.rooted.retain(|slot, _| *slot >= min_keep);
         self.pending.retain(|(slot, _), _| *slot >= min_keep);
@@ -293,5 +303,32 @@ mod tests {
         assert!(p.footers.len() <= 100);
         assert!(p.rooted.len() <= 100);
         assert!(p.pending.len() <= 100);
+    }
+
+    #[test]
+    fn evicted_slot_is_never_resigned() {
+        let mut p = Pairer::new(PairingConfig {
+            max_tracked_slots: 6,
+            ..PairingConfig::default()
+        });
+        let t = Instant::now();
+        p.on_event(footer(10, 10, H1, None), t);
+        p.on_event(Event::Rooted { slot: 10, bank_id: 10 }, t);
+        let out = p.on_event(footer(11, 11, H1, Some((10, B))), t);
+        assert_eq!(out, vec![ready(10, H1)]);
+        for s in 12..=16 {
+            p.on_event(footer(s, s, H1, None), t);
+        }
+        // Evicts slot 10; a pending cert for an untracked slot then expires,
+        // dropping the tracked count below the cap.
+        p.on_event(footer(16, 16, H1, Some((20, [0xC; 32]))), t);
+        p.on_tick(t + Duration::from_secs(31));
+        assert!(p.tracked_slots() < 6);
+        let t2 = t + Duration::from_secs(32);
+        let mut all = Vec::new();
+        all.extend(p.on_event(Event::Rooted { slot: 10, bank_id: 100 }, t2));
+        all.extend(p.on_event(footer(10, 100, H2, None), t2));
+        all.extend(p.on_event(footer(17, 17, H1, Some((10, B))), t2));
+        assert!(all.is_empty(), "{all:?}");
     }
 }
