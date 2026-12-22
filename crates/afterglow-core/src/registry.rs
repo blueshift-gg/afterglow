@@ -5,6 +5,7 @@ use sha2::{Digest, Sha256};
 
 const REGISTRY_DOMAIN: &[u8] = b"afterglow-registry";
 const REGISTRY_VERSION: u8 = 1;
+const MLDSA44_PK_LEN: usize = 1312;
 
 /// One registered validator key in an epoch's registry.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -20,6 +21,7 @@ pub struct RegistryEntry {
 #[derive(Debug, PartialEq, Eq)]
 pub enum RegistryError {
     Registration(RegistrationError),
+    BadKeyLength,
     GenesisMismatch,
     IdentityMismatch,
     BadIdentitySignature,
@@ -29,6 +31,7 @@ impl std::fmt::Display for RegistryError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Registration(e) => write!(f, "invalid registration: {e}"),
+            Self::BadKeyLength => write!(f, "ML-DSA-44 public key must be {MLDSA44_PK_LEN} bytes"),
             Self::GenesisMismatch => write!(f, "registration genesis does not match"),
             Self::IdentityMismatch => write!(f, "registration identity does not match entry"),
             Self::BadIdentitySignature => write!(f, "invalid identity signature"),
@@ -48,9 +51,17 @@ impl RegistryEntry {
         v.extend_from_slice(&self.index.to_le_bytes());
         v.extend_from_slice(&self.identity);
         v.extend_from_slice(&self.stake.to_le_bytes());
-        v.extend_from_slice(&(self.mldsa44_public_key.len() as u16).to_le_bytes());
+        v.extend_from_slice(
+            &u16::try_from(self.mldsa44_public_key.len())
+                .expect("public key length fits u16")
+                .to_le_bytes(),
+        );
         v.extend_from_slice(&self.mldsa44_public_key);
-        v.extend_from_slice(&(msg.len() as u32).to_le_bytes());
+        v.extend_from_slice(
+            &u32::try_from(msg.len())
+                .expect("message length fits u32")
+                .to_le_bytes(),
+        );
         v.extend_from_slice(msg);
         v.extend_from_slice(&self.identity_signature);
         v
@@ -85,6 +96,9 @@ pub fn registry_hash(genesis: &[u8; 32], epoch: u64, entries: &[RegistryEntry]) 
 /// Check that the entry's registration message is well formed, matches the
 /// genesis, key and identity, and carries a valid identity signature.
 pub fn verify_entry(e: &RegistryEntry, genesis: &[u8; 32]) -> Result<(), RegistryError> {
+    if e.mldsa44_public_key.len() != MLDSA44_PK_LEN {
+        return Err(RegistryError::BadKeyLength);
+    }
     let reg = registration::parse(&e.registration_message, e.mldsa44_public_key.clone())
         .map_err(RegistryError::Registration)?;
     if reg.genesis_hash != *genesis {
@@ -217,5 +231,23 @@ mod tests {
                 RegistrationError::KeyHashMismatch
             ))
         ));
+    }
+
+    #[test]
+    fn verify_entry_rejects_wrong_key_length() {
+        let kp = Keypair::new();
+        let g = [3u8; 32];
+        let mut e = signed(0, g, &kp);
+        // Key whose hash matches the message, but with the wrong length.
+        let pk = vec![0u8; 1311];
+        e.registration_message = Registration {
+            genesis_hash: g,
+            identity: e.identity,
+            mldsa44_public_key: pk.clone(),
+            timestamp: 1,
+        }
+        .to_message();
+        e.mldsa44_public_key = pk;
+        assert_eq!(verify_entry(&e, &g), Err(RegistryError::BadKeyLength));
     }
 }
