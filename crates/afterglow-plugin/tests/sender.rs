@@ -50,7 +50,7 @@ fn batches_by_size() {
         .mock("POST", PATH_ATTESTATIONS)
         .with_status(200)
         .with_body(r#"{"queued":64}"#)
-        .match_request(|r| slots(&r.body().unwrap()).len() == 64)
+        .match_request(|r| slots(r.body().unwrap()).len() == 64)
         .expect(2)
         .create();
     let mut c = cfg(&server.url());
@@ -72,7 +72,7 @@ fn flushes_partial_batch_on_interval() {
         .mock("POST", PATH_ATTESTATIONS)
         .with_status(200)
         .with_body(r#"{"queued":3}"#)
-        .match_request(|r| slots(&r.body().unwrap()).len() == 3)
+        .match_request(|r| slots(r.body().unwrap()).len() == 3)
         .expect(1)
         .create();
     let mut c = cfg(&server.url());
@@ -95,7 +95,7 @@ fn retries_on_503_then_succeeds() {
         .mock("POST", PATH_ATTESTATIONS)
         .with_status(200)
         .with_body(r#"{"queued":5}"#)
-        .match_request(|r| slots(&r.body().unwrap()) == vec![0, 1, 2, 3, 4])
+        .match_request(|r| slots(r.body().unwrap()) == vec![0, 1, 2, 3, 4])
         .expect(1)
         .create();
     let s = Sender::spawn(cfg(&server.url())).unwrap();
@@ -151,7 +151,7 @@ fn overflow_drops_oldest() {
         .mock("POST", PATH_ATTESTATIONS)
         .with_status(200)
         .with_body(r#"{"queued":10}"#)
-        .match_request(|r| slots(&r.body().unwrap()) == (5..15).collect::<Vec<u64>>())
+        .match_request(|r| slots(r.body().unwrap()) == (5..15).collect::<Vec<u64>>())
         .expect(1)
         .create();
     let st = wait_for(&s, |st| st.sent == 10);
