@@ -1,0 +1,21 @@
+# Aggregator config for a load test with afterglow-loadgen at its defaults
+# (--seed 1, --rpc-listen 127.0.0.1:18899, --aggregator http://127.0.0.1:18080).
+# `afterglow-loadgen run --write-aggregator-config PATH` writes the same file
+# for other seeds and addresses. Use a fresh database for every run.
+
+listen_addr = "127.0.0.1:18080"
+database_url = "postgres://afterglow@localhost:54329/loadgen"
+# SHA-256("afterglow-loadgen-genesis" || seed as u64 LE) for --seed 1.
+genesis_hash = "8d7S4jnk7AJ6QEcysRa2U4SoKKv2k8FLNzB6GvHCHc18"
+rpc_url = "http://127.0.0.1:18899"
+
+# Defaults, listed because they matter under load:
+# workers = 2
+# claim_batch = 512
+# db_max_connections = 16
+# verify_wait_ms = 1000
+# upload_interval_ms = 500
+
+[object_store]
+kind = "local"
+path = "./target/loadgen/bundles"

@@ -1,0 +1,41 @@
+[package]
+name = "afterglow-loadgen"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[lib]
+name = "afterglow_loadgen"
+path = "src/lib.rs"
+
+[[bin]]
+name = "afterglow-loadgen"
+path = "src/main.rs"
+
+[dependencies]
+afterglow-core = { path = "../afterglow-core" }
+afterglow-plugin = { path = "../afterglow-plugin" }
+anyhow.workspace = true
+axum.workspace = true
+bs58.workspace = true
+clap.workspace = true
+futures-util.workspace = true
+libc.workspace = true
+log.workspace = true
+rayon.workspace = true
+reqwest = { workspace = true, features = ["json"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+solana-keypair.workspace = true
+solana-offchain-message.workspace = true
+solana-signer.workspace = true
+tokio = { workspace = true, features = ["sync", "net"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+tokio-util.workspace = true
+
+[dev-dependencies]
+afterglow-aggregator = { path = "../afterglow-aggregator" }
+object_store.workspace = true
+sqlx.workspace = true

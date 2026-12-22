@@ -439,7 +439,93 @@ snippet above).
   ML-DSA-44 verification of 2,500 or more signatures per second sustained
   (each signature is now verified twice: at ingest and in the worker). Run a
   load test at or above that rate, with a production-like Postgres and object
-  store, before relying on the aggregator on mainnet.
+  store, before relying on the aggregator on mainnet. See *Load testing*.
+
+## Load testing
+
+`afterglow-loadgen` (crate `crates/afterglow-loadgen`, not published) drives a
+real aggregator binary with a real Postgres at mainnet scale and reports
+whether it keeps up.
+
+What it simulates:
+
+- `--validators` staked validators (default 1,000) with deterministic
+  identities, ML-DSA-44 keys and stakes derived from `--seed`. Stakes are
+  `1000 SOL · e^(6u)` per validator (u uniform), so the top 20% hold about
+  70%; the start-up line prints how many validators hold 33.4% and 60%.
+- A mock Solana JSON-RPC (`--rpc-listen`) answering the four methods the
+  aggregator calls: `getGenesisHash` (SHA-256 of `"afterglow-loadgen-genesis"`
+  and the seed), `getEpochSchedule` (432,000 slots, no warmup),
+  `getEpochInfo` (the current simulated slot) and `getVoteAccounts`.
+- Every validator registered through `POST /v1/registrations` (a real
+  identity-signed off-chain message).
+- One slot every `--slot-ms` (default 400) from slot `epoch · 432000 + 1000`.
+  Each validator signs a slot with probability `--participation` (default
+  0.97), after a uniform delay in `[0, --max-sign-delay-ms]` (default 300), and
+  submits it through its own instance of the plugin's `Sender`, so batching,
+  retries, timeouts and queue limits are the plugin's. At the defaults that is
+  about 2,425 signatures per second, each verified twice by the aggregator.
+- Signing runs on `--sign-threads` (default 4) threads. The report shows the
+  time they spent signing and counts signatures that were ready more than one
+  slot late, so a slow generator is not mistaken for a slow aggregator.
+
+Run it on a fresh database: the loadgen refuses to start if the aggregator
+already has finalized slots in its range. The aggregator needs one open file
+per validator connection, so raise `ulimit -n` (the loadgen raises its own
+limit, and a spawned aggregator inherits it).
+
+```
+cargo build --release -p afterglow-aggregator -p afterglow-loadgen
+scripts/dev-postgres.sh start
+psql -h localhost -p 54329 -U afterglow -d postgres \
+  -c 'DROP DATABASE IF EXISTS loadgen' -c 'CREATE DATABASE loadgen'
+ulimit -n 65536
+target/release/afterglow-loadgen run --validators 1000 --duration-secs 600 \
+  --database-url postgres://afterglow@localhost:54329/loadgen \
+  --write-aggregator-config target/loadgen/aggregator.toml \
+  --spawn-aggregator target/release/afterglow-aggregator
+```
+
+With `--spawn-aggregator` the loadgen starts the mock RPC, writes the
+aggregator config (listen address from `--aggregator`, `rpc_url`, the
+genesis hash, `database_url`, a local object store next to the config),
+starts the aggregator with it (output in `target/loadgen/aggregator.log`),
+waits for `/healthz`, registers, waits until `GET
+/v1/epochs/{epoch}/registry` lists every validator, drives load for
+`--duration-secs`, and stops the aggregator at the end. To run the aggregator
+yourself (another host, tuned config, profiler), leave out
+`--spawn-aggregator`, start the loadgen first (it serves the RPC and waits up
+to `--wait-aggregator-secs` for `/healthz`), then start the aggregator with
+the written config or `examples/loadgen-aggregator.toml` (its genesis hash is
+the one for `--seed 1`; the loadgen prints the hash for other seeds). Point
+`--aggregator` / `--aggregator-metrics` at it.
+
+Every `--report-secs` (default 10) it prints one line:
+
+| Field | Meaning |
+| --- | --- |
+| `t` | seconds since load started |
+| `slots` | slots produced |
+| `sigs (+n/s)` | signatures handed to senders, and the rate over the interval |
+| `sender sent/retries/drop_ovf/drop_rej` | summed `SenderStats` of all senders (`DEAD=n` if sender threads died) |
+| `agg fin` | produced slots listed by `/v1/finalized` |
+| `newest`, `lag` | newest finalized slot; newest produced minus newest finalized |
+| `pending` | `afterglow_pending_rows` (rows awaiting the verification worker) |
+| `outbox` | `afterglow_bundle_outbox_rows` (bundles not yet uploaded) |
+| `enq`, `rej` | `afterglow_attestations_enqueued_total` and `afterglow_attestations_rejected_total` by reason, since the load started |
+| `lat` | cumulative p50/p95/p99/max from producing a sampled slot (every `--sample-every`-th) to `/v1/slots/{slot}` reporting it finalized, polled every 200 ms. It includes the signing delay (up to 300 ms) and the sender's flush interval (400 ms) |
+| `sign_busy`, `late` | seconds the signing threads spent signing; signatures ready more than one slot late |
+
+After `--duration-secs` it stops producing, waits up to 30 s for the senders
+to deliver everything, then up to 30 s for the aggregator to finalize the
+remaining slots, and prints a summary with, on its last line, the same
+numbers as one JSON object (including the loadgen's own CPU seconds).
+
+Pass criterion (exit code 0): at least 99% of the produced slots whose
+participants hold `--threshold-bps` (default 6000, the aggregator's
+`threshold_bps`) of the stake are finalized, and no sender dropped an
+attestation (queue overflow or a rejected batch) or still had one queued at
+shutdown. Otherwise it prints the reasons and exits 1 (also 1 on errors).
 
 ## Development
 

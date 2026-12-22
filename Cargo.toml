@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/afterglow-core", "crates/afterglow-plugin", "crates/afterglow-cli", "crates/afterglow-aggregator"]
+members = ["crates/afterglow-core", "crates/afterglow-plugin", "crates/afterglow-cli", "crates/afterglow-aggregator", "crates/afterglow-loadgen"]
 resolver = "3"
 
 [workspace.package]
@@ -49,3 +49,4 @@ async-trait = "0.1"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 metrics = "0.24"
 metrics-exporter-prometheus = { version = "0.18", default-features = false }
+libc = "0.2"

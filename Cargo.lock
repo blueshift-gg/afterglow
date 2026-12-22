@@ -82,6 +82,36 @@ dependencies = [
 ]
 
 [[package]]
+name = "afterglow-loadgen"
+version = "0.1.0"
+dependencies = [
+ "afterglow-aggregator",
+ "afterglow-core",
+ "afterglow-plugin",
+ "anyhow",
+ "axum",
+ "bs58",
+ "clap",
+ "futures-util",
+ "libc",
+ "log",
+ "object_store",
+ "rayon",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "solana-keypair",
+ "solana-offchain-message",
+ "solana-signer",
+ "sqlx",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "afterglow-plugin"
 version = "0.1.0"
 dependencies = [
