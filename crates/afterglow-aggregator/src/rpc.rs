@@ -14,6 +14,7 @@ pub struct EpochInfo {
 }
 
 pub struct RpcClient {
+    /// May contain an API key: never log it or put it in an error.
     url: String,
     http: reqwest::Client,
 }
@@ -65,17 +66,22 @@ impl RpcClient {
 
     async fn call<T: DeserializeOwned>(&self, method: &str, params: Value) -> anyhow::Result<T> {
         let body = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
+        // reqwest errors embed the request URL, which often carries an API key:
+        // strip it from every error before it is wrapped or logged.
         let resp: RpcResponse<T> = self
             .http
             .post(&self.url)
             .json(&body)
             .send()
             .await
+            .map_err(reqwest::Error::without_url)
             .with_context(|| format!("rpc {method} request"))?
             .error_for_status()
+            .map_err(reqwest::Error::without_url)
             .with_context(|| format!("rpc {method} status"))?
             .json()
             .await
+            .map_err(reqwest::Error::without_url)
             .with_context(|| format!("rpc {method} response"))?;
         if let Some(e) = resp.error {
             bail!("rpc {method} error: {e}");
@@ -135,4 +141,41 @@ fn decode32(s: &str) -> anyhow::Result<[u8; 32]> {
     let v = bs58::decode(s).into_vec().context("invalid base58")?;
     v.try_into()
         .map_err(|_| anyhow!("expected 32 bytes of base58"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn rpc_error_does_not_contain_url() {
+        // A 500 response.
+        let mut server = mockito::Server::new_async().await;
+        server
+            .mock("POST", mockito::Matcher::Any)
+            .with_status(500)
+            .create_async()
+            .await;
+        // An unparseable 200 response.
+        let mut garbage = mockito::Server::new_async().await;
+        garbage
+            .mock("POST", mockito::Matcher::Any)
+            .with_status(200)
+            .with_body("not json")
+            .create_async()
+            .await;
+        // A closed port.
+        let closed = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap()
+        };
+        for base in [server.url(), garbage.url(), format!("http://{closed}")] {
+            let client = RpcClient::new(format!("{base}/?api-key=SECRET"));
+            let err = client.get_genesis_hash().await.unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(!msg.contains("SECRET"), "{msg}");
+            let dbg = format!("{err:?}");
+            assert!(!dbg.contains("SECRET"), "{dbg}");
+        }
+    }
 }
