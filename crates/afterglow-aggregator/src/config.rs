@@ -54,6 +54,8 @@ pub struct Config {
     pub prune_interval_secs: u64,
     #[serde(default = "d_db_max_connections")]
     pub db_max_connections: u32,
+    #[serde(default = "d_verify_wait_ms")]
+    pub verify_wait_ms: u64,
     pub object_store: ObjectStoreConfig,
 }
 
@@ -99,6 +101,9 @@ fn d_prune() -> u64 {
 fn d_db_max_connections() -> u32 {
     16
 }
+fn d_verify_wait_ms() -> u64 {
+    1000
+}
 
 fn de_genesis<'de, D: Deserializer<'de>>(d: D) -> Result<[u8; 32], D::Error> {
     let s = String::deserialize(d)?;
@@ -138,7 +143,7 @@ impl Config {
                 bail!("{name} must be in 1..=10000, got {v}");
             }
         }
-        let nonzero: [(&str, u64); 10] = [
+        let nonzero: [(&str, u64); 11] = [
             ("hot_window_secs", self.hot_window_secs),
             ("workers", self.workers.into()),
             ("claim_batch", self.claim_batch.into()),
@@ -152,6 +157,7 @@ impl Config {
             ("max_clock_skew_secs", self.max_clock_skew_secs),
             ("stake_poll_secs", self.stake_poll_secs),
             ("db_max_connections", self.db_max_connections.into()),
+            ("verify_wait_ms", self.verify_wait_ms),
         ];
         for (name, v) in nonzero {
             if v == 0 {
@@ -217,6 +223,7 @@ mod tests {
         assert_eq!(c.stake_poll_secs, 30);
         assert_eq!(c.prune_interval_secs, 300);
         assert_eq!(c.db_max_connections, 16);
+        assert_eq!(c.verify_wait_ms, 1000);
         assert!(matches!(c.object_store, ObjectStoreConfig::Local { .. }));
 
         let missing = minimal().replace("rpc_url = \"http://rpc\"\n", "");
@@ -275,6 +282,10 @@ mod tests {
         c.workers = 1;
         c.validate().unwrap();
         c.db_max_connections = 0;
+        assert!(c.validate().is_err());
+        c.db_max_connections = 1;
+        c.validate().unwrap();
+        c.verify_wait_ms = 0;
         assert!(c.validate().is_err());
     }
 

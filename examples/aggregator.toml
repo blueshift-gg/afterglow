@@ -40,6 +40,8 @@ rpc_url = "https://api.mainnet-beta.solana.com"
 # prune_interval_secs = 300
 # Postgres connection pool size.
 # db_max_connections = 16
+# Milliseconds a batch waits for verification capacity before a 503 "busy" (> 0).
+# verify_wait_ms = 1000
 
 # Required. Bundle storage: local directory...
 [object_store]

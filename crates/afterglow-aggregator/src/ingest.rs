@@ -8,9 +8,15 @@
 //!
 //! The rate limiter charges one token per item that reaches ML-DSA verification,
 //! whether it passes or fails, so a token holder cannot send junk for free.
+//!
+//! Before verification, items are filtered against what the identity already
+//! has stored: a message (slot, block_id, bank_hash) already stored is a
+//! duplicate and costs nothing, and a third distinct message for one slot is
+//! refused with `too_many_messages`. A second distinct message is kept so the
+//! workers see the equivocation.
 
 use std::collections::HashMap;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use afterglow_core::api::{AttestationBatch, AttestationBatchResponse, Rejected};
 use afterglow_core::crypto::verify_attestation;
@@ -34,6 +40,89 @@ struct Survivor {
     epoch: u64,
     att: Attestation,
     sig: Vec<u8>,
+    sig_sha256: [u8; 32],
+}
+
+/// Distinct messages one identity may have stored per slot.
+const MAX_MESSAGES_PER_SLOT: usize = 2;
+
+/// A message: (block_id, bank_hash).
+type Message = (Vec<u8>, Vec<u8>);
+
+/// Where a message already claimed in a slot came from.
+#[derive(Clone, Copy)]
+enum Origin {
+    /// Stored before this request.
+    Stored,
+    /// An earlier item of this batch (its index).
+    Batch(usize),
+}
+
+/// The result of the pre-verification filter.
+struct Filtered {
+    /// Items to verify, in batch order.
+    to_verify: Vec<Survivor>,
+    /// Duplicates of messages stored before this request; they count as queued.
+    stored_dups: usize,
+    /// `(index, first)`: duplicates of an earlier item `first` of this batch,
+    /// reported with that item's outcome.
+    batch_dups: Vec<(usize, usize)>,
+    /// Indices refused with `too_many_messages`.
+    too_many: Vec<usize>,
+}
+
+/// Drops duplicates and enforces the per-slot message cap before any
+/// verification work. Concurrent requests for the same identity can each pass
+/// this filter; the table's unique constraint still dedupes identical
+/// signatures, and any extra verification is charged to that identity's own
+/// budget.
+async fn filter_known(
+    st: &AppState,
+    identity: &[u8; 32],
+    items: Vec<Survivor>,
+) -> Result<Filtered, ApiError> {
+    let mut out = Filtered {
+        to_verify: Vec::with_capacity(items.len()),
+        stored_dups: 0,
+        batch_dups: Vec::new(),
+        too_many: Vec::new(),
+    };
+    if items.is_empty() {
+        return Ok(out);
+    }
+    let mut slots: Vec<i64> = items.iter().map(|s| s.att.slot as i64).collect();
+    slots.sort_unstable();
+    slots.dedup();
+    let known: Vec<(i64, Vec<u8>, Vec<u8>)> = sqlx::query_as(
+        "SELECT slot, block_id, bank_hash FROM attestations
+         WHERE identity = $1 AND slot = ANY($2) GROUP BY slot, block_id, bank_hash",
+    )
+    .bind(identity.to_vec())
+    .bind(&slots)
+    .fetch_all(&st.db)
+    .await
+    .map_err(ApiError::internal)?;
+    let mut claimed: HashMap<i64, HashMap<Message, Origin>> = HashMap::new();
+    for (slot, block_id, bank_hash) in known {
+        claimed
+            .entry(slot)
+            .or_default()
+            .insert((block_id, bank_hash), Origin::Stored);
+    }
+    for s in items {
+        let set = claimed.entry(s.att.slot as i64).or_default();
+        let msg: Message = (s.att.block_id.to_vec(), s.att.bank_hash.to_vec());
+        match set.get(&msg) {
+            Some(Origin::Stored) => out.stored_dups += 1,
+            Some(Origin::Batch(first)) => out.batch_dups.push((s.index, *first)),
+            None if set.len() >= MAX_MESSAGES_PER_SLOT => out.too_many.push(s.index),
+            None => {
+                set.insert(msg, Origin::Batch(s.index));
+                out.to_verify.push(s);
+            }
+        }
+    }
+    Ok(out)
 }
 
 pub async fn ingest(
@@ -119,11 +208,13 @@ pub async fn ingest(
             reject(i, "slot_out_of_range");
             continue;
         }
+        let sig_sha256 = Sha256::digest(&sig).into();
         survivors.push(Survivor {
             index: i,
             epoch,
             att,
             sig,
+            sig_sha256,
         });
     }
 
@@ -158,16 +249,39 @@ pub async fn ingest(
         }
     }
 
-    // Pass 3: ML-DSA verification against the identity's current key, on the
-    // blocking pool, with at most one batch per CPU in flight.
+    // Pass 3: drop messages already stored (or repeated in this batch) and
+    // refuse a third distinct message per slot, before any verification cost.
+    let Filtered {
+        to_verify: staked_items,
+        stored_dups,
+        batch_dups,
+        too_many,
+    } = filter_known(&st, &batch.identity, staked_items).await?;
+    for i in too_many {
+        reject(i, "too_many_messages");
+    }
+
+    // Pass 4: ML-DSA verification against the identity's current key, on the
+    // blocking pool, with at most one batch per CPU in flight. Waiting for a
+    // permit is bounded so a saturated verifier sheds load instead of queueing.
     let mut accepted = Vec::with_capacity(staked_items.len());
+    // Per-item outcome of verified items, keyed by batch index (`None` = queued).
+    let mut outcome: HashMap<usize, Option<&'static str>> = HashMap::new();
     if !staked_items.is_empty() {
-        let permit = st
-            .verify_permits
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(ApiError::internal)?;
+        let wait = Duration::from_millis(st.config.verify_wait_ms);
+        let permit =
+            match tokio::time::timeout(wait, st.verify_permits.clone().acquire_owned()).await {
+                Ok(p) => p.map_err(ApiError::internal)?,
+                Err(_) => {
+                    metrics::counter!("afterglow_attestations_rejected_total", "reason" => "busy")
+                        .increment(n as u64);
+                    return Err(ApiError::new(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "busy",
+                        "verification capacity exhausted; retry",
+                    ));
+                }
+            };
         let pk = key.public_key.clone();
         let genesis = st.config.genesis_hash;
         let (items, ok) = tokio::task::spawn_blocking(move || {
@@ -184,10 +298,21 @@ pub async fn ingest(
             .charge(&batch.identity, items.len() as u64, Instant::now());
         for (s, ok) in items.into_iter().zip(ok) {
             if ok {
+                outcome.insert(s.index, None);
                 accepted.push(s);
             } else {
+                outcome.insert(s.index, Some("bad_signature"));
                 reject(s.index, "bad_signature");
             }
+        }
+    }
+    // Same-batch duplicates take the outcome of their first occurrence, which
+    // was verified. (Repeats of a stored message are all counted in `stored_dups`.)
+    let mut dup_queued = stored_dups;
+    for (index, first) in batch_dups {
+        match outcome.get(&first).copied().flatten() {
+            Some(reason) => reject(index, reason),
+            None => dup_queued += 1,
         }
     }
     rejected.sort_by_key(|r| r.index);
@@ -206,7 +331,7 @@ pub async fn ingest(
             ep.push(s.epoch as i64);
             block_ids.push(s.att.block_id.to_vec());
             bank_hashes.push(s.att.bank_hash.to_vec());
-            sig_hashes.push(Sha256::digest(&s.sig).to_vec());
+            sig_hashes.push(s.sig_sha256.to_vec());
             sigs.push(s.sig.clone());
         }
         sqlx::query(
@@ -237,7 +362,7 @@ pub async fn ingest(
     Ok((
         StatusCode::ACCEPTED,
         Json(AttestationBatchResponse {
-            queued: accepted.len() as u32,
+            queued: (accepted.len() + dup_queued) as u32,
             rejected,
         }),
     ))
