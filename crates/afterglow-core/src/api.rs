@@ -1,22 +1,24 @@
 //! Wire types shared by the plugin, CLI and aggregator.
 
+use crate::encoding::{b58_32, b58_64, b64};
 use crate::message::Attestation;
 use serde::{Deserialize, Serialize};
 
 pub const PATH_REGISTRATIONS: &str = "/v1/registrations";
 pub const PATH_ATTESTATIONS: &str = "/v1/attestations";
 
+/// ML-DSA-44 signature length in bytes.
+const SIGNATURE_LEN: usize = 2420;
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum DecodeError {
-    Base58(&'static str),
-    Base64,
+    SignatureLength(usize),
 }
 
 impl std::fmt::Display for DecodeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Base58(field) => write!(f, "{field} is not a base58 32-byte value"),
-            Self::Base64 => write!(f, "signature is not valid base64"),
+            Self::SignatureLength(n) => write!(f, "signature has {n} bytes, expected {SIGNATURE_LEN}"),
         }
     }
 }
@@ -27,60 +29,47 @@ impl std::error::Error for DecodeError {}
 #[serde(deny_unknown_fields)]
 pub struct RegistrationRequest {
     pub message: String,
-    /// base58, 64 bytes
-    pub identity_signature: String,
-    /// base64
-    pub mldsa44_public_key: String,
+    /// base58 on the wire
+    #[serde(with = "b58_64")]
+    pub identity_signature: [u8; 64],
+    /// base64 on the wire
+    #[serde(with = "b64")]
+    pub mldsa44_public_key: Vec<u8>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AttestationWire {
     pub slot: u64,
-    /// base58
-    pub block_id: String,
-    /// base58
-    pub bank_hash: String,
-    /// base64
-    pub signature: String,
-}
-
-fn dec32(s: &str, field: &'static str) -> Result<[u8; 32], DecodeError> {
-    bs58::decode(s)
-        .into_vec()
-        .ok()
-        .and_then(|v| v.try_into().ok())
-        .ok_or(DecodeError::Base58(field))
+    #[serde(with = "b58_32")]
+    pub block_id: [u8; 32],
+    #[serde(with = "b58_32")]
+    pub bank_hash: [u8; 32],
+    /// base64 on the wire
+    #[serde(with = "b64")]
+    pub signature: Vec<u8>,
 }
 
 impl AttestationWire {
     pub fn new(a: &Attestation, sig: &[u8]) -> Self {
-        use base64::{Engine, engine::general_purpose::STANDARD};
-        Self {
-            slot: a.slot,
-            block_id: bs58::encode(a.block_id).into_string(),
-            bank_hash: bs58::encode(a.bank_hash).into_string(),
-            signature: STANDARD.encode(sig),
-        }
+        Self { slot: a.slot, block_id: a.block_id, bank_hash: a.bank_hash, signature: sig.to_vec() }
     }
 
+    /// Fails if the signature is not 2420 bytes.
     pub fn decode(&self) -> Result<(Attestation, Vec<u8>), DecodeError> {
-        use base64::{Engine, engine::general_purpose::STANDARD};
-        let a = Attestation {
-            slot: self.slot,
-            block_id: dec32(&self.block_id, "block_id")?,
-            bank_hash: dec32(&self.bank_hash, "bank_hash")?,
-        };
-        let sig = STANDARD.decode(&self.signature).map_err(|_| DecodeError::Base64)?;
-        Ok((a, sig))
+        if self.signature.len() != SIGNATURE_LEN {
+            return Err(DecodeError::SignatureLength(self.signature.len()));
+        }
+        let a = Attestation { slot: self.slot, block_id: self.block_id, bank_hash: self.bank_hash };
+        Ok((a, self.signature.clone()))
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AttestationBatch {
-    /// base58
-    pub identity: String,
+    #[serde(with = "b58_32")]
+    pub identity: [u8; 32],
     pub attestations: Vec<AttestationWire>,
 }
 
@@ -101,22 +90,22 @@ mod tests {
 
     #[test]
     fn attestation_wire_roundtrip() {
-        let w = AttestationWire::new(&att(), &[9, 8, 7]);
+        let w = AttestationWire::new(&att(), &[9; 2420]);
         let (a, s) = w.decode().unwrap();
         assert_eq!(a, att());
-        assert_eq!(s, vec![9, 8, 7]);
-        let mut bad = w.clone();
-        bad.block_id = "not base58 !!".into();
-        assert!(bad.decode().is_err());
-        let mut short = w;
-        short.bank_hash = bs58::encode([1u8; 31]).into_string();
-        assert!(short.decode().is_err());
+        assert_eq!(s, vec![9; 2420]);
+        let short = AttestationWire::new(&att(), &[9, 8, 7]);
+        assert_eq!(short.decode(), Err(DecodeError::SignatureLength(3)));
+        let bad = json!({"slot":1,"block_id":"not base58 !!","bank_hash":bs58::encode([1u8; 32]).into_string(),"signature":"AQID"});
+        assert!(serde_json::from_value::<AttestationWire>(bad).is_err());
+        let short32 = json!({"slot":1,"block_id":bs58::encode([1u8; 31]).into_string(),"bank_hash":bs58::encode([1u8; 32]).into_string(),"signature":"AQID"});
+        assert!(serde_json::from_value::<AttestationWire>(short32).is_err());
     }
 
     #[test]
     fn batch_json_shape() {
         let b = AttestationBatch {
-            identity: bs58::encode([3u8; 32]).into_string(),
+            identity: [3; 32],
             attestations: vec![AttestationWire::new(&att(), &[1, 2, 3])],
         };
         assert_eq!(
@@ -136,5 +125,16 @@ mod tests {
         assert!(serde_json::from_value::<AttestationBatchResponse>(json!({"queued": 1, "x": 2})).is_err());
         assert_eq!(PATH_REGISTRATIONS, "/v1/registrations");
         assert_eq!(PATH_ATTESTATIONS, "/v1/attestations");
+    }
+
+    #[test]
+    fn registration_request_json_shape() {
+        let r = RegistrationRequest { message: "m".into(), identity_signature: [6; 64], mldsa44_public_key: vec![1, 2, 3] };
+        let v = serde_json::to_value(&r).unwrap();
+        assert_eq!(
+            v,
+            json!({"message":"m","identity_signature":bs58::encode([6u8; 64]).into_string(),"mldsa44_public_key":"AQID"})
+        );
+        assert_eq!(serde_json::from_value::<RegistrationRequest>(v).unwrap(), r);
     }
 }

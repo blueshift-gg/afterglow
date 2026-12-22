@@ -1,5 +1,6 @@
 //! Operator registration message binding a validator identity to an ML-DSA key.
 
+use crate::encoding::decode_b58_32;
 use sha2::{Digest, Sha256};
 use solana_offchain_message::OffchainMessage;
 use solana_pubkey::Pubkey;
@@ -45,11 +46,7 @@ impl Registration {
 }
 
 fn b58_32(s: &str) -> Result<[u8; 32], RegistrationError> {
-    bs58::decode(s)
-        .into_vec()
-        .ok()
-        .and_then(|v| v.try_into().ok())
-        .ok_or(RegistrationError::Malformed("bad base58 32-byte value"))
+    decode_b58_32(s).ok_or(RegistrationError::Malformed("bad base58 32-byte value"))
 }
 
 pub fn parse(message: &str, mldsa44_public_key: Vec<u8>) -> Result<Registration, RegistrationError> {
