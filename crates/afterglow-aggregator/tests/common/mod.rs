@@ -225,8 +225,18 @@ impl Fx {
         insert_row(&self.st.db, s.identity, s.reg_id, slot, msg, &sig).await
     }
 
+    /// The object named by the slot's stored `bundle_sha256`, or `None` when the
+    /// slot has no bundle (or no object exists at that key).
     pub async fn bundle_bytes(&self, slot: u64) -> Option<Vec<u8>> {
-        match self.store.get(&blobs::bundle_key(slot)).await {
+        let sha: Option<Vec<u8>> =
+            sqlx::query_scalar("SELECT bundle_sha256 FROM slots WHERE slot = $1")
+                .bind(slot as i64)
+                .fetch_optional(&self.st.db)
+                .await
+                .unwrap()
+                .flatten();
+        let sha: [u8; 32] = sha?.try_into().unwrap();
+        match self.store.get(&blobs::bundle_key(slot, &sha)).await {
             Ok(r) => Some(r.bytes().await.unwrap().to_vec()),
             Err(object_store::Error::NotFound { .. }) => None,
             Err(e) => panic!("{e}"),

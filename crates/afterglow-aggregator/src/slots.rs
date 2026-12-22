@@ -57,8 +57,31 @@ pub struct Tally {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Decision {
     Stay,
-    Freeze { message: Message },
-    Conflict { reason: &'static str },
+    /// Build a fresh bundle for `message` from its current non-equivocating
+    /// signers and mark the slot finalized.
+    Freeze {
+        message: Message,
+    },
+    Conflict {
+        reason: &'static str,
+    },
+    /// Back to pending, clearing any frozen message and bundle metadata.
+    Unfreeze,
+}
+
+pub const MULTIPLE_MESSAGES: &str = "multiple_messages";
+pub const CONFLICT_AFTER_FINALIZATION: &str = "conflict_after_finalization";
+pub const EQUIVOCATION_AFTER_FINALIZATION: &str = "equivocation_after_finalization";
+
+/// What is stored for a slot before this pass.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Current<'a> {
+    pub status: SlotStatus,
+    pub reason: Option<&'a str>,
+    /// The (block_id, bank_hash) the slot was last frozen with, if ever.
+    pub frozen: Option<Message>,
+    /// Some signer flagged `in_bundle` is now an equivocator.
+    pub bundle_tainted: bool,
 }
 
 /// Tally votes per message. Returns tallies sorted by `signed_stake`
@@ -113,42 +136,74 @@ fn meets(stake: u64, total: u64, bps: u16) -> bool {
     u128::from(stake) * 10_000 >= u128::from(total) * u128::from(bps)
 }
 
-/// Decide what to do with a slot. `tallies` must be ordered as `tally` returns.
+/// Decide what to do with a slot. `tallies` must be ordered as `tally` returns
+/// (equivocators already excluded).
+///
+/// A slot is finalized only with a bundle of non-equivocating signers meeting
+/// `threshold_bps`, and only while no other message has
+/// `conflict_threshold_bps` of non-equivocating stake. Conflicting slots are
+/// re-evaluated, since an equivocator found later can remove the stake that
+/// caused the conflict; a slot that was once finalized only ever returns to
+/// the message it was frozen with.
 pub fn decide(
-    current: SlotStatus,
+    cur: &Current,
     tallies: &[Tally],
     total_stake: u64,
     threshold_bps: u16,
     conflict_threshold_bps: u16,
 ) -> Decision {
-    if matches!(
-        current,
-        SlotStatus::Conflicting | SlotStatus::NoStakeSnapshot
-    ) || total_stake == 0
-    {
+    if cur.status == SlotStatus::NoStakeSnapshot || total_stake == 0 {
         return Decision::Stay;
     }
-    if tallies
+    let conflict = tallies
         .iter()
         .skip(1)
-        .any(|t| meets(t.signed_stake, total_stake, conflict_threshold_bps))
-    {
-        let reason = if current == SlotStatus::Finalized {
-            "conflict_after_finalization"
-        } else {
-            "multiple_messages"
-        };
-        return Decision::Conflict { reason };
+        .any(|t| meets(t.signed_stake, total_stake, conflict_threshold_bps));
+    let top = tallies
+        .first()
+        .filter(|t| meets(t.signed_stake, total_stake, threshold_bps))
+        .map(|t| t.message);
+    let freeze = |message| Decision::Freeze { message };
+    match cur.status {
+        SlotStatus::NoStakeSnapshot => Decision::Stay,
+        SlotStatus::Pending => match (conflict, top) {
+            (true, _) => Decision::Conflict {
+                reason: MULTIPLE_MESSAGES,
+            },
+            (false, Some(m)) => freeze(m),
+            (false, None) => Decision::Stay,
+        },
+        SlotStatus::Finalized => {
+            if conflict {
+                Decision::Conflict {
+                    reason: CONFLICT_AFTER_FINALIZATION,
+                }
+            } else if !cur.bundle_tainted {
+                Decision::Stay
+            } else {
+                match top {
+                    Some(m) if cur.frozen == Some(m) => freeze(m),
+                    _ => Decision::Conflict {
+                        reason: EQUIVOCATION_AFTER_FINALIZATION,
+                    },
+                }
+            }
+        }
+        SlotStatus::Conflicting => match cur.reason {
+            Some(MULTIPLE_MESSAGES) => match (conflict, top) {
+                (true, _) => Decision::Stay,
+                (false, Some(m)) => freeze(m),
+                (false, None) => Decision::Unfreeze,
+            },
+            Some(CONFLICT_AFTER_FINALIZATION | EQUIVOCATION_AFTER_FINALIZATION) => {
+                match (conflict, top) {
+                    (false, Some(m)) if cur.frozen == Some(m) => freeze(m),
+                    _ => Decision::Stay,
+                }
+            }
+            _ => Decision::Stay,
+        },
     }
-    if current == SlotStatus::Pending
-        && let Some(top) = tallies.first()
-        && meets(top.signed_stake, total_stake, threshold_bps)
-    {
-        return Decision::Freeze {
-            message: top.message,
-        };
-    }
-    Decision::Stay
 }
 
 #[cfg(test)]
@@ -173,76 +228,189 @@ mod tests {
         }
     }
 
+    fn cur(status: SlotStatus) -> Current<'static> {
+        Current {
+            status,
+            reason: None,
+            frozen: None,
+            bundle_tainted: false,
+        }
+    }
+    fn pending() -> Current<'static> {
+        cur(SlotStatus::Pending)
+    }
+    fn finalized(frozen: u8, tainted: bool) -> Current<'static> {
+        Current {
+            status: SlotStatus::Finalized,
+            reason: None,
+            frozen: Some(m(frozen)),
+            bundle_tainted: tainted,
+        }
+    }
+    fn conflicting(reason: Option<&'static str>, frozen: Option<u8>) -> Current<'static> {
+        Current {
+            status: SlotStatus::Conflicting,
+            reason,
+            frozen: frozen.map(m),
+            bundle_tainted: false,
+        }
+    }
+    fn d(c: &Current, tallies: &[Tally]) -> Decision {
+        decide(c, tallies, 100, 6000, 2000)
+    }
+    fn freeze(n: u8) -> Decision {
+        Decision::Freeze { message: m(n) }
+    }
+    fn conflict(reason: &'static str) -> Decision {
+        Decision::Conflict { reason }
+    }
+
+    // NoStakeSnapshot, or total stake 0
+
+    #[test]
+    fn no_stake_snapshot_stays() {
+        let c = cur(SlotStatus::NoStakeSnapshot);
+        assert_eq!(d(&c, &[t(1, 90)]), Decision::Stay);
+        assert_eq!(d(&c, &[t(1, 70), t(2, 30)]), Decision::Stay);
+    }
+
+    #[test]
+    fn zero_total_stays() {
+        for c in [
+            pending(),
+            finalized(1, true),
+            conflicting(Some(MULTIPLE_MESSAGES), None),
+        ] {
+            assert_eq!(decide(&c, &[t(1, 10)], 0, 6000, 2000), Decision::Stay);
+        }
+    }
+
+    // Pending
+
     #[test]
     fn freezes_at_exactly_threshold() {
-        assert_eq!(
-            decide(SlotStatus::Pending, &[t(1, 60)], 100, 6000, 2000),
-            Decision::Freeze { message: m(1) }
-        );
-        assert_eq!(
-            decide(SlotStatus::Pending, &[t(1, 59)], 100, 6000, 2000),
-            Decision::Stay
-        );
+        assert_eq!(d(&pending(), &[t(1, 60)]), freeze(1));
+        assert_eq!(d(&pending(), &[t(1, 59)]), Decision::Stay);
+        assert_eq!(d(&pending(), &[]), Decision::Stay);
     }
 
     #[test]
     fn small_minority_does_not_block() {
-        assert_eq!(
-            decide(SlotStatus::Pending, &[t(1, 65), t(2, 5)], 100, 6000, 2000),
-            Decision::Freeze { message: m(1) }
-        );
+        assert_eq!(d(&pending(), &[t(1, 65), t(2, 5)]), freeze(1));
     }
 
     #[test]
     fn large_minority_conflicts() {
         assert_eq!(
-            decide(SlotStatus::Pending, &[t(1, 55), t(2, 20)], 100, 6000, 2000),
-            Decision::Conflict {
-                reason: "multiple_messages"
-            }
+            d(&pending(), &[t(1, 55), t(2, 20)]),
+            conflict(MULTIPLE_MESSAGES)
+        );
+        // Conflict wins even when the leader meets the threshold.
+        assert_eq!(
+            d(&pending(), &[t(1, 60), t(2, 20)]),
+            conflict(MULTIPLE_MESSAGES)
         );
     }
+
+    // Finalized
 
     #[test]
     fn conflict_after_finalization() {
-        assert_eq!(
-            decide(
-                SlotStatus::Finalized,
-                &[t(1, 65), t(2, 20)],
-                100,
-                6000,
-                2000
-            ),
-            Decision::Conflict {
-                reason: "conflict_after_finalization"
-            }
-        );
-    }
-
-    #[test]
-    fn finalized_stays() {
-        assert_eq!(
-            decide(SlotStatus::Finalized, &[t(1, 70)], 100, 6000, 2000),
-            Decision::Stay
-        );
-    }
-
-    #[test]
-    fn terminal_states_stay() {
-        for s in [SlotStatus::Conflicting, SlotStatus::NoStakeSnapshot] {
+        for tainted in [false, true] {
             assert_eq!(
-                decide(s, &[t(1, 90), t(2, 50)], 100, 6000, 2000),
-                Decision::Stay
+                d(&finalized(1, tainted), &[t(1, 65), t(2, 20)]),
+                conflict(CONFLICT_AFTER_FINALIZATION)
             );
         }
     }
 
     #[test]
-    fn zero_total_stays() {
+    fn finalized_untainted_stays() {
+        assert_eq!(d(&finalized(1, false), &[t(1, 70)]), Decision::Stay);
+        // Even below threshold: only a tainted bundle is re-evaluated.
+        assert_eq!(d(&finalized(1, false), &[t(1, 10)]), Decision::Stay);
+    }
+
+    #[test]
+    fn finalized_tainted_rebuilds_when_frozen_message_meets() {
+        assert_eq!(d(&finalized(1, true), &[t(1, 60)]), freeze(1));
+        assert_eq!(d(&finalized(1, true), &[t(1, 62), t(2, 19)]), freeze(1));
+    }
+
+    #[test]
+    fn finalized_tainted_below_threshold_conflicts() {
         assert_eq!(
-            decide(SlotStatus::Pending, &[t(1, 10)], 0, 6000, 2000),
-            Decision::Stay
+            d(&finalized(1, true), &[t(1, 59)]),
+            conflict(EQUIVOCATION_AFTER_FINALIZATION)
         );
+        assert_eq!(
+            d(&finalized(1, true), &[]),
+            conflict(EQUIVOCATION_AFTER_FINALIZATION)
+        );
+    }
+
+    #[test]
+    fn finalized_tainted_other_message_conflicts() {
+        assert_eq!(
+            d(&finalized(1, true), &[t(2, 70), t(1, 10)]),
+            conflict(EQUIVOCATION_AFTER_FINALIZATION)
+        );
+    }
+
+    // Conflicting
+
+    #[test]
+    fn conflicting_with_conflict_stays() {
+        for c in [
+            conflicting(Some(MULTIPLE_MESSAGES), None),
+            conflicting(Some(CONFLICT_AFTER_FINALIZATION), Some(1)),
+            conflicting(Some(EQUIVOCATION_AFTER_FINALIZATION), Some(1)),
+        ] {
+            assert_eq!(d(&c, &[t(1, 60), t(2, 20)]), Decision::Stay);
+        }
+    }
+
+    #[test]
+    fn multiple_messages_refreezes_any_leader() {
+        let c = conflicting(Some(MULTIPLE_MESSAGES), None);
+        assert_eq!(d(&c, &[t(1, 60), t(2, 19)]), freeze(1));
+        assert_eq!(d(&c, &[t(2, 60)]), freeze(2));
+    }
+
+    #[test]
+    fn after_finalization_refreezes_only_frozen_message() {
+        for reason in [CONFLICT_AFTER_FINALIZATION, EQUIVOCATION_AFTER_FINALIZATION] {
+            let c = conflicting(Some(reason), Some(1));
+            assert_eq!(d(&c, &[t(1, 60), t(2, 5)]), freeze(1));
+            assert_eq!(d(&c, &[t(2, 60), t(1, 5)]), Decision::Stay);
+        }
+    }
+
+    #[test]
+    fn multiple_messages_below_threshold_unfreezes() {
+        let c = conflicting(Some(MULTIPLE_MESSAGES), None);
+        assert_eq!(d(&c, &[t(1, 59), t(2, 19)]), Decision::Unfreeze);
+        assert_eq!(d(&c, &[]), Decision::Unfreeze);
+    }
+
+    #[test]
+    fn after_finalization_below_threshold_stays() {
+        for reason in [CONFLICT_AFTER_FINALIZATION, EQUIVOCATION_AFTER_FINALIZATION] {
+            let c = conflicting(Some(reason), Some(1));
+            assert_eq!(d(&c, &[t(1, 59)]), Decision::Stay);
+            assert_eq!(d(&c, &[]), Decision::Stay);
+        }
+    }
+
+    #[test]
+    fn conflicting_unknown_reason_stays() {
+        for c in [
+            conflicting(None, None),
+            conflicting(Some("something_else"), Some(1)),
+        ] {
+            assert_eq!(d(&c, &[t(1, 90)]), Decision::Stay);
+            assert_eq!(d(&c, &[]), Decision::Stay);
+        }
     }
 
     #[test]
@@ -310,15 +478,13 @@ mod tests {
         let (tallies, _) = tally(&votes);
         assert_eq!(tallies[0].signed_stake, u64::MAX);
         assert_eq!(
-            decide(SlotStatus::Pending, &tallies, u64::MAX, 6000, 2000),
-            Decision::Freeze { message: m(1) }
+            decide(&pending(), &tallies, u64::MAX, 6000, 2000),
+            freeze(1)
         );
         let two = [t(1, big), t(2, big)];
         assert_eq!(
-            decide(SlotStatus::Pending, &two, u64::MAX, 6000, 2000),
-            Decision::Conflict {
-                reason: "multiple_messages"
-            }
+            decide(&pending(), &two, u64::MAX, 6000, 2000),
+            conflict(MULTIPLE_MESSAGES)
         );
     }
 

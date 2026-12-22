@@ -192,8 +192,29 @@ async fn conflict_after_finalization_unserves(db: PgPool) {
     );
 }
 
-/// Bundle as the worker would build it for `signers` (indices == signer positions).
-fn bundle_for(fx: &Fx, reg_hash: [u8; 32], slot: u64, signers: &[usize], stake: u64) -> Bundle {
+/// Bundle as the worker would build it for `signers` (indices == signer
+/// positions), using the signatures stored in `attestations`.
+async fn bundle_for(db: &PgPool, slot: u64, signers: &[usize], stake: u64) -> Bundle {
+    let h: Vec<u8> = sqlx::query_scalar(
+        "SELECT hash_after FROM registry_entries WHERE epoch = 10 ORDER BY idx DESC LIMIT 1",
+    )
+    .fetch_one(db)
+    .await
+    .unwrap();
+    let mut sigs = Vec::new();
+    for &i in signers {
+        let sig: Vec<u8> = sqlx::query_scalar(
+            "SELECT a.signature FROM attestations a
+             JOIN registry_entries e ON e.epoch = a.epoch AND e.registration_id = a.registration_id
+             WHERE a.slot = $1 AND e.idx = $2",
+        )
+        .bind(slot as i64)
+        .bind(i as i32)
+        .fetch_one(db)
+        .await
+        .unwrap();
+        sigs.push((i as u32, sig));
+    }
     Bundle {
         genesis_hash: GENESIS,
         epoch: 10,
@@ -202,49 +223,35 @@ fn bundle_for(fx: &Fx, reg_hash: [u8; 32], slot: u64, signers: &[usize], stake: 
         total_stake: 100,
         signed_stake: stake,
         registry_len: 5,
-        registry_hash: reg_hash,
-        signers: signers
-            .iter()
-            .map(|&i| {
-                (
-                    i as u32,
-                    fx.signers[i].key.sign(&att(slot, MSG_A), &GENESIS),
-                )
-            })
-            .collect(),
+        registry_hash: h.try_into().unwrap(),
+        signers: sigs,
     }
-}
-
-async fn last_hash(db: &PgPool) -> [u8; 32] {
-    let h: Vec<u8> = sqlx::query_scalar(
-        "SELECT hash_after FROM registry_entries WHERE epoch = 10 ORDER BY idx DESC LIMIT 1",
-    )
-    .fetch_one(db)
-    .await
-    .unwrap();
-    h.try_into().unwrap()
 }
 
 #[sqlx::test(migrator = "afterglow_aggregator::db::MIGRATOR")]
 async fn crash_recovery_adopts_existing_object(db: PgPool) {
     let fx = fixture(&db).await;
     let slot = slot_in(10, 6);
-    // A previous run stored a bundle (with signer 2 too) but crashed before committing.
-    let pre = bundle_for(&fx, last_hash(&db).await, slot, &[0, 1, 2, 3], 75).encode();
-    fx.store
-        .put(&blobs::bundle_key(slot), PutPayload::from(pre.clone()))
-        .await
-        .unwrap();
     let ids = [
         fx.sign(0, slot, MSG_A).await,
         fx.sign(1, slot, MSG_A).await,
         fx.sign(3, slot, MSG_A).await,
     ];
+    // A previous run stored this exact bundle but crashed before committing.
+    let pre = bundle_for(&db, slot, &[0, 1, 3], 60).await.encode();
+    let sha: [u8; 32] = Sha256::digest(&pre).into();
+    fx.store
+        .put(
+            &blobs::bundle_key(slot, &sha),
+            PutPayload::from(pre.clone()),
+        )
+        .await
+        .unwrap();
     assert_eq!(worker::run_once(&fx.st).await.unwrap(), 3);
     let row = slot_row(&db, slot).await;
     assert_eq!(row.0, 1);
-    assert_eq!(row.4, Some(Sha256::digest(&pre).to_vec()));
-    assert_eq!(row.5, Some(75));
+    assert_eq!(row.4, Some(sha.to_vec()));
+    assert_eq!(row.5, Some(60));
     assert_eq!(fx.bundle_bytes(slot).await.unwrap(), pre);
     for id in ids {
         assert!(row_state(&db, id).await.unwrap().2);
@@ -252,26 +259,28 @@ async fn crash_recovery_adopts_existing_object(db: PgPool) {
 }
 
 #[sqlx::test(migrator = "afterglow_aggregator::db::MIGRATOR")]
-async fn existing_object_for_other_message_leaves_pending(db: PgPool) {
+async fn mismatched_object_at_content_address_leaves_pending(db: PgPool) {
     let fx = fixture(&db).await;
     let slot = slot_in(10, 7);
-    let mut other = bundle_for(&fx, last_hash(&db).await, slot, &[0], 30);
-    other.attestation.block_id = [0xEE; 32];
-    let pre = other.encode();
-    fx.store
-        .put(&blobs::bundle_key(slot), PutPayload::from(pre.clone()))
-        .await
-        .unwrap();
     for i in [0, 1, 3] {
         fx.sign(i, slot, MSG_A).await;
     }
+    // Corrupt store: other bytes at the key the worker will compute.
+    let want = bundle_for(&db, slot, &[0, 1, 3], 60).await.encode();
+    let sha: [u8; 32] = Sha256::digest(&want).into();
+    let key = blobs::bundle_key(slot, &sha);
+    fx.store
+        .put(&key, PutPayload::from_static(b"junk"))
+        .await
+        .unwrap();
     assert_eq!(worker::run_once(&fx.st).await.unwrap(), 3);
     let row = slot_row(&db, slot).await;
     assert_eq!(row.0, 0);
     assert_eq!(row.4, None);
-    assert_eq!(fx.bundle_bytes(slot).await.unwrap(), pre);
-    // The rest of the batch was still committed.
+    // The rest of the batch was still committed; the object was not overwritten.
     assert_eq!(messages(&db, slot).await, vec![(MSG_A.0.to_vec(), 60, 3)]);
+    let got = fx.store.get(&key).await.unwrap().bytes().await.unwrap();
+    assert_eq!(&got[..], b"junk");
 }
 
 #[sqlx::test(migrator = "afterglow_aggregator::db::MIGRATOR")]
@@ -369,12 +378,15 @@ async fn equivocator_excluded(db: PgPool) {
 
 #[tokio::test]
 async fn bundle_key_and_put_once() {
+    let mut sha = [0u8; 32];
+    sha[0] = 0xAB;
+    sha[31] = 0x01;
     assert_eq!(
-        blobs::bundle_key(42).as_ref(),
-        "bundles/00000000000000000042.bin"
+        blobs::bundle_key(42, &sha).as_ref(),
+        format!("bundles/00000000000000000042/ab{}01.bin", "00".repeat(30))
     );
     let store = InMemory::new();
-    let p = blobs::bundle_key(1);
+    let p = blobs::bundle_key(1, &sha);
     let first = blobs::put_once(&store, &p, bytes::Bytes::from_static(b"one"))
         .await
         .unwrap();
@@ -396,12 +408,18 @@ async fn local_store_from_config_creates_dir() {
     assert!(path.is_dir());
     blobs::put_once(
         store.as_ref(),
-        &blobs::bundle_key(3),
+        &blobs::bundle_key(3, &[0xCD; 32]),
         bytes::Bytes::from_static(b"x"),
     )
     .await
     .unwrap();
-    assert!(path.join("bundles/00000000000000000003.bin").is_file());
+    assert!(
+        path.join(format!(
+            "bundles/00000000000000000003/{}.bin",
+            "cd".repeat(32)
+        ))
+        .is_file()
+    );
 }
 
 #[sqlx::test(migrator = "afterglow_aggregator::db::MIGRATOR")]
@@ -454,7 +472,7 @@ async fn equivocation_after_finalization_unserves(db: PgPool) {
 }
 
 #[sqlx::test(migrator = "afterglow_aggregator::db::MIGRATOR")]
-async fn equivocation_after_finalization_with_enough_honest_stake_stays(db: PgPool) {
+async fn equivocation_after_finalization_with_enough_honest_stake_rebuilds(db: PgPool) {
     let fx = fixture(&db).await;
     let slot = slot_in(10, 12);
     let mut ids = Vec::new();
@@ -469,13 +487,19 @@ async fn equivocation_after_finalization_with_enough_honest_stake_stays(db: PgPo
         assert!(row_state(&db, *id).await.unwrap().2);
     }
 
-    // The 10-stake bundled signer equivocates: honest 65 >= 60.
+    // The 10-stake bundled signer equivocates: honest 65 >= 60, so the bundle
+    // is rebuilt without it.
     fx.sign(3, slot, MSG_B).await;
     worker::run_once(&fx.st).await.unwrap();
     let row = slot_row(&db, slot).await;
     assert_eq!(row.0, 1);
     assert_eq!(row.1, None);
-    assert_eq!(fx.bundle_bytes(slot).await.unwrap(), before);
+    assert_eq!(row.5, Some(65));
+    let after = fx.bundle_bytes(slot).await.unwrap();
+    assert_ne!(after, before);
+    assert_eq!(signer_indices(&after), vec![0, 1, 2]);
+    assert_eq!(verify_stored(&fx, &db, &after).await, Ok(65));
+    assert!(!row_state(&db, ids[3]).await.unwrap().2);
     assert_eq!(messages(&db, slot).await, vec![(MSG_A.0.to_vec(), 65, 3)]);
 }
 
@@ -521,4 +545,230 @@ async fn worker_loads_key_missing_from_cache(db: PgPool) {
         Some(&key.public_key())
     );
     assert!(fx.st.keys.current(&identity).is_none());
+}
+
+fn signer_indices(bytes: &[u8]) -> Vec<u32> {
+    Bundle::decode(bytes)
+        .unwrap()
+        .signers
+        .iter()
+        .map(|s| s.0)
+        .collect()
+}
+
+/// Every object stored under `bundles/`, as bytes.
+async fn all_bundle_objects(fx: &Fx) -> Vec<Vec<u8>> {
+    use futures_util::TryStreamExt;
+    use object_store::ObjectStore;
+    let metas: Vec<_> = fx
+        .store
+        .list(Some(&object_store::path::Path::from("bundles")))
+        .try_collect()
+        .await
+        .unwrap();
+    let mut out = Vec::new();
+    for m in metas {
+        out.push(
+            fx.store
+                .get(&m.location)
+                .await
+                .unwrap()
+                .bytes()
+                .await
+                .unwrap()
+                .to_vec(),
+        );
+    }
+    out
+}
+
+#[sqlx::test(migrator = "afterglow_aggregator::db::MIGRATOR")]
+async fn equivocator_fake_first_then_real_finalizes(db: PgPool) {
+    let fx = fixture(&db).await;
+    let slot = slot_in(10, 20);
+    // Signer 1 (20%) signs a fake; it is processed before signer 1's real one.
+    fx.sign(1, slot, MSG_B).await;
+    fx.sign(0, slot, MSG_A).await;
+    assert_eq!(worker::run_once(&fx.st).await.unwrap(), 2);
+    let row = slot_row(&db, slot).await;
+    assert_eq!((row.0, row.1.as_deref()), (2, Some("multiple_messages")));
+
+    // Signer 1's real one exposes it as an equivocator; honest 30+15+10+5 = 60.
+    let real = fx.sign(1, slot, MSG_A).await;
+    for i in [2, 3, 4] {
+        fx.sign(i, slot, MSG_A).await;
+    }
+    assert_eq!(worker::run_once(&fx.st).await.unwrap(), 4);
+    let row = slot_row(&db, slot).await;
+    assert_eq!(row.0, 1);
+    assert_eq!(row.1, None);
+    assert_eq!(row.2, Some(MSG_A.0.to_vec()));
+    assert_eq!(row.5, Some(60));
+    let bytes = fx.bundle_bytes(slot).await.expect("bundle stored");
+    assert_eq!(row.4, Some(Sha256::digest(&bytes).to_vec()));
+    assert_eq!(verify_stored(&fx, &db, &bytes).await, Ok(60));
+    assert_eq!(signer_indices(&bytes), vec![0, 2, 3, 4]);
+    assert!(!row_state(&db, real).await.unwrap().2);
+    assert_eq!(messages(&db, slot).await, vec![(MSG_A.0.to_vec(), 60, 4)]);
+}
+
+#[sqlx::test(migrator = "afterglow_aggregator::db::MIGRATOR")]
+async fn bundle_rebuilt_when_bundled_signer_equivocates(db: PgPool) {
+    let fx = fixture(&db).await;
+    let slot = slot_in(10, 21);
+    let mut ids = Vec::new();
+    for i in [0, 1, 3] {
+        ids.push(fx.sign(i, slot, MSG_A).await);
+    }
+    worker::run_once(&fx.st).await.unwrap();
+    let before = fx.bundle_bytes(slot).await.unwrap();
+    let sha_before = slot_row(&db, slot).await.4;
+    assert_eq!(signer_indices(&before), vec![0, 1, 3]);
+
+    // A late honest signature (15) and the bundled 10-stake signer equivocating,
+    // in the same pass: honest 30+20+15 = 65 still finalizes.
+    let late = fx.sign(2, slot, MSG_A).await;
+    fx.sign(3, slot, MSG_B).await;
+    assert_eq!(worker::run_once(&fx.st).await.unwrap(), 2);
+    let row = slot_row(&db, slot).await;
+    assert_eq!(row.0, 1);
+    assert_eq!(row.1, None);
+    assert_eq!(row.2, Some(MSG_A.0.to_vec()));
+    assert_ne!(row.4, sha_before);
+    assert_eq!(row.5, Some(65));
+    let after = fx.bundle_bytes(slot).await.unwrap();
+    assert_eq!(row.4, Some(Sha256::digest(&after).to_vec()));
+    assert_eq!(signer_indices(&after), vec![0, 1, 2]);
+    assert_eq!(verify_stored(&fx, &db, &after).await, Ok(65));
+    // Only the new bundle's signers are flagged.
+    assert!(row_state(&db, ids[0]).await.unwrap().2);
+    assert!(row_state(&db, ids[1]).await.unwrap().2);
+    assert!(!row_state(&db, ids[2]).await.unwrap().2);
+    assert!(row_state(&db, late).await.unwrap().2);
+    // The old object is left in place.
+    let objects = all_bundle_objects(&fx).await;
+    assert!(objects.contains(&before));
+    assert!(objects.contains(&after));
+}
+
+#[sqlx::test(migrator = "afterglow_aggregator::db::MIGRATOR")]
+async fn equivocation_after_finalization_recovers_with_more_honest_stake(db: PgPool) {
+    let fx = fixture(&db).await;
+    let slot = slot_in(10, 22);
+    for i in [0, 1, 3] {
+        fx.sign(i, slot, MSG_A).await;
+    }
+    worker::run_once(&fx.st).await.unwrap();
+    assert_eq!(slot_row(&db, slot).await.0, 1);
+
+    // Bundled signer 3 equivocates: honest 50 < 60.
+    fx.sign(3, slot, MSG_B).await;
+    worker::run_once(&fx.st).await.unwrap();
+    let row = slot_row(&db, slot).await;
+    assert_eq!(
+        (row.0, row.1.as_deref()),
+        (2, Some("equivocation_after_finalization"))
+    );
+
+    // Signer 2 (15) arrives: honest 65.
+    fx.sign(2, slot, MSG_A).await;
+    assert_eq!(worker::run_once(&fx.st).await.unwrap(), 1);
+    let row = slot_row(&db, slot).await;
+    assert_eq!(row.0, 1);
+    assert_eq!(row.1, None);
+    assert_eq!(row.5, Some(65));
+    let bytes = fx.bundle_bytes(slot).await.unwrap();
+    assert_eq!(row.4, Some(Sha256::digest(&bytes).to_vec()));
+    assert_eq!(signer_indices(&bytes), vec![0, 1, 2]);
+    assert_eq!(verify_stored(&fx, &db, &bytes).await, Ok(65));
+}
+
+#[sqlx::test(migrator = "afterglow_aggregator::db::MIGRATOR")]
+async fn honest_dissent_stays_conflicting(db: PgPool) {
+    let fx = fixture(&db).await;
+    let slot = slot_in(10, 23);
+    fx.sign(0, slot, MSG_A).await;
+    fx.sign(1, slot, MSG_B).await;
+    worker::run_once(&fx.st).await.unwrap();
+    let row = slot_row(&db, slot).await;
+    assert_eq!((row.0, row.1.as_deref()), (2, Some("multiple_messages")));
+
+    // MSG_A reaches 60, but honest MSG_B still holds 20.
+    for i in [2, 3, 4] {
+        fx.sign(i, slot, MSG_A).await;
+    }
+    assert_eq!(worker::run_once(&fx.st).await.unwrap(), 3);
+    let row = slot_row(&db, slot).await;
+    assert_eq!((row.0, row.1.as_deref()), (2, Some("multiple_messages")));
+    assert_eq!(row.4, None);
+    assert!(all_bundle_objects(&fx).await.is_empty());
+    assert_eq!(
+        messages(&db, slot).await,
+        vec![(MSG_A.0.to_vec(), 60, 4), (MSG_B.0.to_vec(), 20, 1)]
+    );
+}
+
+#[sqlx::test(migrator = "afterglow_aggregator::db::MIGRATOR")]
+async fn finalized_message_change_stays_conflicting(db: PgPool) {
+    let fx = fixture(&db).await;
+    let slot = slot_in(10, 24);
+    for i in [0, 1, 3] {
+        fx.sign(i, slot, MSG_A).await;
+    }
+    worker::run_once(&fx.st).await.unwrap();
+    let sha_before = slot_row(&db, slot).await.4;
+
+    // Signers 0 and 1 equivocate to MSG_B; honest MSG_B 15 leads honest MSG_A 10.
+    fx.sign(0, slot, MSG_B).await;
+    fx.sign(1, slot, MSG_B).await;
+    fx.sign(2, slot, MSG_B).await;
+    worker::run_once(&fx.st).await.unwrap();
+    let row = slot_row(&db, slot).await;
+    assert_eq!(
+        (row.0, row.1.as_deref()),
+        (2, Some("equivocation_after_finalization"))
+    );
+
+    // More stake for the new leader never re-freezes it or unfreezes the slot.
+    fx.sign(4, slot, MSG_B).await;
+    assert_eq!(worker::run_once(&fx.st).await.unwrap(), 1);
+    let row = slot_row(&db, slot).await;
+    assert_eq!(
+        (row.0, row.1.as_deref()),
+        (2, Some("equivocation_after_finalization"))
+    );
+    assert_eq!(row.2, Some(MSG_A.0.to_vec()));
+    assert_eq!(row.4, sha_before);
+    assert_eq!(
+        messages(&db, slot).await,
+        vec![(MSG_B.0.to_vec(), 20, 2), (MSG_A.0.to_vec(), 10, 1)]
+    );
+}
+
+#[sqlx::test(migrator = "afterglow_aggregator::db::MIGRATOR")]
+async fn equivocation_only_conflict_unfreezes_to_pending(db: PgPool) {
+    let fx = fixture(&db).await;
+    let slot = slot_in(10, 25);
+    fx.sign(0, slot, MSG_A).await;
+    fx.sign(1, slot, MSG_B).await;
+    worker::run_once(&fx.st).await.unwrap();
+    let row = slot_row(&db, slot).await;
+    assert_eq!((row.0, row.1.as_deref()), (2, Some("multiple_messages")));
+
+    // Signer 1 equivocates: no conflict remains, but honest 30 < 60.
+    fx.sign(1, slot, MSG_A).await;
+    assert_eq!(worker::run_once(&fx.st).await.unwrap(), 1);
+    let row = slot_row(&db, slot).await;
+    assert_eq!(row, (0, None, None, None, None, None, false));
+
+    // More honest stake then finalizes it normally.
+    for i in [2, 3, 4] {
+        fx.sign(i, slot, MSG_A).await;
+    }
+    worker::run_once(&fx.st).await.unwrap();
+    let row = slot_row(&db, slot).await;
+    assert_eq!((row.0, row.5), (1, Some(60)));
+    let bytes = fx.bundle_bytes(slot).await.unwrap();
+    assert_eq!(signer_indices(&bytes), vec![0, 2, 3, 4]);
+    assert_eq!(verify_stored(&fx, &db, &bytes).await, Ok(60));
 }

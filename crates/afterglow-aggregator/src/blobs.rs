@@ -1,4 +1,6 @@
-//! Object store access for frozen bundles. Bundles are written once and never rewritten.
+//! Object store access for frozen bundles. Bundle objects are content-addressed,
+//! written once and never rewritten or deleted; a slot whose bundle is rebuilt
+//! (a bundled signer equivocated) gets a new object next to the old one.
 
 use std::sync::Arc;
 
@@ -11,9 +13,10 @@ use object_store::{ObjectStore, ObjectStoreExt, PutMode, PutOptions, PutPayload}
 
 use crate::config::ObjectStoreConfig;
 
-/// `bundles/{slot:020}.bin`
-pub fn bundle_key(slot: u64) -> Path {
-    Path::from(format!("bundles/{slot:020}.bin"))
+/// `bundles/{slot:020}/{sha256 lowercase hex}.bin`, where `sha256` is the digest
+/// of the encoded bundle.
+pub fn bundle_key(slot: u64, sha256: &[u8; 32]) -> Path {
+    Path::from(format!("bundles/{slot:020}/{}.bin", hex::encode(sha256)))
 }
 
 #[derive(Debug)]

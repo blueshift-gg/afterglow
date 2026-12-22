@@ -186,7 +186,8 @@ rotates the token.
   - `GET /v1/finalized?from=&limit=`: list PQ-finalized slots (gaps
     expected; see Intent).
   - `GET /v1/slots/{slot}/bundle`: the frozen bundle (binary, or JSON via
-    `Accept`).
+    `Accept`). (revised 2026-12-23) Served with `Cache-Control: no-cache`;
+    the binary carries `ETag: "<bundle sha256 hex>"`.
   - `GET /v1/validators`: registered identities and keys.
 - **Ingest order.** `POST /v1/attestations` checks, in order: body shape and
   size, 403 `unregistered`, 401 `unauthorized` (Bearer token must hash to the
@@ -235,9 +236,32 @@ rotates the token.
   toward any threshold for that slot.
 - **Bundle immutability** (designer's call): the bundle is frozen when the
   slot first crosses the threshold. Later valid attestations are stored and
-  shown in the slot status, but never change the bundle, so it can be
-  cached indefinitely. A slot that later becomes `conflicting` stops being
-  served as PQ-finalized, with its status saying why.
+  shown in the slot status, but never change the bundle on their own. A slot
+  that later becomes `conflicting` stops being served as PQ-finalized, with
+  its status saying why. (revised 2026-12-23) Bundle objects are immutable
+  and content-addressed, but a slot's current bundle can be replaced, see
+  below; consumers pin bundles by SHA-256.
+- **Equivocation re-evaluation** (revised 2026-12-23, after a live trial
+  showed order-dependent outcomes): an equivocation can surface after the
+  slot was decided, so each worker pass that processes new rows for a slot
+  re-evaluates it with equivocators excluded. The safety rule is unchanged: a
+  slot is served as finalized only with a bundle whose signers are all
+  non-equivocating and hold at least `threshold_bps`, and only while no
+  second message has `conflict_threshold_bps` of non-equivocating stake.
+  - Pending: conflict -> `conflicting(multiple_messages)`; leader meets the
+    threshold -> freeze.
+  - Finalized: conflict -> `conflicting(conflict_after_finalization)`. If a
+    bundled signer has equivocated, rebuild the bundle from the frozen
+    message's current honest signers (including late ones) when they meet
+    the threshold, else `conflicting(equivocation_after_finalization)`.
+  - Conflicting: an honest conflict keeps it conflicting. Otherwise a
+    `multiple_messages` slot freezes its leader if it meets the threshold
+    and returns to pending if not; a `conflict_after_finalization` or
+    `equivocation_after_finalization` slot freezes again only with its
+    originally frozen message, and stays conflicting otherwise.
+
+  There is no background sweep: a slot is re-evaluated only when new rows
+  for it arrive.
 - **Stake snapshots** (designer's call): at the start of each epoch the
   aggregator fetches and stores that epoch's stakes, and publishes them at
   `GET /v1/epochs/{epoch}/stakes`. If the aggregator missed an epoch's
@@ -264,7 +288,9 @@ rotates the token.
   registries, stake snapshots, slot status, signer sets) and a hot window
   of raw signatures (configurable, default 7 days) while slots are still
   collecting. When a bundle freezes it is written once to S3-compatible
-  object storage, keyed by slot; late signatures are appended to a
+  object storage, keyed by slot (revised 2026-12-23: and content SHA-256,
+  `bundles/{slot:020}/{sha256}.bin`, so a rebuilt bundle never overwrites
+  an earlier one; old objects are kept); late signatures are appended to a
   per-epoch object rather than rewriting bundles. After the hot window,
   raw signature rows are deleted; bundles and late-signature objects are
   retained under a configurable policy (default: forever). Storage sits

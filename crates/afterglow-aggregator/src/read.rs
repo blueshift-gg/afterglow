@@ -218,7 +218,7 @@ pub async fn bundle(
             "slot has no finalized bundle",
         )
     };
-    let (_, status, reason, _, _) = match load_slot(&state, slot).await {
+    let (_, status, reason, sha, _) = match load_slot(&state, slot).await {
         Ok(r) => r,
         Err(e) if e.code == "unknown_slot" => return Err(not_finalized()),
         Err(e) => return Err(e),
@@ -237,9 +237,13 @@ pub async fn bundle(
         }
         _ => return Err(not_finalized()),
     }
+    let sha: [u8; 32] = to_arr(
+        sha.ok_or_else(|| ApiError::internal("finalized slot without bundle metadata"))?,
+        "bundle_sha256",
+    )?;
     let bytes = state
         .store
-        .get(&bundle_key(slot))
+        .get(&bundle_key(slot, &sha))
         .await
         .map_err(|e| ApiError::internal(format!("bundle object for slot {slot}: {e}")))?
         .bytes()
@@ -250,17 +254,27 @@ pub async fn bundle(
         .get_all(header::ACCEPT)
         .iter()
         .any(|v| v.to_str().is_ok_and(|s| s.contains("application/json")));
-    // The representation depends on Accept, so caches must key on it.
+    // The representation depends on Accept, so caches must key on it. A slot's
+    // bundle can be rebuilt (a bundled signer equivocated), so caches revalidate;
+    // the binary's ETag is its sha256, the content address consumers pin.
     if wants_json {
         let b = Bundle::decode(&bytes)
             .map_err(|e| ApiError::internal(format!("stored bundle for slot {slot}: {e}")))?;
-        return Ok(([(header::VARY, "Accept")], Json(BundleJson::from(&b))).into_response());
+        return Ok((
+            [
+                (header::VARY, "Accept"),
+                (header::CACHE_CONTROL, "no-cache"),
+            ],
+            Json(BundleJson::from(&b)),
+        )
+            .into_response());
     }
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "application/octet-stream")
         .header(header::VARY, "Accept")
-        .header(header::CACHE_CONTROL, "public, max-age=31536000, immutable")
+        .header(header::CACHE_CONTROL, "no-cache")
+        .header(header::ETAG, format!("\"{}\"", hex::encode(sha)))
         .body(Body::from(bytes))
         .map_err(ApiError::internal)
 }

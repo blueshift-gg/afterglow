@@ -130,8 +130,8 @@ under *Requirements and behaviour*.
 ## Running the aggregator
 
 The aggregator is the `afterglow-aggregator` binary. It verifies attestations,
-tallies stake per slot, and freezes an immutable bundle in an object store once
-a slot reaches the stake threshold.
+tallies stake per slot, and freezes a bundle in an object store once a slot
+reaches the stake threshold.
 
 ```
 cargo build --release -p afterglow-aggregator
@@ -192,8 +192,12 @@ Tests that need Postgres use `DATABASE_URL`. Core, plugin and CLI tests do not.
 
 ### Object store
 
-Bundles are written to `bundles/{slot:020}.bin`; pruned attestations are
-archived under `late/` and `evidence/`.
+Bundles are content-addressed: each is written once to
+`bundles/{slot:020}/{sha256}.bin`, where `{sha256}` is the lowercase hex
+SHA-256 of the bundle bytes, and never rewritten or deleted. If a slot's
+bundle is rebuilt (see "Equivocation re-evaluation" below), the new object
+sits next to the old one. Pruned attestations are archived under `late/` and
+`evidence/`.
 
 ```
 [object_store]
@@ -245,7 +249,7 @@ unknown fields.
 | `POST /v1/registrations` | 200 `{identity, registration_id, replaced}` | 400 `bad_json`, `bad_public_key`, `bad_registration`, `wrong_genesis`, `timestamp_in_future`; 401 `bad_identity_signature`; 409 `stale_registration`; 429 `rotation_too_soon` |
 | `POST /v1/attestations` | 202 `{queued, rejected: [{index, reason}]}` | 400 `bad_json`, `empty_batch`; 401 `unauthorized`; 403 `unregistered`; 413 `batch_too_large`; 429 `rate_limited`, `concurrent_request`; 503 `not_ready`, `busy` |
 | `GET /v1/slots/{slot}` | 200 status, tallies, bundle reference | 400 `bad_slot`; 404 `unknown_slot` |
-| `GET /v1/slots/{slot}/bundle` | 200 bundle bytes (`application/octet-stream`), or JSON with `Accept: application/json` | 400 `bad_slot`; 404 `not_finalized`; 409 `conflicting` |
+| `GET /v1/slots/{slot}/bundle` | 200 bundle bytes (`application/octet-stream`, `ETag` = bundle SHA-256), or JSON with `Accept: application/json`; `Cache-Control: no-cache` | 400 `bad_slot`; 404 `not_finalized`; 409 `conflicting` |
 | `GET /v1/finalized?from=&limit=` | 200 `{slots, next}`; `limit` 1..=1000 (default 100) | 400 `bad_from`, `bad_limit` |
 | `GET /v1/validators` | 200 current registered keys | |
 | `GET /v1/epochs/{epoch}/stakes` | 200 stake snapshot | 400 `bad_epoch`; 404 `unknown_epoch` |
@@ -302,14 +306,40 @@ Notes:
   `no_stake_snapshot`. A `conflicting` slot carries a reason:
   `multiple_messages`, `conflict_after_finalization`, or
   `equivocation_after_finalization`. The last means a bundled signer later
-  equivocated and the honest stake left in the bundle fell below the
-  threshold.
+  equivocated and the frozen message's honest stake (bundled or not) fell
+  below the threshold.
 - **The conflict rule.** A slot is `conflicting` when a message other than the
   leading one gathers at least `conflict_threshold_bps` of the epoch's total
   stake (default 2000, 20%). This holds before and after finalization. A
   smaller minority message does not block finalization; the slot is reported
   with `disputed: true`.
-- **Bundles are immutable.** Late signatures never change a bundle.
+- **Equivocators are excluded everywhere.** An identity that signed two
+  different messages for a slot counts toward no tally and is in no bundle.
+- **Equivocation re-evaluation.** Whenever new signatures for a slot are
+  processed, the slot is re-evaluated with equivocators excluded, because an
+  equivocation found later can change an earlier decision:
+  - A finalized slot whose bundle contains a signer that has since
+    equivocated gets a fresh bundle from the frozen message's current honest
+    signers if they still meet the threshold (late honest signatures count);
+    otherwise it becomes `conflicting` (`equivocation_after_finalization`).
+  - A `multiple_messages` slot whose second message no longer has
+    `conflict_threshold_bps` of honest stake is finalized if the leader meets
+    the threshold, and otherwise goes back to `pending`.
+  - A `conflict_after_finalization` or `equivocation_after_finalization` slot
+    is finalized again only with the message it was first frozen with, and
+    only if that message meets the threshold with no honest conflict.
+    Otherwise it stays `conflicting`.
+
+  Honest dissent (a second message with at least `conflict_threshold_bps` of
+  non-equivocating stake) always keeps a slot `conflicting`.
+- **Bundles are content-addressed; pin them by SHA-256.** Late honest
+  signatures never change a bundle on their own, but a slot's bundle can be
+  replaced when a bundled signer equivocates. `GET /v1/slots/{slot}/bundle`
+  is therefore served with `Cache-Control: no-cache` and an `ETag` equal to
+  the bundle's SHA-256 (also `bundle.sha256` in `GET /v1/slots/{slot}`).
+  Every bundle ever served stays in the object store at
+  `bundles/{slot:020}/{sha256}.bin`; consumers that need a stable reference
+  should record the SHA-256.
 
 ### `/v1/finalized` has gaps by design
 
@@ -351,6 +381,9 @@ snippet above).
 
 - A single aggregator instance. Registry appends are serialized with Postgres
   advisory lock `1`.
+- A slot is re-evaluated only when new signatures for it are processed; there
+  is no background sweep. Re-evaluation uses the rows still in the hot
+  window, so a slot whose rows were pruned is judged only on what remains.
 - A key rotated in epoch E+1 is not in epoch E's registry, so its late
   attestations for E slots do not count.
 - Stake is snapshotted once per epoch and never borrowed across epochs. If

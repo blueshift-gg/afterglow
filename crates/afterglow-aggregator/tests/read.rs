@@ -204,12 +204,20 @@ async fn bundle_binary_and_json(db: PgPool) {
     assert_eq!(s, StatusCode::OK);
     assert_eq!(body, stored);
     assert_eq!(h["content-type"], "application/octet-stream");
-    assert_eq!(h["cache-control"], "public, max-age=31536000, immutable");
+    assert_eq!(h["cache-control"], "no-cache");
     assert_eq!(h["vary"], "Accept");
+    let sha: Vec<u8> = sqlx::query_scalar("SELECT bundle_sha256 FROM slots WHERE slot = $1")
+        .bind(slot as i64)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(h["etag"], format!("\"{}\"", hex::encode(&sha)));
+    assert_eq!(sha, Sha256::digest(&stored).to_vec());
 
     let (s, h, body) = get_with(&fx, &uri, Some("application/json")).await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(h["vary"], "Accept");
+    assert_eq!(h["cache-control"], "no-cache");
     assert!(
         h["content-type"]
             .to_str()
@@ -274,8 +282,16 @@ async fn bundle_missing_object_is_500(db: PgPool) {
     let slot = slot_in(10, 1);
     finalize(&fx, slot).await;
     use object_store::ObjectStoreExt;
+    let sha: Vec<u8> = sqlx::query_scalar("SELECT bundle_sha256 FROM slots WHERE slot = $1")
+        .bind(slot as i64)
+        .fetch_one(&db)
+        .await
+        .unwrap();
     fx.store
-        .delete(&afterglow_aggregator::blobs::bundle_key(slot))
+        .delete(&afterglow_aggregator::blobs::bundle_key(
+            slot,
+            &sha.try_into().unwrap(),
+        ))
         .await
         .unwrap();
     expect_err(

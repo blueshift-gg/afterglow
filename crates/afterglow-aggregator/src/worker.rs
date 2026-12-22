@@ -1,6 +1,9 @@
 //! Verification worker: claims pending attestations, verifies them with ML-DSA-44,
-//! tallies each slot and freezes an immutable bundle when a slot first reaches
-//! the threshold.
+//! tallies each slot and freezes a bundle when a slot reaches the threshold.
+//! Every pass that brings new rows for a slot re-evaluates it, so an
+//! equivocator found later can rebuild a finalized slot's bundle without it or
+//! resolve a conflict it caused. Bundle objects are content-addressed and never
+//! rewritten.
 //!
 //! Everything from claim to commit happens in one transaction. Slots are processed
 //! in ascending order so concurrent workers lock `slots` rows in the same order.
@@ -20,7 +23,10 @@ use sqlx::{PgConnection, Row};
 use tokio_util::sync::CancellationToken;
 
 use crate::blobs::{self, PutOutcome};
-use crate::slots::{Decision, Message, SlotStatus, Tally, Vote, decide, tally};
+use crate::slots::{
+    Current, Decision, EQUIVOCATION_AFTER_FINALIZATION, Message, SlotStatus, Tally, Vote, decide,
+    tally,
+};
 use crate::state::AppState;
 
 const IDLE: Duration = Duration::from_millis(200);
@@ -294,12 +300,19 @@ async fn process_slot(
     .bind(epoch_i)
     .execute(&mut *tx)
     .await?;
-    let status: i16 = sqlx::query_scalar("SELECT status FROM slots WHERE slot = $1 FOR UPDATE")
-        .bind(slot_i)
-        .fetch_one(&mut *tx)
-        .await?;
+    let stored: StoredSlot = sqlx::query_as(
+        "SELECT status, reason, block_id, bank_hash FROM slots WHERE slot = $1 FOR UPDATE",
+    )
+    .bind(slot_i)
+    .fetch_one(&mut *tx)
+    .await?;
+    let (status, reason, frozen_block, frozen_bank) = stored;
     let status =
         SlotStatus::from_i16(status).ok_or_else(|| anyhow!("unknown slot status {status}"))?;
+    let frozen = match (frozen_block, frozen_bank) {
+        (Some(b), Some(h)) => Some((arr32(b, "block_id")?, arr32(h, "bank_hash")?)),
+        _ => None,
+    };
 
     let total: Option<i64> = sqlx::query_scalar("SELECT total_stake FROM epochs WHERE epoch = $1")
         .bind(epoch_i)
@@ -349,88 +362,109 @@ async fn process_slot(
     let (tallies, equivocators) = tally(&votes);
     write_tallies(tx, slot_i, &tallies, &equivocators).await?;
 
-    let mut outcome = SlotOutcome::default();
-    let finalized = match decide(
+    let bundle_tainted = status == SlotStatus::Finalized
+        && bundle_has_equivocator(tx, slot_i, &equivocators).await?;
+    let cur = Current {
         status,
+        reason: reason.as_deref(),
+        frozen,
+        bundle_tainted,
+    };
+    let mut outcome = SlotOutcome::default();
+    match decide(
+        &cur,
         &tallies,
         total,
         state.config.threshold_bps,
         state.config.conflict_threshold_bps,
     ) {
-        Decision::Stay => status == SlotStatus::Finalized,
+        Decision::Stay => {}
         Decision::Conflict { reason } => {
             tracing::warn!(slot, reason, "slot is conflicting");
             set_status(tx, slot_i, SlotStatus::Conflicting, Some(reason)).await?;
             outcome.conflicting = status != SlotStatus::Conflicting;
-            false
         }
         Decision::Freeze { message } => {
             let t = tallies
                 .iter()
                 .find(|t| t.message == message)
                 .ok_or_else(|| anyhow!("frozen message has no tally"))?;
-            let done = freeze(tx, state, slot, epoch, total, t, &equivocators).await?;
-            outcome.finalized = done && status != SlotStatus::Finalized;
-            done
+            if freeze(tx, state, slot, epoch, total, t, &equivocators).await? {
+                match status {
+                    SlotStatus::Finalized => {
+                        tracing::info!(slot, "bundle rebuilt without equivocators");
+                    }
+                    SlotStatus::Conflicting => {
+                        tracing::info!(slot, from = reason.as_deref(), "slot re-evaluated");
+                    }
+                    _ => {}
+                }
+                outcome.finalized = status != SlotStatus::Finalized;
+            } else if status == SlotStatus::Finalized {
+                // The tainted bundle could not be replaced: stop serving it.
+                set_status(
+                    tx,
+                    slot_i,
+                    SlotStatus::Conflicting,
+                    Some(EQUIVOCATION_AFTER_FINALIZATION),
+                )
+                .await?;
+                outcome.conflicting = true;
+            }
         }
-    };
-    if finalized && !equivocators.is_empty() {
-        outcome.conflicting |=
-            check_bundle_equivocation(tx, state, slot_i, total, &equivocators).await?;
+        Decision::Unfreeze => {
+            tracing::info!(slot, from = reason.as_deref(), "slot re-evaluated");
+            unfreeze(tx, slot_i).await?;
+        }
     }
     Ok(outcome)
 }
 
-/// A bundled signer that later equivocates no longer counts toward the threshold.
-/// If the remaining (honest) bundled stake falls below it, the slot stops being
-/// served (returns true). The object itself is never touched.
-async fn check_bundle_equivocation(
+/// (status, reason, block_id, bank_hash)
+type StoredSlot = (i16, Option<String>, Option<Vec<u8>>, Option<Vec<u8>>);
+
+/// Whether a signer of the slot's current bundle (`in_bundle` rows) is in
+/// `equivocators`.
+async fn bundle_has_equivocator(
     tx: &mut PgConnection,
-    state: &AppState,
     slot: i64,
-    total: u64,
     equivocators: &[[u8; 32]],
 ) -> anyhow::Result<bool> {
-    let rows: Vec<(Vec<u8>, i64)> = sqlx::query_as(
-        "SELECT a.identity, max(e.stake)
-         FROM attestations a
-         JOIN registry_entries e ON e.epoch = a.epoch AND e.idx = a.signer_index
-         WHERE a.slot = $1 AND a.in_bundle
-         GROUP BY a.identity",
+    if equivocators.is_empty() {
+        return Ok(false);
+    }
+    let ids: Vec<Vec<u8>> = equivocators.iter().map(|id| id.to_vec()).collect();
+    let tainted: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM attestations
+                        WHERE slot = $1 AND in_bundle AND identity = ANY($2))",
     )
     .bind(slot)
-    .fetch_all(&mut *tx)
+    .bind(&ids)
+    .fetch_one(&mut *tx)
     .await?;
-    let mut any_equivocated = false;
-    let mut honest: u128 = 0;
-    for (identity, stake) in rows {
-        if equivocators
-            .binary_search(&arr32(identity, "identity")?)
-            .is_ok()
-        {
-            any_equivocated = true;
-        } else {
-            honest += u128::from(to_u64(stake, "stake")?);
-        }
-    }
-    if any_equivocated
-        && honest * 10_000 < u128::from(total) * u128::from(state.config.threshold_bps)
-    {
-        tracing::warn!(
-            slot,
-            honest_stake = u64::try_from(honest).unwrap_or(u64::MAX),
-            "bundled signer equivocated; slot no longer meets threshold"
-        );
-        set_status(
-            tx,
-            slot,
-            SlotStatus::Conflicting,
-            Some("equivocation_after_finalization"),
-        )
+    Ok(tainted)
+}
+
+/// Back to pending: no frozen message, no bundle, no bundled rows.
+async fn unfreeze(tx: &mut PgConnection, slot: i64) -> anyhow::Result<()> {
+    sqlx::query(
+        "UPDATE slots SET status = 0, reason = NULL, block_id = NULL, bank_hash = NULL,
+                bundle_sha256 = NULL, bundle_signed_stake = NULL, frozen_at = NULL,
+                updated_at = now()
+         WHERE slot = $1",
+    )
+    .bind(slot)
+    .execute(&mut *tx)
+    .await?;
+    clear_in_bundle(tx, slot).await
+}
+
+async fn clear_in_bundle(tx: &mut PgConnection, slot: i64) -> anyhow::Result<()> {
+    sqlx::query("UPDATE attestations SET in_bundle = false WHERE slot = $1 AND in_bundle")
+        .bind(slot)
+        .execute(&mut *tx)
         .await?;
-        return Ok(true);
-    }
-    Ok(false)
+    Ok(())
 }
 
 async fn set_status(
@@ -508,9 +542,11 @@ async fn write_tallies(
     Ok(())
 }
 
-/// Build and store the bundle for `t.message`, then mark the slot finalized.
-/// If a different bundle already exists at the key, log and leave the slot pending.
-/// Returns whether the slot is now finalized.
+/// Build and store a fresh bundle for `t.message`, then mark the slot finalized
+/// with it and flag exactly its signers `in_bundle`. The object key is the
+/// bundle's sha256, so an existing object at that key holds the same bytes
+/// (e.g. written by a run that crashed before committing) and is adopted.
+/// Returns whether the slot is now finalized with the new bundle.
 async fn freeze(
     tx: &mut PgConnection,
     state: &AppState,
@@ -520,31 +556,24 @@ async fn freeze(
     t: &Tally,
     equivocators: &[[u8; 32]],
 ) -> anyhow::Result<bool> {
-    let bundle = build_bundle(tx, state, slot, epoch, total, t, equivocators).await?;
-    let encoded = Bytes::from(bundle.encode());
-    let key = blobs::bundle_key(slot);
-    let (bytes, frozen) = match blobs::put_once(state.store.as_ref(), &key, encoded.clone()).await?
-    {
-        PutOutcome::Created => (encoded, bundle),
-        PutOutcome::AlreadyExists(existing) => match Bundle::decode(&existing) {
-            Ok(b) if b.attestation == bundle.attestation => {
-                tracing::info!(slot, "adopting existing bundle object");
-                (existing, b)
-            }
-            Ok(b) => {
-                tracing::error!(
-                    slot,
-                    existing_block_id = %bs58::encode(b.attestation.block_id).into_string(),
-                    "existing bundle object is for a different message; leaving slot pending"
-                );
-                return Ok(false);
-            }
-            Err(e) => {
-                tracing::error!(slot, error = %e, "existing bundle object does not decode; leaving slot pending");
-                return Ok(false);
-            }
-        },
-    };
+    let frozen = build_bundle(tx, state, slot, epoch, total, t, equivocators).await?;
+    let bytes = Bytes::from(frozen.encode());
+    let sha: [u8; 32] = Sha256::digest(&bytes).into();
+    let key = blobs::bundle_key(slot, &sha);
+    match blobs::put_once(state.store.as_ref(), &key, bytes.clone()).await? {
+        PutOutcome::Created => {}
+        PutOutcome::AlreadyExists(existing) if existing == bytes => {
+            tracing::info!(slot, "adopting existing bundle object");
+        }
+        PutOutcome::AlreadyExists(_) => {
+            tracing::error!(
+                slot,
+                %key,
+                "existing bundle object does not match its content address; not freezing"
+            );
+            return Ok(false);
+        }
+    }
 
     let slot_i = to_i64(slot, "slot")?;
     let (block_id, bank_hash) = t.message;
@@ -556,10 +585,12 @@ async fn freeze(
     .bind(slot_i)
     .bind(block_id.to_vec())
     .bind(bank_hash.to_vec())
-    .bind(Sha256::digest(&bytes).to_vec())
+    .bind(sha.to_vec())
     .bind(to_i64(frozen.signed_stake, "signed_stake")?)
     .execute(&mut *tx)
     .await?;
+
+    clear_in_bundle(tx, slot_i).await?;
 
     let idx: Vec<i32> = frozen
         .signers
