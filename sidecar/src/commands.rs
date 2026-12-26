@@ -38,7 +38,8 @@ pub struct RegisterArgs {
     pub voter: PathBuf,
     pub vote: Pubkey,
     pub falcon: PathBuf,
-    pub server: String,
+    /// Required unless `out` is set.
+    pub server: Option<String>,
     pub out: Option<PathBuf>,
 }
 
@@ -54,7 +55,11 @@ pub async fn register(a: &RegisterArgs) -> Result<()> {
         println!("wrote registration for {} to {}", a.vote, out.display());
         return Ok(());
     }
-    let resp = post_json(&a.server, "/v1/registrations", &reg).await?;
+    let server = a
+        .server
+        .as_deref()
+        .context("register: set --server (to submit) or --out (to save)")?;
+    let resp = post_json(server, "/v1/registrations", &reg).await?;
     println!("registration submitted: {resp}");
     Ok(())
 }
@@ -179,18 +184,38 @@ async fn post_json(server: &str, path: &str, body: &impl serde::Serialize) -> Re
     Ok(text)
 }
 
+/// `scheme://host[:port]` of `url`, dropping credentials, path and query
+/// (RPC URLs often embed API keys).
+pub fn redact_url(url: &str) -> String {
+    match reqwest::Url::parse(url) {
+        Ok(u) if u.host_str().is_some() => {
+            let mut out = format!("{}://{}", u.scheme(), u.host_str().unwrap_or_default());
+            if let Some(port) = u.port() {
+                out += &format!(":{port}");
+            }
+            out
+        }
+        _ => "<invalid url>".into(),
+    }
+}
+
 /// One JSON-RPC call; returns `result`.
 pub async fn rpc_call(url: &str, method: &str, params: Value) -> Result<Value> {
+    // reqwest errors embed the full URL; report only scheme and host.
+    let fail = |e: reqwest::Error| {
+        anyhow::anyhow!("{method} via {}: {}", redact_url(url), e.without_url())
+    };
     let v: Value = reqwest::Client::new()
         .post(url)
         .json(&json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}))
         .send()
         .await
-        .with_context(|| format!("{method} via {url}"))?
-        .error_for_status()?
+        .map_err(fail)?
+        .error_for_status()
+        .map_err(fail)?
         .json()
         .await
-        .with_context(|| format!("{method}: bad response"))?;
+        .map_err(fail)?;
     if let Some(e) = v.get("error") {
         bail!("{method}: {e}");
     }
@@ -233,7 +258,7 @@ mod tests {
             voter: write_keypair(dir.path(), &voter),
             vote,
             falcon: falcon.clone(),
-            server: "http://127.0.0.1:9".into(), // unused with --out
+            server: None,
             out: Some(out.clone()),
         })
         .await
@@ -368,6 +393,49 @@ mod tests {
         };
         let e = set_bls_recovery(&wrong, true).await.unwrap_err();
         assert!(e.to_string().contains("not the key registered"), "{e}");
+    }
+
+    #[test]
+    fn redact_url_keeps_only_scheme_and_host() {
+        assert_eq!(
+            redact_url("https://user:pw@rpc.example.com:8443/abc/key?api-key=s#f"),
+            "https://rpc.example.com:8443"
+        );
+        assert_eq!(redact_url("http://127.0.0.1:8899"), "http://127.0.0.1:8899");
+        assert_eq!(redact_url("not a url/secret"), "<invalid url>");
+    }
+
+    #[tokio::test]
+    async fn rpc_errors_do_not_leak_url_secrets() {
+        let e = rpc_call(
+            "http://user:pw@127.0.0.1:9/secretpath?api-key=k",
+            "getGenesisHash",
+            json!([]),
+        )
+        .await
+        .unwrap_err();
+        let e = format!("{e:#}");
+        assert!(e.contains("http://127.0.0.1:9"), "{e}");
+        for secret in ["user", "pw", "secretpath", "api-key"] {
+            assert!(!e.contains(secret), "{e}");
+        }
+    }
+
+    #[tokio::test]
+    async fn register_needs_server_or_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let falcon = dir.path().join("falcon.key");
+        keygen(&falcon).unwrap();
+        let e = register(&RegisterArgs {
+            voter: write_keypair(dir.path(), &Keypair::new()),
+            vote: Pubkey::new_unique(),
+            falcon,
+            server: None,
+            out: None,
+        })
+        .await
+        .unwrap_err();
+        assert!(e.to_string().contains("--server"), "{e}");
     }
 
     #[tokio::test]

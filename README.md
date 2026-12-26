@@ -123,12 +123,14 @@ about 170k CU per block on average.
 Each validator runs it next to the geyser plugin. It reads finalized footers,
 picks each 64-slot window's checkpoint with
 `afterglow_core::CheckpointTracker`, signs the 126-byte attestation with its
-Falcon-512 key once, and POSTs it to `<server>/v1/attestations`. Failed posts
-are retried with backoff until the checkpoint is 640 slots old.
+Falcon-512 key once, and POSTs it to `<server>/v1/attestations`. A 2xx or 409
+(already stored) counts as accepted. Transport errors, 5xx, 408, 425 and 429
+are retried with backoff until the checkpoint is 640 slots old. Any other 4xx
+is a permanent rejection: it is logged at error level and not retried.
 
 ```sh
 afterglow-sidecar keygen --out falcon.key        # secret falcon.key, public falcon.key.pub (raw PQClean bytes)
-afterglow-sidecar register --voter voter.json --vote <VOTE> --falcon falcon.key --server <URL> [--out reg.json]
+afterglow-sidecar register --voter voter.json --vote <VOTE> --falcon falcon.key (--server <URL> | --out reg.json)
 afterglow-sidecar disable-bls-recovery --falcon falcon.key --vote <VOTE> --server <URL> --rpc <RPC>
 afterglow-sidecar enable-bls-recovery  --falcon falcon.key --vote <VOTE> --server <URL> --rpc <RPC>
 afterglow-sidecar rotate --falcon falcon.key --new-falcon new.key --vote <VOTE> --server <URL> --rpc <RPC>
@@ -152,13 +154,17 @@ metrics_bind = "127.0.0.1:9464"                # /health and /metrics
 ```
 
 Footer sources: `socket:<path>` reads the plugin's 89-byte frames. A partial
-frame at disconnect is discarded. `rpc:<url>` exits at startup because Agave
+frame at disconnect is discarded. The socket is created with mode 0600 and
+accepts one connection at a time; a second connection is closed while the
+first is live. Run the sidecar and the validator as the same user and keep the
+socket directory owned by that user: any process that can connect could feed
+fabricated footers. `rpc:<url>` exits at startup because Agave
 JSON-RPC does not expose a block's bank hash or block-final certificate
 (`getBlock` has only `parentSlot`). There is no Geyser-stream source because
 no stream exposing footers is available.
 
 Metrics (`afterglow_sidecar_*`): `footers_seen`, `windows_signed`, `posts_ok`,
-`posts_failed` (each failed attempt), `posts_expired`, `windows_skipped`,
+`posts_failed` (each failed attempt), `posts_rejected`, `posts_expired`, `windows_skipped`,
 `last_footer_slot`. `/health` returns 503 if no footer arrived in 30 s.
 
 ## Client crate (`crates/afterglow-client/`, `afterglow-client`)

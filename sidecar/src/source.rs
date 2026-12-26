@@ -12,6 +12,8 @@ use afterglow_core::checkpoint::{decode_frame, FRAME_LEN};
 use afterglow_core::FinalizedFooter;
 use anyhow::{bail, Context, Result};
 use tokio::io::AsyncReadExt;
+
+use crate::commands::redact_url;
 use tokio::net::{UnixListener, UnixStream};
 
 /// A stream of finalized block footers in increasing slot order (gaps are
@@ -21,8 +23,10 @@ pub trait FooterSource {
     async fn next(&mut self) -> Result<FinalizedFooter>;
 }
 
-/// Listens on a Unix socket for the plugin. One connection is read at a
-/// time (a newer connection replaces the current one); frames are fixed-size and every connection starts on a frame
+/// Listens on a Unix socket for the plugin. The socket is created mode 0600
+/// (its directory must be owned by the validator/sidecar user, who must be
+/// the same user). One connection is read at a time; a second connection is
+/// refused while one is live. Frames are fixed-size and every connection starts on a frame
 /// boundary, so a partial frame left by a failed write is discarded when its
 /// connection ends and reading resumes cleanly on the next connection.
 pub struct SocketSource {
@@ -52,6 +56,11 @@ impl SocketSource {
         }
         let listener =
             UnixListener::bind(path).with_context(|| format!("binding {}", path.display()))?;
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+                .with_context(|| format!("chmod 0600 {}", path.display()))?;
+        }
         Ok(SocketSource {
             path: path.to_owned(),
             listener,
@@ -91,15 +100,19 @@ impl FooterSource for SocketSource {
                 self.conn = Some(stream);
                 continue;
             };
-            // A new connection means the plugin gave up on the current one
-            // (it reconnects after a failed write): switch to it.
+            // Only one writer at a time: a connection arriving while the
+            // current one is live is closed at once, so another local
+            // process cannot take over the stream. `biased` handles data
+            // and EOF already queued on the current connection first, so a
+            // plugin that closed and reconnected is accepted normally.
             let read = tokio::select! {
+                biased;
                 r = conn.read(&mut self.buf[self.filled..]) => r,
                 a = self.listener.accept() => {
-                    let (stream, _) = a.context("accept")?;
-                    self.drop_conn("replaced by a new connection");
-                    tracing::info!("plugin connected");
-                    self.conn = Some(stream);
+                    if let Ok((intruder, _)) = a {
+                        drop(intruder);
+                        tracing::warn!("refused a second connection while the plugin is connected");
+                    }
                     continue;
                 }
             };
@@ -139,13 +152,13 @@ pub struct RpcSource {
 impl RpcSource {
     pub fn connect(url: &str) -> Result<Self> {
         let src = RpcSource { url: url.into() };
-        bail!("{RPC_UNSUPPORTED} (rpc: {})", src.url)
+        bail!("{RPC_UNSUPPORTED} (rpc: {})", redact_url(&src.url))
     }
 }
 
 impl FooterSource for RpcSource {
     async fn next(&mut self) -> Result<FinalizedFooter> {
-        bail!("{RPC_UNSUPPORTED} (rpc: {})", self.url)
+        bail!("{RPC_UNSUPPORTED} (rpc: {})", redact_url(&self.url))
     }
 }
 
@@ -211,6 +224,8 @@ mod tests {
         w.write_all(&bad).await.unwrap();
         w.write_all(&encode_frame(&footer(6, None))).await.unwrap();
         // The good frame on the poisoned connection is not trusted either.
+        let r = tokio::time::timeout(Duration::from_millis(200), src.next()).await;
+        assert!(r.is_err(), "nothing delivered from the poisoned connection");
         let mut w2 = UnixStream::connect(&path).await.unwrap();
         w2.write_all(&encode_frame(&footer(7, None))).await.unwrap();
         assert_eq!(next(&mut src).await, footer(7, None));
@@ -218,25 +233,64 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn new_connection_replaces_idle_one() {
+    async fn second_connection_is_refused_while_first_is_live() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("f.sock");
         let mut src = SocketSource::bind(&path).unwrap();
-        let mut old = UnixStream::connect(&path).await.unwrap();
-        old.write_all(&encode_frame(&footer(5, None)))
-            .await
-            .unwrap();
-        old.write_all(&encode_frame(&footer(6, None))[..20])
+        let mut first = UnixStream::connect(&path).await.unwrap();
+        first
+            .write_all(&encode_frame(&footer(5, None)))
             .await
             .unwrap();
         assert_eq!(next(&mut src).await, footer(5, None));
-        // `old` stays open but silent; the plugin reconnected.
-        let mut new = UnixStream::connect(&path).await.unwrap();
-        new.write_all(&encode_frame(&footer(7, None)))
+
+        // An intruder connects and writes a fabricated footer.
+        let mut intruder = UnixStream::connect(&path).await.unwrap();
+        intruder
+            .write_all(&encode_frame(&footer(6, Some(5))))
+            .await
+            .unwrap();
+        first
+            .write_all(&encode_frame(&footer(6, None))[..30])
+            .await
+            .unwrap();
+        // Let the source see the intruder before the rest of the frame.
+        let pending = tokio::time::timeout(Duration::from_millis(200), src.next()).await;
+        assert!(
+            pending.is_err(),
+            "no footer from a partial frame or the intruder"
+        );
+        first
+            .write_all(&encode_frame(&footer(6, None))[30..])
+            .await
+            .unwrap();
+        assert_eq!(next(&mut src).await, footer(6, None));
+        // The intruder was closed.
+        let mut b = [0u8; 1];
+        let n = tokio::time::timeout(Duration::from_secs(5), intruder.read(&mut b))
+            .await
+            .unwrap()
+            .unwrap_or(0);
+        assert_eq!(n, 0, "intruder connection closed");
+
+        // Once the live connection ends, a new one is accepted.
+        drop(first);
+        let mut again = UnixStream::connect(&path).await.unwrap();
+        again
+            .write_all(&encode_frame(&footer(7, None)))
             .await
             .unwrap();
         assert_eq!(next(&mut src).await, footer(7, None));
-        drop(old);
+    }
+
+    #[tokio::test]
+    async fn socket_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("f.sock");
+        let _src = SocketSource::bind(&path).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
     }
 
     #[test]
@@ -256,7 +310,14 @@ mod tests {
 
     #[tokio::test]
     async fn rpc_source_fails_clearly() {
-        let e = RpcSource::connect("http://127.0.0.1:8899").err().unwrap();
-        assert!(e.to_string().contains("does not expose block footers"));
+        let e = RpcSource::connect("https://user:pw@rpc.example.com:8899/sec?api-key=k")
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(e.contains("does not expose block footers"));
+        assert!(e.contains("https://rpc.example.com:8899"), "{e}");
+        for secret in ["user", "pw", "sec", "api-key"] {
+            assert!(!e.contains(secret), "{e}");
+        }
     }
 }

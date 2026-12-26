@@ -22,8 +22,17 @@ pub enum PostOutcome {
     /// Gave up: the slot became [`EXPIRY_SLOTS`] old before the server
     /// accepted it.
     Expired,
+    /// The server permanently rejected it (4xx other than 408/409/425/429).
+    Rejected,
     /// The run loop exited (shutdown) before delivery finished.
     Abandoned,
+}
+
+/// Whether a non-success status is worth retrying.
+/// Retried: 408, 425, 429 and 5xx (the server answers 503 while an epoch's
+/// stake set is not published yet). Any other 4xx is permanent.
+pub fn retryable(status: reqwest::StatusCode) -> bool {
+    status.is_server_error() || matches!(status.as_u16(), 408 | 425 | 429)
 }
 
 /// True if an attestation for `slot` is too old to send when the newest
@@ -33,10 +42,10 @@ pub fn expired(slot: u64, tip: u64) -> bool {
 }
 
 /// POSTs attestations to `<server>/v1/attestations`, one background task per
-/// checkpoint. Each task retries any failure (transport error or non-2xx;
-/// the server may reject transiently, e.g. before an epoch's stake set is
-/// available) with exponential backoff until the server accepts or the
-/// attestation's slot is [`EXPIRY_SLOTS`] old.
+/// checkpoint. 2xx and 409 (already stored) are success; other 4xx except
+/// 408/425/429 are permanent rejections and are not retried. Transport
+/// errors and [`retryable`] statuses are retried with exponential backoff
+/// until the server accepts or the attestation's slot is [`EXPIRY_SLOTS`] old.
 pub struct Poster {
     client: reqwest::Client,
     url: String,
@@ -115,10 +124,18 @@ async fn deliver(
             break;
         }
         match client.post(&url).json(&p).send().await {
-            Ok(r) if r.status().is_success() => {
+            // 409: the server already has this attestation.
+            Ok(r) if r.status().is_success() || r.status() == reqwest::StatusCode::CONFLICT => {
                 metrics.posts_ok.fetch_add(1, Relaxed);
                 tracing::info!(slot = p.slot, "attestation accepted");
                 return PostOutcome::Accepted;
+            }
+            Ok(r) if !retryable(r.status()) => {
+                let status = r.status();
+                let body = r.text().await.unwrap_or_default();
+                metrics.posts_rejected.fetch_add(1, Relaxed);
+                tracing::error!(slot = p.slot, %status, body = %body.chars().take(500).collect::<String>(), "attestation rejected by the server; not retrying");
+                return PostOutcome::Rejected;
             }
             Ok(r) => {
                 let status = r.status();
@@ -270,6 +287,64 @@ mod tests {
             .unwrap();
         assert_eq!(out.unwrap(), PostOutcome::Abandoned);
         assert_eq!(m.posts_expired.load(Relaxed), 0);
+    }
+
+    /// A server answering every post with `status`.
+    async fn status_server(status: StatusCode) -> (String, Arc<AtomicUsize>) {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let h = hits.clone();
+        let app = Router::new().route(
+            "/v1/attestations",
+            post(move |Json(_p): Json<AttestationPost>| {
+                h.fetch_add(1, Relaxed);
+                async move { (status, "reason") }
+            }),
+        );
+        (serve(app).await, hits)
+    }
+
+    async fn outcome(status: StatusCode) -> (PostOutcome, usize, Arc<Metrics>) {
+        let (url, hits) = status_server(status).await;
+        let (_tip_tx, tip) = watch::channel(100);
+        let (mut p, m) = poster(&url, tip);
+        p.post(sample(63)).unwrap();
+        let task = p.tasks.remove(&63).unwrap();
+        let out = tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("delivery should end")
+            .unwrap();
+        (out, hits.load(Relaxed), m)
+    }
+
+    #[tokio::test]
+    async fn permanent_rejection_is_not_retried() {
+        for status in [400, 401, 403, 404, 422] {
+            let (out, hits, m) = outcome(StatusCode::from_u16(status).unwrap()).await;
+            assert_eq!(out, PostOutcome::Rejected, "{status}");
+            assert_eq!(hits, 1, "{status}: exactly one request");
+            assert_eq!(m.posts_rejected.load(Relaxed), 1);
+            assert_eq!(m.posts_ok.load(Relaxed), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn accepted_and_duplicate_count_as_accepted() {
+        for status in [200, 202, 409] {
+            let (out, hits, m) = outcome(StatusCode::from_u16(status).unwrap()).await;
+            assert_eq!(out, PostOutcome::Accepted, "{status}");
+            assert_eq!(hits, 1);
+            assert_eq!(m.posts_ok.load(Relaxed), 1);
+        }
+    }
+
+    #[test]
+    fn retryable_statuses() {
+        for s in [408, 425, 429, 500, 502, 503, 504] {
+            assert!(retryable(StatusCode::from_u16(s).unwrap()), "{s}");
+        }
+        for s in [400, 401, 403, 404, 410, 422] {
+            assert!(!retryable(StatusCode::from_u16(s).unwrap()), "{s}");
+        }
     }
 
     #[test]

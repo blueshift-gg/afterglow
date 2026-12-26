@@ -22,6 +22,8 @@ pub struct Metrics {
     pub footers_seen: AtomicU64,
     pub windows_signed: AtomicU64,
     pub posts_ok: AtomicU64,
+    /// Attestations the server permanently rejected (not retried).
+    pub posts_rejected: AtomicU64,
     /// Failed delivery attempts (each retry counts).
     pub posts_failed: AtomicU64,
     /// Attestations dropped because they became 640 slots old.
@@ -56,6 +58,12 @@ impl Metrics {
                 "counter",
                 "Attestations accepted by the server.",
                 &self.posts_ok,
+            ),
+            (
+                "posts_rejected",
+                "counter",
+                "Attestations permanently rejected by the server.",
+                &self.posts_rejected,
             ),
             (
                 "posts_failed",

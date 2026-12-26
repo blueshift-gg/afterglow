@@ -55,8 +55,9 @@ enum Cmd {
         vote: Pubkey,
         #[arg(long)]
         falcon: PathBuf,
-        #[arg(long)]
-        server: String,
+        /// Server to submit to (required unless --out is given).
+        #[arg(long, required_unless_present = "out")]
+        server: Option<String>,
         /// Write the signed registration here instead of posting it.
         #[arg(long)]
         out: Option<PathBuf>,
@@ -140,6 +141,14 @@ async fn main() -> Result<()> {
     }
 }
 
+/// `source` for logs: RPC URLs reduced to scheme and host.
+fn redacted_source(source: &str) -> String {
+    match source.split_once(':') {
+        Some(("rpc", url)) => format!("rpc:{}", commands::redact_url(url)),
+        _ => source.to_string(),
+    }
+}
+
 async fn run(cfg: Config) -> Result<()> {
     let vote = cfg.vote_pubkey()?;
     let falcon = FalconKeypair::load(&cfg.falcon_key)?;
@@ -165,7 +174,7 @@ async fn run(cfg: Config) -> Result<()> {
     serve_http(cfg.metrics_bind, metrics.clone()).await?;
     let (tip_tx, tip_rx) = watch::channel(0u64);
     let mut poster = Poster::new(&cfg.server, tip_rx, metrics.clone());
-    tracing::info!(%vote, server = %cfg.server, source = %cfg.source, "afterglow-sidecar running");
+    tracing::info!(%vote, server = %cfg.server, source = %redacted_source(&cfg.source), "afterglow-sidecar running");
 
     let result = match (spec, rpc_source) {
         (_, Some(src)) => run_loop(src, &signer, &mut poster, &tip_tx, &metrics).await,
@@ -181,4 +190,27 @@ async fn run(cfg: Config) -> Result<()> {
     };
     tracing::info!("shutting down");
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn register_server_is_optional_with_out() {
+        let base = [
+            "afterglow-sidecar",
+            "register",
+            "--voter",
+            "v.json",
+            "--vote",
+            "Vote111111111111111111111111111111111111111",
+            "--falcon",
+            "f.key",
+        ];
+        let with = |extra: &[&str]| Cli::try_parse_from(base.iter().chain(extra.iter()));
+        assert!(with(&["--out", "r.json"]).is_ok());
+        assert!(with(&["--server", "http://s"]).is_ok());
+        assert!(with(&[]).is_err());
+    }
 }
