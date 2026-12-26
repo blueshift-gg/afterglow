@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/afterglow-bls", "crates/afterglow", "crates/afterglow-client", "program"]
+members = ["crates/afterglow-bls", "crates/afterglow", "crates/afterglow-client", "crates/afterglow-core", "program"]
 
 [workspace.package]
 edition = "2021"

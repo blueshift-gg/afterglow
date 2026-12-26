@@ -1,0 +1,180 @@
+//! HTTP wire types between sidecar and server (JSON).
+//!
+//! Binary fields are strings: vote accounts and addresses in base58, hashes,
+//! messages, keys and signatures in lowercase hex.
+
+use serde::{Deserialize, Serialize};
+
+/// Body of `POST /v1/registrations`.
+pub use afterglow_client::registration::SignedRegistration;
+
+/// Body of `POST /v1/attestations`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttestationPost {
+    /// Vote account, base58.
+    pub vote: String,
+    pub slot: u64,
+    /// The 126-byte attestation message, hex.
+    pub message: String,
+    /// The 666-byte padded Falcon-512 signature, hex.
+    pub signature: String,
+}
+
+/// Body of `POST /v1/key-actions`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyActionPost {
+    /// Vote account, base58.
+    pub vote: String,
+    pub action: KeyAction,
+}
+
+/// A key-management action, signed by the current Falcon key (or, for
+/// `request_reregister`, authorized by BLS). Serialized with a `"type"` tag
+/// in snake_case, e.g. `{"type":"rotate","new_falcon_pubkey":"..","signature":".."}`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum KeyAction {
+    Rotate {
+        new_falcon_pubkey: String,
+        signature: String,
+    },
+    SetBlsRecovery {
+        enabled: bool,
+        signature: String,
+    },
+    CancelReregister {
+        signature: String,
+    },
+    FinishReregister {
+        new_falcon_pubkey: String,
+    },
+    RequestReregister(Box<SignedRegistration>),
+}
+
+/// Response of `GET /v1/latest`: the onchain `Latest` account.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LatestResponse {
+    pub slot: u64,
+    /// Quorum account address, base58.
+    pub quorum: String,
+    /// Hex.
+    pub message_hash: String,
+}
+
+/// Lifecycle of a checkpoint candidate on the server.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckpointState {
+    Pending,
+    Finalizing,
+    Finalized,
+    Expired,
+}
+
+/// Response of `GET /v1/checkpoints/:slot`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckpointStatus {
+    pub slot: u64,
+    /// Hex.
+    pub message_hash: String,
+    pub signed_stake: u64,
+    pub total_stake: u64,
+    pub state: CheckpointState,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{json, Value};
+
+    fn roundtrip<T: Serialize + for<'de> Deserialize<'de> + PartialEq + std::fmt::Debug>(
+        v: &T,
+    ) -> Value {
+        let j = serde_json::to_value(v).unwrap();
+        assert_eq!(&serde_json::from_value::<T>(j.clone()).unwrap(), v);
+        j
+    }
+
+    #[test]
+    fn attestation_post_json() {
+        let p = AttestationPost {
+            vote: "Vote111111111111111111111111111111111111111".into(),
+            slot: 63,
+            message: "00".into(),
+            signature: "ff".into(),
+        };
+        assert_eq!(
+            roundtrip(&p),
+            json!({"vote": p.vote, "slot": 63, "message": "00", "signature": "ff"})
+        );
+    }
+
+    #[test]
+    fn key_action_json_is_tagged() {
+        let p = KeyActionPost {
+            vote: "v".into(),
+            action: KeyAction::SetBlsRecovery {
+                enabled: true,
+                signature: "ab".into(),
+            },
+        };
+        assert_eq!(
+            roundtrip(&p),
+            json!({"vote": "v", "action": {"type": "set_bls_recovery", "enabled": true, "signature": "ab"}})
+        );
+        for a in [
+            KeyAction::Rotate {
+                new_falcon_pubkey: "01".into(),
+                signature: "02".into(),
+            },
+            KeyAction::CancelReregister {
+                signature: "03".into(),
+            },
+            KeyAction::FinishReregister {
+                new_falcon_pubkey: "04".into(),
+            },
+        ] {
+            roundtrip(&a);
+        }
+    }
+
+    #[test]
+    fn request_reregister_carries_signed_registration() {
+        let reg = SignedRegistration {
+            vote: Default::default(),
+            falcon_pubkey: vec![9; 897],
+            bls_signature: [1; 96],
+            hints: [2; 576],
+        };
+        let j = roundtrip(&KeyAction::RequestReregister(Box::new(reg.clone())));
+        assert_eq!(j["type"], "request_reregister");
+        // Same fields as the standalone registration body.
+        let mut standalone = serde_json::to_value(&reg).unwrap();
+        standalone["type"] = json!("request_reregister");
+        assert_eq!(j, standalone);
+    }
+
+    #[test]
+    fn checkpoint_status_json() {
+        let s = CheckpointStatus {
+            slot: 127,
+            message_hash: "aa".into(),
+            signed_stake: 6,
+            total_stake: 10,
+            state: CheckpointState::Finalizing,
+        };
+        assert_eq!(roundtrip(&s)["state"], "finalizing");
+        for st in [
+            CheckpointState::Pending,
+            CheckpointState::Finalized,
+            CheckpointState::Expired,
+        ] {
+            roundtrip(&st);
+        }
+        roundtrip(&LatestResponse {
+            slot: 1,
+            quorum: "q".into(),
+            message_hash: "00".into(),
+        });
+    }
+}
