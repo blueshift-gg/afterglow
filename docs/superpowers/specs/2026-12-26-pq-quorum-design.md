@@ -134,9 +134,8 @@ The program:
    mainnet data.
 2. Requires the PDA to be uninitialized (rotation is a separate instruction).
 3. Builds the registration message:
-   `"pq-quorum-register-v1" || program_id || vote || sha256(falcon_pubkey) || bls_recovery (u8) || counter (u64 LE, 0 here)`.
-   `bls_recovery` sets the initial recovery setting, so a validator can
-   register with BLS recovery already disabled.
+   `"pq-quorum-register-v1" || program_id || vote || sha256(falcon_pubkey) || counter (u64 LE, 0 here)`.
+   Registration always starts with `bls_recovery = 1`.
    `program_id` separates clusters/deployments.
 4. Verifies the BLS signature exactly as Alpenglow's `solana-bls-signatures`
    does for `sign(message)`: public key in G1 (48 B compressed), signature in
@@ -217,7 +216,11 @@ key and can cancel every request.
 
 ### `set_bls_recovery` (user request)
 
-Lets the validator turn BLS re-registration off (or back on). Authorized only by
+Lets the validator turn BLS re-registration off (or back on). Recovery is on
+after every registration: registration can be submitted by anyone, and the
+validator should first see its Falcon key working (e.g. sign some quorums)
+before giving up the BLS fallback. Turning it off is a deliberate act signed by
+the validator's own Falcon key. Authorized only by
 a Falcon signature from the **current registered key** over
 `"pq-quorum-recovery-v1" || program_id || vote || enabled (u8) || counter`.
 Disabling also clears any pending re-registration. Never settable by BLS after
@@ -320,7 +323,7 @@ care about the exact block check `message()` themselves.
 - `rotate --falcon-secret <file> --new-falcon-pubkey <file>`.
 - `reregister --voter <keypair> --falcon-pubkey <file>`, `cancel --falcon-secret <file>`,
   `finish --vote <pubkey> --falcon-pubkey <file>`,
-  `bls-recovery --falcon-secret <file> --enable|--disable`; `register --no-bls-recovery`.
+  `bls-recovery --falcon-secret <file> --enable|--disable`.
 - `quorum --message <hex> --signatures <file>`: opens the quorum if needed,
   sorts signers by stake, packs 5 per transaction, submits until final.
   Signatures file: JSON list of `{vote, signature_hex}`.
