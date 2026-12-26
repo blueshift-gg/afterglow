@@ -2,7 +2,9 @@
 
 use std::path::{Path, PathBuf};
 
-use afterglow_client::registration::{sign_recovery, sign_register, sign_rotate};
+use afterglow_client::registration::{
+    sign_cancel, sign_recovery, sign_register, sign_reregister, sign_rotate,
+};
 use afterglow_core::api::{KeyAction, KeyActionPost, SignedRegistration};
 use anyhow::{bail, Context, Result};
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
@@ -70,6 +72,8 @@ pub struct FalconKeyState {
     pub counter: u64,
     pub prepared_key: [u8; afterglow::PREPARED_LEN],
     pub bls_recovery: bool,
+    /// Hash of the key a pending re-registration will install.
+    pub pending_key_hash: Option<[u8; 32]>,
 }
 
 /// Fetch and parse `vote`'s `FalconKey` account.
@@ -98,6 +102,7 @@ pub async fn fetch_falcon_key(rpc: &str, vote: &Pubkey) -> Result<FalconKeyState
         counter: fk.counter(),
         prepared_key: *fk.prepared_key(),
         bls_recovery: fk.bls_recovery(),
+        pending_key_hash: fk.pending_key_hash().copied(),
     })
 }
 
@@ -131,7 +136,7 @@ pub async fn rotate(a: &KeyArgs, new_falcon: &Path) -> Result<()> {
         new_falcon_pubkey: hex::encode(&new.public),
         signature: hex::encode(sig),
     };
-    submit_key_action(a, action).await?;
+    submit_key_action(&a.server, &a.vote, action).await?;
     println!(
         "once the rotation lands, point the sidecar's falcon_key at {}",
         new_falcon.display()
@@ -154,15 +159,62 @@ pub async fn set_bls_recovery(a: &KeyArgs, enabled: bool) -> Result<()> {
         enabled,
         signature: hex::encode(sig),
     };
-    submit_key_action(a, action).await
+    submit_key_action(&a.server, &a.vote, action).await
 }
 
-async fn submit_key_action(a: &KeyArgs, action: KeyAction) -> Result<()> {
+/// `cancel-reregister`: refuse the pending re-registration with the current
+/// key (BLS recovery stays enabled; `disable-bls-recovery` also clears it).
+pub async fn cancel_reregister(a: &KeyArgs) -> Result<()> {
+    let falcon = FalconKeypair::load(&a.falcon)?;
+    let st = current_key(&a.rpc, &a.vote, &falcon).await?;
+    let pending = st
+        .pending_key_hash
+        .with_context(|| format!("no re-registration is pending for {}", a.vote))?;
+    let sig = sign_cancel(&falcon.secret, &a.vote, &pending, st.counter);
+    let action = KeyAction::CancelReregister {
+        signature: hex::encode(sig),
+    };
+    submit_key_action(&a.server, &a.vote, action).await
+}
+
+/// `request-reregister`: for a lost Falcon key. The voter's BLS key asks to
+/// install `new_falcon`; `finish-reregister` can do it two epochs later.
+pub async fn request_reregister(
+    voter: &Path,
+    vote: &Pubkey,
+    new_falcon: &Path,
+    server: &str,
+    rpc: &str,
+) -> Result<()> {
+    let voter = read_keypair(voter)?;
+    let new = FalconKeypair::load(new_falcon)?;
+    let st = fetch_falcon_key(rpc, vote).await?;
+    if !st.bls_recovery {
+        bail!("BLS recovery is disabled for {vote}: only the registered Falcon key can change it");
+    }
+    let reg = sign_reregister(&voter, *vote, &new.public, st.counter);
+    submit_key_action(server, vote, KeyAction::RequestReregister(Box::new(reg))).await?;
+    println!("run finish-reregister with the same --new-falcon two epochs from now");
+    Ok(())
+}
+
+/// `finish-reregister`: install the requested key once its delay has passed.
+pub async fn finish_reregister(vote: &Pubkey, new_falcon: &Path, server: &str) -> Result<()> {
+    let new = FalconKeypair::load(new_falcon)?;
+    let action = KeyAction::FinishReregister {
+        new_falcon_pubkey: hex::encode(&new.public),
+    };
+    submit_key_action(server, vote, action).await?;
+    println!("point the sidecar's falcon_key at {}", new_falcon.display());
+    Ok(())
+}
+
+async fn submit_key_action(server: &str, vote: &Pubkey, action: KeyAction) -> Result<()> {
     let body = KeyActionPost {
-        vote: a.vote.to_string(),
+        vote: vote.to_string(),
         action,
     };
-    let resp = post_json(&a.server, "/v1/key-actions", &body).await?;
+    let resp = post_json(server, "/v1/key-actions", &body).await?;
     println!("key action submitted: {resp}");
     Ok(())
 }
@@ -238,6 +290,7 @@ mod tests {
     use pqcrypto_traits::sign::{DetachedSignature as _, PublicKey as _};
     use sha2::Digest;
     use solana_bls_signatures::{SignatureCompressed, VerifiableSignature};
+    use std::sync::atomic::Ordering::Relaxed;
     use std::sync::{Arc, Mutex};
 
     fn write_keypair(dir: &Path, kp: &Keypair) -> PathBuf {
@@ -290,6 +343,7 @@ mod tests {
         vote: Pubkey,
         falcon_pk: &[u8],
         counter: u64,
+        pending: Option<[u8; 32]>,
     ) -> (String, String, Arc<Mutex<Vec<KeyActionPost>>>) {
         let mut data = vec![0u8; afterglow::FALCON_KEY_LEN];
         data[..8].copy_from_slice(&afterglow::FALCON_KEY_DISC);
@@ -297,6 +351,9 @@ mod tests {
         data[afterglow::FK_COUNTER..afterglow::FK_COUNTER + 8]
             .copy_from_slice(&counter.to_le_bytes());
         data[afterglow::FK_BLS_RECOVERY] = 1;
+        if let Some(h) = pending {
+            data[afterglow::FK_PENDING_HASH..afterglow::FK_PENDING_HASH + 32].copy_from_slice(&h);
+        }
         data[afterglow::FK_PREPARED..afterglow::FK_PREPARED + afterglow::PREPARED_LEN]
             .copy_from_slice(&prepared_key(falcon_pk).unwrap());
         let addr = afterglow_client::ix::falcon_key_address(&vote).to_string();
@@ -349,7 +406,7 @@ mod tests {
         let cur_pk = FalconKeypair::load(&cur).unwrap().public;
         let new_pk = FalconKeypair::load(&new).unwrap().public;
         let vote = Pubkey::new_unique();
-        let (rpc, server, posts) = fake_cluster(vote, &cur_pk, 7).await;
+        let (rpc, server, posts) = fake_cluster(vote, &cur_pk, 7, None).await;
         let args = KeyArgs {
             falcon: cur.clone(),
             vote,
@@ -393,6 +450,86 @@ mod tests {
         };
         let e = set_bls_recovery(&wrong, true).await.unwrap_err();
         assert!(e.to_string().contains("not the key registered"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn reregister_commands_sign_what_the_program_checks() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cur, new) = (dir.path().join("cur.key"), dir.path().join("new.key"));
+        keygen(&cur).unwrap();
+        keygen(&new).unwrap();
+        let cur_pk = FalconKeypair::load(&cur).unwrap().public;
+        let new_pk = FalconKeypair::load(&new).unwrap().public;
+        let new_hash: [u8; 32] = sha2::Sha256::digest(&new_pk).into();
+        let voter_path = dir.path().join("voter.json");
+        let voter = Keypair::new();
+        std::fs::write(
+            &voter_path,
+            serde_json::to_vec(&voter.to_bytes().to_vec()).unwrap(),
+        )
+        .unwrap();
+        let vote = Pubkey::new_unique();
+        let (pid, vb) = (afterglow::ID, vote.to_bytes());
+
+        // Nothing pending: the lost-key path, and nothing to cancel or alarm.
+        let (rpc, server, posts) = fake_cluster(vote, &cur_pk, 7, None).await;
+        let args = KeyArgs {
+            falcon: cur.clone(),
+            vote,
+            server: server.clone(),
+            rpc: rpc.clone(),
+        };
+        let e = cancel_reregister(&args).await.unwrap_err();
+        assert!(
+            e.to_string().contains("no re-registration is pending"),
+            "{e}"
+        );
+        let metrics = crate::run::Metrics::default();
+        crate::run::check_key(&rpc, &vote, &metrics).await;
+        assert_eq!(metrics.pending_reregister.load(Relaxed), 0);
+        request_reregister(&voter_path, &vote, &new, &server, &rpc)
+            .await
+            .unwrap();
+        finish_reregister(&vote, &new, &server).await.unwrap();
+        let got = posts.lock().unwrap().clone();
+        match &got[0].action {
+            KeyAction::RequestReregister(reg) => {
+                assert_eq!((reg.vote, &reg.falcon_pubkey), (vote, &new_pk));
+                let bls = solana_bls_signatures::Keypair::derive_from_signer(&voter, b"alpenglow")
+                    .unwrap();
+                let msg = afterglow::reregister_message(&pid, &vb, &new_hash, 7);
+                assert!(SignatureCompressed(reg.bls_signature)
+                    .verify(&bls.public, &msg)
+                    .is_ok());
+            }
+            a => panic!("{a:?}"),
+        }
+        match &got[1].action {
+            KeyAction::FinishReregister { new_falcon_pubkey } => {
+                assert_eq!(hex::decode(new_falcon_pubkey).unwrap(), new_pk);
+            }
+            a => panic!("{a:?}"),
+        }
+
+        // One pending: the alarm is up, and the current key can refuse it.
+        let (rpc, server, posts) = fake_cluster(vote, &cur_pk, 8, Some(new_hash)).await;
+        crate::run::check_key(&rpc, &vote, &metrics).await;
+        assert_eq!(metrics.pending_reregister.load(Relaxed), 1);
+        cancel_reregister(&KeyArgs {
+            server,
+            rpc,
+            ..args
+        })
+        .await
+        .unwrap();
+        let got = posts.lock().unwrap().clone();
+        match &got[0].action {
+            KeyAction::CancelReregister { signature } => {
+                let msg = afterglow::cancel_message(&pid, &vb, &new_hash, 8);
+                assert!(falcon_verifies(signature, &msg, &cur_pk));
+            }
+            a => panic!("{a:?}"),
+        }
     }
 
     #[test]
@@ -444,7 +581,7 @@ mod tests {
         let k = dir.path().join("k");
         keygen(&k).unwrap();
         let pk = FalconKeypair::load(&k).unwrap().public;
-        let (rpc, server, _) = fake_cluster(Pubkey::new_unique(), &pk, 0).await;
+        let (rpc, server, _) = fake_cluster(Pubkey::new_unique(), &pk, 0, None).await;
         let args = KeyArgs {
             falcon: k,
             vote: Pubkey::new_unique(),

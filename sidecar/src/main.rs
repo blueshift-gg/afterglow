@@ -1,6 +1,7 @@
 //! `afterglow-sidecar`: signs each 64-slot window's finalized checkpoint with
 //! the validator's Falcon-512 key and posts it to the Afterglow server. Also
-//! the one-shot key commands (keygen, register, rotate, BLS recovery).
+//! the one-shot key commands (keygen, register, rotate, BLS recovery,
+//! re-registration).
 
 mod commands;
 mod config;
@@ -22,10 +23,12 @@ use tokio::sync::watch;
 use crate::config::{parse_hash, Config, SourceSpec};
 use crate::poster::Poster;
 use crate::run::{run_loop, serve_http, Metrics};
-use crate::signer::{FalconKeypair, Signer};
+use crate::signer::{FalconKeypair, HighWater, Signer};
 use crate::source::{RpcSource, SocketSource};
 
 const DEFAULT_CONFIG: &str = "/etc/afterglow/sidecar.toml";
+/// How often `run` looks at its own FalconKey (when `rpc` is set).
+const KEY_CHECK_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
 
 #[derive(Parser)]
 #[command(name = "afterglow-sidecar", version, about)]
@@ -78,6 +81,36 @@ enum Cmd {
     DisableBlsRecovery {
         #[command(flatten)]
         key: KeyCmd,
+    },
+    /// Refuse a pending re-registration, signed by the current Falcon key.
+    CancelReregister {
+        #[command(flatten)]
+        key: KeyCmd,
+    },
+    /// Lost Falcon key: ask, with the voter's BLS key, to install a new one
+    /// two epochs from now.
+    RequestReregister {
+        /// Authorized-voter keypair file (JSON).
+        #[arg(long)]
+        voter: PathBuf,
+        #[arg(long)]
+        vote: Pubkey,
+        #[arg(long)]
+        new_falcon: PathBuf,
+        #[arg(long)]
+        server: String,
+        /// JSON-RPC URL, to read the FalconKey counter.
+        #[arg(long)]
+        rpc: String,
+    },
+    /// Install the requested key once the two epochs have passed.
+    FinishReregister {
+        #[arg(long)]
+        vote: Pubkey,
+        #[arg(long)]
+        new_falcon: PathBuf,
+        #[arg(long)]
+        server: String,
     },
 }
 
@@ -138,6 +171,19 @@ async fn main() -> Result<()> {
         Cmd::Rotate { key, new_falcon } => commands::rotate(&key.into(), &new_falcon).await,
         Cmd::EnableBlsRecovery { key } => commands::set_bls_recovery(&key.into(), true).await,
         Cmd::DisableBlsRecovery { key } => commands::set_bls_recovery(&key.into(), false).await,
+        Cmd::CancelReregister { key } => commands::cancel_reregister(&key.into()).await,
+        Cmd::RequestReregister {
+            voter,
+            vote,
+            new_falcon,
+            server,
+            rpc,
+        } => commands::request_reregister(&voter, &vote, &new_falcon, &server, &rpc).await,
+        Cmd::FinishReregister {
+            vote,
+            new_falcon,
+            server,
+        } => commands::finish_reregister(&vote, &new_falcon, &server).await,
     }
 }
 
@@ -170,19 +216,29 @@ async fn run(cfg: Config) -> Result<()> {
         vote,
         genesis,
     };
+    let mut mark = HighWater::load(&cfg.falcon_key)?;
     let metrics = Arc::new(Metrics::default());
     serve_http(cfg.metrics_bind, metrics.clone()).await?;
+    if let Some(rpc) = cfg.rpc.clone() {
+        let metrics = metrics.clone();
+        tokio::spawn(async move {
+            loop {
+                run::check_key(&rpc, &vote, &metrics).await;
+                tokio::time::sleep(KEY_CHECK_EVERY).await;
+            }
+        });
+    }
     let (tip_tx, tip_rx) = watch::channel(0u64);
     let mut poster = Poster::new(&cfg.server, tip_rx, metrics.clone());
     tracing::info!(%vote, server = %cfg.server, source = %redacted_source(&cfg.source), "afterglow-sidecar running");
 
     let result = match (spec, rpc_source) {
-        (_, Some(src)) => run_loop(src, &signer, &mut poster, &tip_tx, &metrics).await,
+        (_, Some(src)) => run_loop(src, &signer, &mut mark, &mut poster, &tip_tx, &metrics).await,
         (SourceSpec::Socket(path), None) => {
             let src = SocketSource::bind(&path)?;
             tracing::info!(path = %path.display(), "waiting for afterglow-plugin");
             tokio::select! {
-                r = run_loop(src, &signer, &mut poster, &tip_tx, &metrics) => r,
+                r = run_loop(src, &signer, &mut mark, &mut poster, &tip_tx, &metrics) => r,
                 _ = tokio::signal::ctrl_c() => Ok(()),
             }
         }

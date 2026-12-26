@@ -82,11 +82,6 @@ impl Poster {
         self
     }
 
-    /// Whether a post task for checkpoint `slot` exists or existed.
-    pub fn is_tracked(&self, slot: u64) -> bool {
-        self.tasks.contains_key(&slot)
-    }
-
     /// Start delivering `p`. Returns `None` (and does nothing) if `p.slot`
     /// already has a task. The handle resolves when delivery ends.
     pub fn post(&mut self, p: AttestationPost) -> Option<&JoinHandle<PostOutcome>> {

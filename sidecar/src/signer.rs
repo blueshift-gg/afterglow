@@ -27,6 +27,57 @@ pub fn public_path(path: &Path) -> PathBuf {
     PathBuf::from(p)
 }
 
+/// The newest slot this key has signed, kept on disk at `<key file>.slot` so
+/// a restart (or a validator that came back on another fork) can never sign
+/// that slot again, or an older one.
+pub struct HighWater {
+    path: PathBuf,
+    slot: Option<u64>,
+}
+
+impl HighWater {
+    pub fn load(key: &Path) -> Result<Self> {
+        let mut path = key.as_os_str().to_owned();
+        path.push(".slot");
+        let path = PathBuf::from(path);
+        let slot = match std::fs::read_to_string(&path) {
+            Ok(s) => Some(
+                s.trim()
+                    .parse()
+                    .with_context(|| format!("{}: not a slot", path.display()))?,
+            ),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+        };
+        Ok(HighWater { path, slot })
+    }
+
+    /// Records `slot` durably and returns true if it is newer than every
+    /// slot signed before; false, with nothing written, if it is not.
+    /// Call it before signing.
+    pub fn advance(&mut self, slot: u64) -> Result<bool> {
+        use std::io::Write;
+        if self.slot.is_some_and(|s| slot <= s) {
+            return Ok(false);
+        }
+        let tmp = self.path.with_extension("slot.tmp");
+        let write = || -> std::io::Result<()> {
+            let mut f = std::fs::File::create(&tmp)?;
+            f.write_all(slot.to_string().as_bytes())?;
+            f.sync_all()?;
+            std::fs::rename(&tmp, &self.path)?;
+            // The rename is durable once the directory is.
+            match self.path.parent().filter(|d| !d.as_os_str().is_empty()) {
+                Some(dir) => std::fs::File::open(dir)?.sync_all(),
+                None => Ok(()),
+            }
+        };
+        write().with_context(|| format!("writing {}", self.path.display()))?;
+        self.slot = Some(slot);
+        Ok(true)
+    }
+}
+
 impl FalconKeypair {
     pub fn generate() -> Self {
         let (pk, sk) = falcon512::keypair();

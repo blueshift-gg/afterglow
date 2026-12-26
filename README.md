@@ -205,7 +205,11 @@ socket paths are limited to about 104 bytes (macOS) or 108 (Linux).
 
 It reads finalized footers, picks each 64-slot window's checkpoint with
 `afterglow_core::CheckpointTracker`, signs the 126-byte attestation with its
-Falcon-512 key once, and POSTs it to `<server>/v1/attestations`. A 2xx or 409
+Falcon-512 key once, and POSTs it to `<server>/v1/attestations`. Before
+signing it writes the slot to `<falcon_key>.slot` (fsynced) and never signs
+that slot, or an older one, again: a restart, or a validator that comes back
+on another fork, cannot make it sign two blocks for one slot. Keep that file
+with the key; if it cannot be written the sidecar stops. A 2xx or 409
 (already stored) counts as accepted. Transport errors, 5xx, 408, 425 and 429
 are retried with backoff until the checkpoint is 640 slots old. Any other 4xx
 is a permanent rejection: it is logged at error level and not retried.
@@ -247,7 +251,22 @@ server (they read the `FalconKey` counter over `--rpc` and refuse to sign if
 afterglow-sidecar rotate --falcon falcon.key --new-falcon new.key --vote <VOTE> --server <URL> --rpc <RPC>
 afterglow-sidecar disable-bls-recovery --falcon falcon.key --vote <VOTE> --server <URL> --rpc <RPC>
 afterglow-sidecar enable-bls-recovery  --falcon falcon.key --vote <VOTE> --server <URL> --rpc <RPC>
+afterglow-sidecar cancel-reregister    --falcon falcon.key --vote <VOTE> --server <URL> --rpc <RPC>
 ```
+
+A lost Falcon key (only while BLS recovery is enabled) is replaced with the
+voter's BLS key, in two steps two epochs apart:
+
+```sh
+afterglow-sidecar request-reregister --voter voter.json --vote <VOTE> --new-falcon new.key --server <URL> --rpc <RPC>
+afterglow-sidecar finish-reregister  --vote <VOTE> --new-falcon new.key --server <URL>
+```
+
+With `rpc` set in its config, `run` reads its own `FalconKey` once a minute
+and, while a re-registration is pending, logs an error and sets
+`afterglow_sidecar_pending_reregister` to 1. Alert on it: unless you
+requested it, someone holds your BLS key, and `disable-bls-recovery` refuses
+them for good.
 
 **BLS recovery advice.** Registration starts with BLS recovery enabled, so a
 lost Falcon key can be replaced through the vote account's BLS key (with the
@@ -264,7 +283,7 @@ server = "https://afterglow.example.com"
 vote = "<vote account>"
 falcon_key = "/etc/afterglow/falcon.key"       # public key at falcon.key.pub
 source = "socket:/run/afterglow/footers.sock"  # same path as the plugin's `socket`
-genesis_hash = "<base58>"                      # or `rpc = "<url>"` to fetch it
+genesis_hash = "<base58>"                      # or `rpc = "<url>"` to fetch it; `rpc` also turns on the FalconKey check
 metrics_bind = "127.0.0.1:9464"                # /health and /metrics (this default)
 ```
 
@@ -284,7 +303,7 @@ today; whether to add RPC or Geyser-stream sources is pending a decision.
 
 Metrics (`afterglow_sidecar_*`): `footers_seen`, `windows_signed`, `posts_ok`,
 `posts_failed` (each failed attempt), `posts_rejected`, `posts_expired`,
-`windows_skipped`, `last_footer_slot`. `/health` returns 503 if no footer
+`windows_skipped`, `last_footer_slot`, `pending_reregister`. `/health` returns 503 if no footer
 arrived in 30 s.
 
 ## Server guide
