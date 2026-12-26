@@ -5,13 +5,24 @@
 //! cargo run --release -p afterglow-client --example e2e -- local \
 //!     --rpc http://127.0.0.1:18899 --ledger <test-ledger> --dir <scratch>
 //!
+//! # Vote accounts and stake only, for scripts/e2e-local.sh (sidecars,
+//! # server and crank do the rest):
+//! cargo run --release -p afterglow-client --example e2e -- local-setup \
+//!     --rpc http://127.0.0.1:18899 --ledger <test-ledger> --dir <scratch>
+//!
+//! # Every transaction an address sent, with instruction, size and CU:
+//! cargo run --release -p afterglow-client --example e2e -- report \
+//!     --rpc <url> --payer-pubkey <address> --dir <scratch>
+//!
 //! # Devnet registration (program already deployed):
 //! cargo run --release -p afterglow-client --example e2e -- devnet \
-//!     --rpc https://api.devnet.solana.com --dir <scratch> [--payer ~/.config/solana/id.json]
+//!     --rpc https://api.devnet.solana.com --dir <scratch> [--payer ~/.config/solana/id.json] \
+//!     [--create-only]   # vote account only, to register through the server
 //! ```
 //!
 //! `local` creates 4 vote accounts with BLS keys (vote program
-//! `InitializeAccountV2`, proof of possession), delegates stake to them,
+//! `InitializeAccountV2`, proof of possession, each with its own node
+//! identity and 100 SOL for Alpenglow's admission ticket), delegates stake to them,
 //! registers them and the test validator's own vote account, cranks the
 //! epoch-stakes program (deployed on the validator at its live address) with
 //! `epoch-stakes-crank`, opens a quorum on an Afterglow message against
@@ -61,6 +72,11 @@ const LAMPORTS_PER_SOL: u64 = 1_000_000_000;
 /// Loaded-accounts-data limit for the setup transactions (builtins only).
 const SETUP_LOADED_DATA: u32 = 256 * 1024;
 const SETUP_CU: u32 = 200_000;
+/// Stake delegated to each new local vote account.
+const STAKE_SOL: u64 = 75_000;
+/// Lamports kept in each new local vote account, for Alpenglow's validator
+/// admission ticket.
+const VOTE_FUNDING_SOL: u64 = 100;
 
 // ---------------------------------------------------------------- RPC
 
@@ -384,6 +400,20 @@ fn create_vote_ixs(
     Ok(ixs)
 }
 
+/// System program `Transfer`.
+fn system_transfer(from: &Pubkey, to: &Pubkey, lamports: u64) -> Instruction {
+    let mut data = 2u32.to_le_bytes().to_vec();
+    data.extend_from_slice(&lamports.to_le_bytes());
+    Instruction {
+        program_id: Pubkey::default(),
+        accounts: vec![
+            solana_instruction::AccountMeta::new(*from, true),
+            solana_instruction::AccountMeta::new(*to, false),
+        ],
+        data,
+    }
+}
+
 /// Whether a feature account is activated.
 fn feature_active(rpc: &Rpc, feature: &str) -> Res<bool> {
     // Feature account data: Option<u64> activation slot.
@@ -464,8 +494,15 @@ struct Validator {
     falcon_sk: falcon512::SecretKey,
 }
 
-fn local(rpc: &Rpc, ledger: &Path, dir: &Path, epoch_stakes_bin: &Path) -> Res<()> {
-    let mut log = Vec::new();
+/// Checks the features the local run needs, funds the payer and creates the
+/// four staked BLS vote accounts (`val0..val3`, reused on a re-run). Returns
+/// the payer and the validators, the test validator's own vote account last.
+fn local_validators(
+    rpc: &Rpc,
+    ledger: &Path,
+    dir: &Path,
+    log: &mut Vec<TxRecord>,
+) -> Res<(Keypair, Vec<Validator>)> {
     for (feature, name) in [
         (
             "txv1aq4pp281K9um3tnPgkfX8UqtFT6wcVW3hNezGLL",
@@ -501,7 +538,6 @@ fn local(rpc: &Rpc, ledger: &Path, dir: &Path, epoch_stakes_bin: &Path) -> Res<(
     println!("feature Vote Account Initialize V2 (SIMD-0464): active");
 
     let payer = keypair_in(dir, "local-payer")?;
-    let identity = read_keypair(&ledger.join("validator-keypair.json"))?;
     let bootstrap_voter = read_keypair(&ledger.join("vote-account-keypair.json"))?;
     println!("payer {}", payer.pubkey());
     if rpc.balance(&payer.pubkey())? < 300_000 * LAMPORTS_PER_SOL {
@@ -526,33 +562,47 @@ fn local(rpc: &Rpc, ledger: &Path, dir: &Path, epoch_stakes_bin: &Path) -> Res<(
         return Err("bootstrap vote account BLS key is not derived from its voter".into());
     }
 
-    // Four new vote accounts with BLS keys. Their node identity is the
-    // running validator so their leader slots are produced.
-    const STAKE_SOL: u64 = 75_000;
+    // Four new vote accounts with BLS keys, each with its own node identity:
+    // Alpenglow drops vote accounts that share a node identity (or a BLS key)
+    // from an epoch's ranked BLS set, and agave 4.4.1 panics if that leaves
+    // it empty ("total stakes should not be 0"). They never vote or lead.
     let mut vals = Vec::new();
     for i in 0..4 {
         let name = format!("val{i}");
         let voter = keypair_in(dir, &format!("local-{name}-voter"))?;
         let vote_kp = keypair_in(dir, &format!("local-{name}-vote"))?;
         let stake_kp = keypair_in(dir, &format!("local-{name}-stake"))?;
+        let node = keypair_in(dir, &format!("local-{name}-node"))?;
         let vote = vote_kp.pubkey();
         if rpc.account(&vote)?.is_none() {
             let ixs = create_vote_ixs(
                 rpc,
                 &payer.pubkey(),
                 &vote,
-                &identity.pubkey(),
+                &node.pubkey(),
                 &voter,
                 true,
             )?;
             let raw = build_v1_multi(
-                &[&payer, &vote_kp, &identity],
+                &[&payer, &vote_kp, &node],
                 &ixs,
                 rpc.blockhash()?,
                 SETUP_CU,
                 SETUP_LOADED_DATA,
             )?;
-            rpc.send(&format!("create vote {name} {vote}"), &raw, &mut log)?;
+            rpc.send(&format!("create vote {name} {vote}"), &raw, log)?;
+        }
+        // Under Alpenglow a vote account that cannot pay the validator
+        // admission ticket (SIMD-0357) is left out of the epoch's stake set.
+        let balance = rpc.balance(&vote)?;
+        if balance < VOTE_FUNDING_SOL * LAMPORTS_PER_SOL {
+            let ix = system_transfer(
+                &payer.pubkey(),
+                &vote,
+                VOTE_FUNDING_SOL * LAMPORTS_PER_SOL - balance,
+            );
+            let raw = build_v1_multi(&[&payer], &[ix], rpc.blockhash()?, SETUP_CU, SETUP_LOADED_DATA)?;
+            rpc.send(&format!("fund vote {name} to {VOTE_FUNDING_SOL} SOL"), &raw, log)?;
         }
         if rpc.account(&stake_kp.pubkey())?.is_none() {
             let ixs = stake_ix::create_account_and_delegate_stake(
@@ -570,7 +620,7 @@ fn local(rpc: &Rpc, ledger: &Path, dir: &Path, epoch_stakes_bin: &Path) -> Res<(
                 SETUP_CU,
                 SETUP_LOADED_DATA,
             )?;
-            rpc.send(&format!("stake {name} {STAKE_SOL} SOL"), &raw, &mut log)?;
+            rpc.send(&format!("stake {name} {STAKE_SOL} SOL"), &raw, log)?;
         }
         let (falcon_pk, falcon_sk) = falcon_in(dir, &format!("local-{name}"))?;
         vals.push(Validator {
@@ -589,6 +639,154 @@ fn local(rpc: &Rpc, ledger: &Path, dir: &Path, epoch_stakes_bin: &Path) -> Res<(
         falcon_pk,
         falcon_sk,
     });
+    Ok((payer, vals))
+}
+
+/// Waits until the four new vote accounts' stake is fully active, then one
+/// more epoch so the epoch's stakes include it.
+fn wait_stake_active(rpc: &Rpc, vals: &[Validator]) -> Res<()> {
+    let ours: Vec<String> = vals[..4].iter().map(|v| v.vote.to_string()).collect();
+    // Delegated stake is the stake account balance minus its rent reserve.
+    let target = 4 * (STAKE_SOL * LAMPORTS_PER_SOL - rpc.rent(StakeStateV2::size_of())?);
+    let active_epoch = loop {
+        let va = rpc.call("getVoteAccounts", json!([{"commitment": "confirmed"}]))?;
+        let mut active = 0u64;
+        for group in ["current", "delinquent"] {
+            for a in va[group].as_array().into_iter().flatten() {
+                if ours.iter().any(|o| a["votePubkey"].as_str() == Some(o)) {
+                    active += a["activatedStake"].as_u64().unwrap_or(0);
+                }
+            }
+        }
+        let epoch = rpc.epoch_info()?["epoch"].as_u64().ok_or("epoch")?;
+        println!(
+            "epoch {epoch}: new stake active {} / {} SOL",
+            active / LAMPORTS_PER_SOL,
+            target / LAMPORTS_PER_SOL
+        );
+        if active >= target {
+            break epoch;
+        }
+        std::thread::sleep(Duration::from_secs(5));
+    };
+    while rpc.epoch_info()?["epoch"].as_u64().ok_or("epoch")? <= active_epoch {
+        std::thread::sleep(Duration::from_secs(2));
+    }
+    Ok(())
+}
+
+/// `local-setup`: the vote accounts and stake only. Registration, the quorum
+/// and the epoch-stakes crank are left to the sidecars, the server and the
+/// crank (scripts/e2e-local.sh). Writes `dir/local-votes.txt`: one
+/// `name vote voter-keypair-file` line per validator.
+fn local_setup(rpc: &Rpc, ledger: &Path, dir: &Path) -> Res<()> {
+    let mut log = Vec::new();
+    let alpenglow = feature_active(rpc, ALPENGLOW_FEATURE)?;
+    println!(
+        "feature Alpenglow (SIMD-0326): {}",
+        if alpenglow { "active" } else { "INACTIVE (no block footers)" }
+    );
+    let (_payer, vals) = local_validators(rpc, ledger, dir, &mut log)?;
+    let mut lines = String::new();
+    for v in &vals {
+        let voter_file = if v.name == "bootstrap" {
+            ledger.join("vote-account-keypair.json")
+        } else {
+            dir.join(format!("local-{}-voter.json", v.name))
+        };
+        lines += &format!("{} {} {}\n", v.name, v.vote, voter_file.display());
+    }
+    std::fs::write(dir.join("local-votes.txt"), lines)?;
+    wait_stake_active(rpc, &vals)?;
+    summary(&log);
+    Ok(())
+}
+
+const ALPENGLOW_FEATURE: &str = "A1pengvuM6JEcyNuTnMqepBKhwHE3N6PmUrdATGawhJS";
+
+/// `report`: every transaction `payer` sent (newest last), with the Afterglow
+/// instruction it carried, its wire size and consumed CU.
+fn report(rpc: &Rpc, payer: &Pubkey) -> Res<()> {
+    let mut sigs = Vec::new();
+    let mut before: Option<String> = None;
+    loop {
+        let mut cfg = json!({"limit": 1000, "commitment": "confirmed"});
+        if let Some(b) = &before {
+            cfg["before"] = json!(b);
+        }
+        let page = rpc.call("getSignaturesForAddress", json!([payer.to_string(), cfg]))?;
+        let page = page.as_array().cloned().unwrap_or_default();
+        if page.is_empty() {
+            break;
+        }
+        before = page.last().and_then(|x| x["signature"].as_str()).map(String::from);
+        sigs.extend(page);
+    }
+    sigs.reverse();
+    println!("| Slot | Instruction | Size (B) | CU | Err | Signature |\n|---|---|---|---|---|---|");
+    for s in &sigs {
+        let sig = s["signature"].as_str().unwrap_or_default();
+        let t = rpc.call(
+            "getTransaction",
+            json!([sig, {"encoding": "json", "commitment": "confirmed",
+                         "maxSupportedTransactionVersion": 1}]),
+        )?;
+        let raw = rpc.call(
+            "getTransaction",
+            json!([sig, {"encoding": "base64", "commitment": "confirmed",
+                         "maxSupportedTransactionVersion": 1}]),
+        )?;
+        let size = B64
+            .decode(raw["transaction"][0].as_str().unwrap_or_default())
+            .map(|b| b.len())
+            .unwrap_or(0);
+        let keys = &t["transaction"]["message"]["accountKeys"];
+        let mut names = Vec::new();
+        for i in t["transaction"]["message"]["instructions"].as_array().into_iter().flatten() {
+            let prog = keys[i["programIdIndex"].as_u64().unwrap_or(0) as usize]
+                .as_str()
+                .unwrap_or_default();
+            if prog != ix::PROGRAM_ID.to_string() {
+                continue;
+            }
+            let data = bs58::decode(i["data"].as_str().unwrap_or_default())
+                .into_vec()
+                .unwrap_or_default();
+            let name = match data.first() {
+                Some(0) => "register".to_string(),
+                Some(1) => "rotate".into(),
+                Some(2) => "request_reregister".into(),
+                Some(3) => "cancel_reregister".into(),
+                Some(4) => "finish_reregister".into(),
+                Some(5) => "set_bls_recovery".into(),
+                Some(6) => "open".into(),
+                // verify: tag, then 668-byte (rank u16, signature) items.
+                Some(7) => format!("verify ({} sigs)", (data.len() - 1) / (2 + FALCON_SIG_LEN)),
+                Some(8) => "close".into(),
+                Some(9) => "init_latest".into(),
+                _ => "?".into(),
+            };
+            names.push(name);
+        }
+        if names.is_empty() {
+            names.push("(other)".into());
+        }
+        println!(
+            "| {} | {} | {} | {} | {} | `{}` |",
+            s["slot"],
+            names.join(" + "),
+            size,
+            t["meta"]["computeUnitsConsumed"],
+            if t["meta"]["err"].is_null() { "".into() } else { t["meta"]["err"].to_string() },
+            sig
+        );
+    }
+    Ok(())
+}
+
+fn local(rpc: &Rpc, ledger: &Path, dir: &Path, epoch_stakes_bin: &Path) -> Res<()> {
+    let mut log = Vec::new();
+    let (payer, vals) = local_validators(rpc, ledger, dir, &mut log)?;
 
     // Register everyone (TXv1, BLS-authorized) while stake warms up.
     for v in &vals {
@@ -617,35 +815,7 @@ fn local(rpc: &Rpc, ledger: &Path, dir: &Path, epoch_stakes_bin: &Path) -> Res<(
         rpc.send("init_latest", &raw, &mut log)?;
     }
 
-    // Wait until the new stake is fully active, then one more epoch so the
-    // epoch's stakes include it.
-    let ours: Vec<String> = vals[..4].iter().map(|v| v.vote.to_string()).collect();
-    // Delegated stake is the stake account balance minus its rent reserve.
-    let target = 4 * (STAKE_SOL * LAMPORTS_PER_SOL - rpc.rent(StakeStateV2::size_of())?);
-    let active_epoch = loop {
-        let va = rpc.call("getVoteAccounts", json!([{"commitment": "confirmed"}]))?;
-        let mut active = 0u64;
-        for group in ["current", "delinquent"] {
-            for a in va[group].as_array().into_iter().flatten() {
-                if ours.iter().any(|o| a["votePubkey"].as_str() == Some(o)) {
-                    active += a["activatedStake"].as_u64().unwrap_or(0);
-                }
-            }
-        }
-        let epoch = rpc.epoch_info()?["epoch"].as_u64().ok_or("epoch")?;
-        println!(
-            "epoch {epoch}: new stake active {} / {} SOL",
-            active / LAMPORTS_PER_SOL,
-            target / LAMPORTS_PER_SOL
-        );
-        if active >= target {
-            break epoch;
-        }
-        std::thread::sleep(Duration::from_secs(5));
-    };
-    while rpc.epoch_info()?["epoch"].as_u64().ok_or("epoch")? <= active_epoch {
-        std::thread::sleep(Duration::from_secs(2));
-    }
+    wait_stake_active(rpc, &vals)?;
 
     // Bring the epoch-stakes program's `current` up to this epoch.
     let epoch_before = rpc.epoch_info()?["epoch"].as_u64().ok_or("epoch")?;
@@ -822,7 +992,7 @@ fn local(rpc: &Rpc, ledger: &Path, dir: &Path, epoch_stakes_bin: &Path) -> Res<(
 
 // ---------------------------------------------------------------- devnet
 
-fn devnet(rpc: &Rpc, payer_path: &Path, dir: &Path) -> Res<()> {
+fn devnet(rpc: &Rpc, payer_path: &Path, dir: &Path, create_only: bool) -> Res<()> {
     let mut log = Vec::new();
     let payer = read_keypair(payer_path)?;
     let start_balance = rpc.balance(&payer.pubkey())?;
@@ -882,10 +1052,14 @@ fn devnet(rpc: &Rpc, payer_path: &Path, dir: &Path) -> Res<()> {
     println!("  vote account is VoteStateV4 with the voter's BLS key");
 
     let (falcon_pk, _sk) = falcon_in(dir, "devnet")?;
-    if rpc.account(&ix::falcon_key_address(&vote))?.is_none() {
+    if create_only {
+        println!("  --create-only: not registering");
+    } else if rpc.account(&ix::falcon_key_address(&vote))?.is_none() {
         register(rpc, &payer, &voter, &vote, &falcon_pk, "register", &mut log)?;
     }
-    check_falcon_key(rpc, &vote, &falcon_pk)?;
+    if !create_only {
+        check_falcon_key(rpc, &vote, &falcon_pk)?;
+    }
 
     let end_balance = rpc.balance(&payer.pubkey())?;
     println!(
@@ -930,16 +1104,30 @@ fn main() -> Res<()> {
                 });
             local(&rpc, &ledger, &dir, &bin)
         }
+        "local-setup" => {
+            let rpc = Rpc::new(&opt("--rpc").unwrap_or("http://127.0.0.1:18899".into()));
+            let ledger =
+                PathBuf::from(opt("--ledger").ok_or("--ledger <test-ledger> is required")?);
+            local_setup(&rpc, &ledger, &dir)
+        }
+        "report" => {
+            let rpc = Rpc::new(&opt("--rpc").unwrap_or("http://127.0.0.1:18899".into()));
+            let payer: Pubkey = opt("--payer-pubkey")
+                .ok_or("--payer-pubkey <address> is required")?
+                .parse()?;
+            report(&rpc, &payer)
+        }
         "devnet" => {
             let rpc = Rpc::new(&opt("--rpc").unwrap_or("https://api.devnet.solana.com".into()));
             let payer = opt("--payer")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| Path::new(&home).join(".config/solana/id.json"));
-            devnet(&rpc, &payer, &dir)
+            devnet(&rpc, &payer, &dir, args.iter().any(|a| a == "--create-only"))
         }
         _ => Err(
-            "usage: e2e <local|devnet> --dir <dir> [--rpc <url>] [--ledger <dir>] \
-                  [--epoch-stakes-bin <path>] [--payer <keypair>]"
+            "usage: e2e <local|local-setup|report|devnet> --dir <dir> [--rpc <url>] \
+                  [--ledger <dir>] [--epoch-stakes-bin <path>] [--payer <keypair>] \
+                  [--payer-pubkey <address>] [--create-only]"
                 .into(),
         ),
     }

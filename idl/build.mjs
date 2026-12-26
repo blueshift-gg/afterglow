@@ -52,6 +52,11 @@ const FALCON_PK_LEN = 897;
 const FALCON_SIG_LEN = 666;
 const BLS_SIG_LEN = 96;
 const HINTS_LEN = 576;
+// RFC 9380 hash-to-G2 hints: y0 || inv_sswu0 || y1 || inv_sswu1 || slope || inv_iso,
+// each Fp2 as c0 || c1, every Fp as its 48-byte big-endian Montgomery-form representative.
+const HINTS_DOC =
+  'Hash-to-G2 hints, 576 bytes: y0 || inv_sswu0 || y1 || inv_sswu1 || slope || inv_iso; ' +
+  'each Fp2 is c0 || c1 and each Fp is its 48-byte big-endian Montgomery-form representative.';
 
 const u8 = numberTypeNode('u8');
 const u16 = numberTypeNode('u16');
@@ -189,7 +194,7 @@ const instructions = [
   ], [
     bytesArg('falconPubkey', FALCON_PK_LEN, 'Raw Falcon-512 public key.'),
     bytesArg('blsSignature', BLS_SIG_LEN, 'Compressed G2 signature.'),
-    bytesArg('hints', HINTS_LEN, 'Hash-to-G2 hints.'),
+    bytesArg('hints', HINTS_LEN, HINTS_DOC),
   ]),
   ix('rotate', 1, [
     'Replace the Falcon key immediately. Signed by the current Falcon key over',
@@ -207,7 +212,7 @@ const instructions = [
   ], [
     bytesArg('newKeyHash', 32, 'sha256 of the new raw Falcon public key.'),
     bytesArg('blsSignature', BLS_SIG_LEN),
-    bytesArg('hints', HINTS_LEN),
+    bytesArg('hints', HINTS_LEN, HINTS_DOC),
   ]),
   ix('cancelReregister', 3, [
     'Clear a pending re-registration. Signed by the current Falcon key over',

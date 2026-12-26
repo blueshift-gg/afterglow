@@ -9,8 +9,13 @@ stake-weighted Falcon-512 quorums over 64-slot checkpoints, with Falcon keys
 authorized by each vote account's Alpenglow BLS key. **Geyser plugin**
 (`plugin/`): runs in the validator and forwards finalized block footers to the
 sidecar. **Validator sidecar** (`sidecar/`): signs each window's checkpoint
-with the validator's Falcon key and posts it to the server. **Server**:
-aggregates signatures and serves quorum status (planned).
+with the validator's Falcon key and posts it to the server. **Server**
+(`server/`): collects the signatures, finalizes each checkpoint onchain once
+60% of stake has signed, and submits registrations and key actions for
+validators.
+
+Validators: see the [operator guide](#operator-guide-plugin-and-sidecar).
+Running the server: see the [server guide](#server-guide).
 
 Program id: `9N2YhE1G6m2ZVUj7VTeG1NTEsnQZdgq1zp2pa72xggRc`
 
@@ -82,8 +87,9 @@ signing some quorums), it can call `set_bls_recovery(false)`, signed by its
 Falcon key. From then on only `rotate` changes the key; a lost Falcon key is
 unrecoverable. BLS can never set this flag.
 
-Measured (Mollusk): `register` about 1.0-1.09M CU (1,852 B transaction),
-`rotate` about 231k CU, `request_reregister` about 1.04M CU.
+Measured: `register` about 275k-302k CU (1,852 B transaction; live, see
+[Live runs](#live-runs)), `rotate` about 231k CU (Mollusk).
+`request_reregister` runs the same BLS check as `register`.
 
 ## Quorum lifecycle
 
@@ -112,16 +118,77 @@ check and does not enforce the 64-slot cadence.
 Several quorums can exist for one slot (different messages). With a 60%
 threshold two can both finalize only if more than 20% of stake equivocated.
 
-Cost: a verify transaction carries 5 signatures, about 878k-917k CU and 3,787 B
-(TXv1, no lookup tables). On mainnet (690 validators) 58 signers reach 60%, so
-a quorum is 12 verify transactions, about 10.7M CU, plus about 0.003 SOL rent
-until the next quorum supersedes it. At one checkpoint per 64 slots that is
-about 170k CU per block on average.
+Cost: a verify transaction carries 5 signatures, about 878k-918k CU and 3,787 B
+(TXv1, no lookup tables); one signature is about 175k-185k CU and 983 B. On
+mainnet (690 validators) 58 signers reach 60%, so a quorum is about 12 verify
+transactions (plus `open`, 409 B, 3.5k CU), about 10.7M CU, plus about 0.003
+SOL rent until the next quorum supersedes it and the server closes it. At one
+checkpoint per 64 slots that is about 170k CU per block on average.
 
-## Sidecar (`sidecar/`, `afterglow-sidecar`)
+**Epoch-boundary gap.** A checkpoint in epoch E can only finalize once the
+epoch-stakes `current` account holds E (`open` checks the slot's epoch;
+`previous` holds E-1). The production crank runs every 30 minutes, so up to
+about 30 minutes of checkpoints at the start of each epoch (about every 2
+days) expire unfinalized: the server answers 503 `NoStakeSet` and counts
+`afterglow_server_epochs_without_stake_set_total`, the sidecars retry until
+the checkpoint is 640 slots old. Accepted for now; an epoch-boundary crank
+would close the gap.
 
-Each validator runs it next to the geyser plugin. It reads finalized footers,
-picks each 64-slot window's checkpoint with
+## Operator guide: plugin and sidecar
+
+A validator runs two things: the geyser plugin inside the validator, and the
+sidecar next to it. The plugin holds no keys and does no network I/O; the
+sidecar holds the Falcon key and talks to the server.
+
+### Geyser plugin (`plugin/`, `libafterglow_plugin`)
+
+It pairs each rooted (finalized) bank with its block footer and writes one
+89-byte frame per finalized block, in slot order, to the sidecar's Unix
+socket: `slot ‖ parent_slot ‖ bank_hash ‖ has_cert ‖ cert_slot ‖
+cert_block_id`. Callbacks never block the validator: events go onto bounded
+queues and are dropped (and counted) when full. While the sidecar is away,
+up to `max_queue` frames wait and are delivered oldest first when it
+reconnects.
+
+**Build it against your validator's geyser interface.** A geyser plugin is a
+Rust `cdylib` loaded into the validator process; its
+`agave-geyser-plugin-interface` version must be the one your Agave release
+uses, or the validator crashes at startup (a mismatched vtable; seen live as
+a SIGBUS in `GeyserPluginService::new`). The pin in `plugin/Cargo.toml`
+is `=8.0.0` (Agave 5.0 betas). For other releases change the pin and
+rebuild:
+
+| Agave | `agave-geyser-plugin-interface` |
+|---|---|
+| 4.4.x (solana-cli 4.4.1 test validator) | `=5.0.0` |
+| 4.5.x | `=6.0.0` |
+| 5.0.0-alpha / beta | `=8.0.0` (current pin) |
+
+```sh
+cargo build --release -p afterglow-plugin   # target/release/libafterglow_plugin.so (.dylib on macOS)
+```
+
+Config (JSON), passed with `--geyser-plugin-config <file>`:
+
+```json
+{ "libpath": "/opt/afterglow/libafterglow_plugin.so",
+  "name": "afterglow",
+  "socket": "/run/afterglow/footers.sock",
+  "max_queue": 4096 }
+```
+
+`socket` defaults to `/run/afterglow/footers.sock` and `max_queue` to 4096.
+`name` is read by Agave's plugin host and must be unique if you load the
+plugin more than once (one instance per socket). Agave delivers root
+notifications to geyser plugins only when the validator runs with
+`--rpc-port`; without them no footer is ever final, and the plugin logs a
+warning after 60 s of footers without roots. Block footers exist only under
+Alpenglow (on a test validator: `solana-test-validator --alpenglow`). Unix
+socket paths are limited to about 104 bytes (macOS) or 108 (Linux).
+
+### Sidecar (`sidecar/`, `afterglow-sidecar`)
+
+It reads finalized footers, picks each 64-slot window's checkpoint with
 `afterglow_core::CheckpointTracker`, signs the 126-byte attestation with its
 Falcon-512 key once, and POSTs it to `<server>/v1/attestations`. A 2xx or 409
 (already stored) counts as accepted. Transport errors, 5xx, 408, 425 and 429
@@ -129,28 +196,57 @@ are retried with backoff until the checkpoint is 640 slots old. Any other 4xx
 is a permanent rejection: it is logged at error level and not retried.
 
 ```sh
-afterglow-sidecar keygen --out falcon.key        # secret falcon.key, public falcon.key.pub (raw PQClean bytes)
-afterglow-sidecar register --voter voter.json --vote <VOTE> --falcon falcon.key (--server <URL> | --out reg.json)
-afterglow-sidecar disable-bls-recovery --falcon falcon.key --vote <VOTE> --server <URL> --rpc <RPC>
-afterglow-sidecar enable-bls-recovery  --falcon falcon.key --vote <VOTE> --server <URL> --rpc <RPC>
-afterglow-sidecar rotate --falcon falcon.key --new-falcon new.key --vote <VOTE> --server <URL> --rpc <RPC>
-afterglow-sidecar run --config /etc/afterglow/sidecar.toml   # default command
+cargo build --release -p afterglow-sidecar
 ```
 
-`register` signs with the BLS key derived from the authorized voter
-(`derive_from_signer(voter, b"alpenglow")`). The key commands read the
-`FalconKey` counter over RPC and refuse to sign if `--falcon` is not the
-registered key.
+Getting started:
+
+```sh
+# 1. A Falcon-512 key: secret at falcon.key, public at falcon.key.pub (raw PQClean bytes).
+afterglow-sidecar keygen --out /etc/afterglow/falcon.key
+
+# 2. Register it, authorized by the vote account's Alpenglow BLS key (derived from the
+#    authorized voter keypair). The server submits and pays for the transaction.
+afterglow-sidecar register --voter voter.json --vote <VOTE> \
+  --falcon /etc/afterglow/falcon.key --server <URL>
+#    Or sign offline and let anyone submit the JSON to POST /v1/registrations:
+afterglow-sidecar register --voter voter.json --vote <VOTE> --falcon falcon.key --out reg.json
+
+# 3. Run it (default command; default config /etc/afterglow/sidecar.toml).
+afterglow-sidecar run --config /etc/afterglow/sidecar.toml
+```
+
+The server only registers votes in the current epoch's stake set (404
+`NotStaked` otherwise) and at most one registration or key action per vote
+per epoch (429 `EpochLimit`).
+
+Key commands, all signed by the current Falcon key and submitted through the
+server (they read the `FalconKey` counter over `--rpc` and refuse to sign if
+`--falcon` is not the registered key):
+
+```sh
+afterglow-sidecar rotate --falcon falcon.key --new-falcon new.key --vote <VOTE> --server <URL> --rpc <RPC>
+afterglow-sidecar disable-bls-recovery --falcon falcon.key --vote <VOTE> --server <URL> --rpc <RPC>
+afterglow-sidecar enable-bls-recovery  --falcon falcon.key --vote <VOTE> --server <URL> --rpc <RPC>
+```
+
+**BLS recovery advice.** Registration starts with BLS recovery enabled, so a
+lost Falcon key can be replaced through the vote account's BLS key (with the
+two-epoch delay above). Disable it only after you have seen your Falcon key
+work: the sidecar's `afterglow_sidecar_posts_ok` rising, and your rank set in
+finalized quorums (`Quorum::has_signed`). Once disabled, only `rotate` (signed
+by the current Falcon key) changes the key, and a lost Falcon key is
+unrecoverable. Back up `falcon.key` before you disable it.
 
 Config (TOML):
 
 ```toml
 server = "https://afterglow.example.com"
 vote = "<vote account>"
-falcon_key = "/etc/afterglow/falcon.key"
+falcon_key = "/etc/afterglow/falcon.key"       # public key at falcon.key.pub
 source = "socket:/run/afterglow/footers.sock"  # same path as the plugin's `socket`
 genesis_hash = "<base58>"                      # or `rpc = "<url>"` to fetch it
-metrics_bind = "127.0.0.1:9464"                # /health and /metrics
+metrics_bind = "127.0.0.1:9464"                # /health and /metrics (this default)
 ```
 
 Footer sources: `socket:<path>` reads the plugin's 89-byte frames. A partial
@@ -158,14 +254,76 @@ frame at disconnect is discarded. The socket is created with mode 0600 and
 accepts one connection at a time; a second connection is closed while the
 first is live. Run the sidecar and the validator as the same user and keep the
 socket directory owned by that user: any process that can connect could feed
-fabricated footers. `rpc:<url>` exits at startup because Agave
-JSON-RPC does not expose a block's bank hash or block-final certificate
-(`getBlock` has only `parentSlot`). There is no Geyser-stream source because
-no stream exposing footers is available.
+fabricated footers.
+
+**No RPC footer source.** `rpc:<url>` exits at startup: Agave JSON-RPC does
+not expose a block's bank hash or block-final certificate (`getBlock`
+returns only `blockHeight`, `blockTime`, `blockhash`, `parentSlot` and
+`previousBlockhash`; checked live on devnet, Agave 4.5.0, 2026-12-27). There is no Geyser-stream source because no stream exposing
+footers is available. The plugin is the only way to get footers.
 
 Metrics (`afterglow_sidecar_*`): `footers_seen`, `windows_signed`, `posts_ok`,
-`posts_failed` (each failed attempt), `posts_rejected`, `posts_expired`, `windows_skipped`,
-`last_footer_slot`. `/health` returns 503 if no footer arrived in 30 s.
+`posts_failed` (each failed attempt), `posts_rejected`, `posts_expired`,
+`windows_skipped`, `last_footer_slot`. `/health` returns 503 if no footer
+arrived in 30 s.
+
+## Server guide
+
+`afterglow-server` collects the sidecars' attestations, checks each against
+the signer's registered Falcon key and the epoch's stake set, keeps
+candidates for 640 slots and, with a payer configured, finalizes them
+onchain: `open`, then `verify` batches of up to five signatures, highest
+stake first, for the newest candidate holding 60% of stake. It closes the
+quorums it opened once a newer one is `Latest` (rent back to the payer), and
+submits registrations and key actions for validators after checking
+everything the program would check. State is in memory: a restart loses
+pending candidates (sidecars keep retrying), and quorums the payer opened are
+found again onchain.
+
+```sh
+cargo build --release -p afterglow-server
+afterglow-server --config /etc/afterglow/server.toml   # this default path
+```
+
+Config (TOML):
+
+```toml
+rpc = "https://<rpc>"                    # may carry an API key; never logged
+bind = "0.0.0.0:8080"                    # this default
+genesis_hash = "<base58>"                # optional; startup fails if RPC disagrees
+payer = "/etc/afterglow/payer.json"      # optional; without it the server only ingests
+priority_fee = 0                         # total lamports per transaction
+ip_rate = [50, 200]                      # attestation posts per client IP: per second, burst
+vote_fetch_rate = [1, 5]                 # FalconKey fetches per vote
+refetch_rate = [100, 200]                # FalconKey fetches in total
+paid_ip_rate = [1, 5]                    # registrations / key actions per client IP
+paid_rate = [1, 10]                      # registrations / key actions in total
+```
+
+Endpoints (errors are `{"code": "<Code>", "message": "..."}`):
+
+| Endpoint | Answers |
+|---|---|
+| `POST /v1/attestations` `{vote, slot, message, signature}` (hex) | 202 `{signed_stake, total_stake}` stored; 409 already stored; 400 malformed or slot mismatch; 422 wrong cluster, more than 640 slots from the tip, not newer than `Latest`, bad signature, or a third candidate in one window; 404 vote not in the epoch's stake set or not registered; 503 no stake set for the epoch yet, RPC down or key changed mid-check (retry); 429 rate limited |
+| `POST /v1/registrations` (`SignedRegistration`, from `register --out`) | 202 `{signature, confirmed}`; 400 malformed; 404 not in the current stake set; 409 already registered; 422 the program would reject it (bad signature or hints, bad key, no BLS key) or did; 429 rate limited or already one this epoch; 503 RPC down, no stake set, or no payer |
+| `POST /v1/key-actions` `{vote, action}` (rotate, set/clear BLS recovery, request/cancel/finish re-registration) | as registrations; 404 also for an unregistered vote; 422 also for recovery disabled, nothing pending, wrong pending key, or too early |
+| `GET /v1/latest` | 200 `{slot, quorum, message_hash}` (the onchain `Latest`; slot 0 before the first quorum); 404 `Latest` not initialized; 503 RPC down |
+| `GET /v1/checkpoints/{slot}` | 200 `{slot, message_hash, signed_stake, total_stake, state}` (`pending`, `finalizing`, `finalized`, `expired`); 404 no candidate |
+| `GET /health`, `GET /metrics` | `ok`; Prometheus text |
+
+Metrics (`afterglow_server_*`): `attestations_accepted_total`,
+`attestations_rejected_total{code}`, `falcon_key_refetches_total`,
+`finalized_total`, `finalize_giveups_total`, `tx_failures_total`,
+`epochs_without_stake_set_total`, `candidates`, `finalize_latency_slots`
+(tip minus checkpoint slot when it finalized), `payer_balance_lamports`.
+
+**Funding the payer.** The payer signs every transaction the server sends.
+Per checkpoint: `open` plus about 12 `verify` transactions on mainnet
+(5,000 lamports each plus `priority_fee`), and the quorum's rent (about
+0.003 SOL) until `close` returns it. Per registration: the `FalconKey` rent
+(1,122 bytes, about 0.0087 SOL at mainnet rent, never returned) plus the fee. Alert on
+`afterglow_server_payer_balance_lamports` and on `tx_failures_total`. The
+first start also sends `init_latest` if `Latest` does not exist.
 
 ## Client crate (`crates/afterglow-client/`, `afterglow-client`)
 
@@ -174,9 +332,12 @@ For the sidecar and API; there is no standalone CLI.
 - `ix`: instruction builders for all ten instructions and PDA helpers.
 - `registration`: derive the BLS key from the voter keypair
   (`derive_from_signer(voter, b"alpenglow")`), sign register/re-register
-  messages with hints (`sign_register`, `sign_reregister`; serializable, so a
-  validator can sign offline and anyone can submit), and Falcon-signed payloads
-  for rotate, cancel and recovery.
+  messages with their hash-to-G2 hints (`sign_register`, `sign_reregister`;
+  serializable, so a validator can sign offline and anyone can submit), and
+  Falcon-signed payloads for rotate, cancel and recovery. The hints are 576
+  bytes: `y0 ‖ inv_sswu0 ‖ y1 ‖ inv_sswu1 ‖ slope ‖ inv_iso`, each Fp2 as
+  `c0 ‖ c1` and each Fp as its 48-byte big-endian Montgomery-form
+  representative, so the program decodes them without a multiplication.
 - `quorum::plan_batches`: from an epoch-stakes set
   (`afterglow::stakes::StakeSet::parse_data` over `current` / `previous`
   data) and `(vote, signature)`
@@ -242,46 +403,139 @@ the remaining `ceil(bitmapLen / 8)` bytes.
 ## Build and test
 
 ```
-cd program && cargo build-sbf --arch v3
+scripts/check-sbf-frames.sh        # cargo build-sbf --arch v3 in program/, fails on stack-frame overflows
 cargo test --workspace
+cargo build --release -p afterglow-server -p afterglow-sidecar -p afterglow-plugin
 ```
 
 ## Live runs
 
-`crates/afterglow-client/examples/e2e.rs` runs the program on real clusters, every program
-call in a TXv1 transaction (`tx::build_v1`, sent raw with `sendTransaction`).
+Two drivers, every program call in a TXv1 transaction:
+`scripts/e2e-local.sh` runs the whole system (plugin, sidecars, server,
+crank) on a local Alpenglow test validator, and
+`crates/afterglow-client/examples/e2e.rs` has the cluster helpers (`local`,
+`local-setup`, `report`, `devnet`).
 
+```sh
+# Prerequisites: the program, the release binaries and epoch-stakes @ a14dd59.
+scripts/check-sbf-frames.sh
+cargo build --release -p afterglow-server -p afterglow-sidecar -p afterglow-plugin
+cargo build --release -p afterglow-client --example e2e
+git clone https://github.com/blueshift-gg/epoch-stakes-program && cd epoch-stakes-program
+git checkout a14dd59
+cargo build-sbf --manifest-path program/Cargo.toml && cargo build --release -p epoch-stakes-crank
+
+# Local: plugin -> sidecars -> server -> program, until Latest advances 3 times.
+EPOCH_STAKES_DIR=../epoch-stakes-program scripts/e2e-local.sh /tmp/afterglow-e2e
+#   PLUGIN_LIB=<plugin built for your test validator's geyser interface (see the operator guide)>
+#   SOCK_DIR=<short directory for the Unix sockets>  ADVANCES=3  SLOTS_PER_EPOCH=128
+
+# Devnet: a BLS vote account, then register through the server or directly.
+cargo run --release -p afterglow-client --example e2e -- devnet --dir <scratch> [--create-only]
 ```
-# Local quorum (solana-cli 4.4.1 test validator, all features active at genesis)
-solana-test-validator --slots-per-epoch 64 --ledger <ledger> --rpc-port 18899 \
-  --bpf-program Stakes3chUwJJn6hX3Ts5oBP9nJCjd6HRRLyFa1mzYH ../epoch-stakes-program/target/deploy/epoch_stakes_program.so \
-  --bpf-program 9N2YhE1G6m2ZVUj7VTeG1NTEsnQZdgq1zp2pa72xggRc target/deploy/afterglow_program.so
-cargo run --release -p afterglow-client --example e2e -- local \
-  --rpc http://127.0.0.1:18899 --ledger <ledger> --dir <scratch>
 
-# Devnet registration (program deployed with deploy/pq_quorum-keypair.json)
-cargo run --release -p afterglow-client --example e2e -- devnet --dir <scratch>
-```
+`e2e-local.sh` starts `solana-test-validator --alpenglow` with both programs
+at their real addresses and one plugin instance per sidecar (distinct `name`
+and socket); `e2e local-setup` creates 4 BLS vote accounts
+(`InitializeAccountV2`, each with its own node identity and 100 SOL) with
+75,000 SOL of stake each and waits for it to activate; the epoch-stakes crank
+runs with `--watch 3`; the server runs with a fresh payer; each validator
+gets a Falcon key from `afterglow-sidecar keygen`, registers through the
+server (`afterglow-sidecar register --server`, retried until the crank has
+published the epoch) and runs `afterglow-sidecar run` on its plugin socket.
+The script then polls `GET /v1/latest` and finally writes the server's and
+sidecars' metrics and `e2e report` (every transaction the server's payer
+sent, with instruction, size and CU).
 
-`local` creates 4 vote accounts with vote program `InitializeAccountV2`
-(BLS key `derive_from_signer(voter, b"alpenglow")` plus proof of possession
-over `"ALPENGLOW" ‖ vote`), delegates 75,000 SOL to each, registers them and
-the test validator's own vote account (its BLS key is derived the same way
-from its vote keypair), brings `current` up to the epoch with
-`epoch-stakes-crank` (`--epoch-stakes-bin`, default
-`../epoch-stakes-program/target/release/epoch-stakes-crank`), opens a quorum
-on an Afterglow message for a block in
-that epoch and cranks it as signatures arrive in two waves. The new vote
-accounts hold 23% of stake: they do not vote, and non-voting stake above 1/3
-would stop a single-node cluster from confirming (the epoch-stakes crank and
-blockhashes use `confirmed`). The bootstrap validator holds the other 77%.
+Two Alpenglow details the script handles, found live: a vote account that
+cannot pay the validator admission ticket (SIMD-0357) is left out of the
+epoch's stake set, so the new accounts are funded with 100 SOL; and vote
+accounts sharing a node identity are dropped from the epoch's ranked BLS set,
+which panics agave 4.4.1's votor (`total stakes should not be 0`) once every
+staked account shares one, so each gets its own identity.
 
-Results, 2026-12-26 (sizes are wire bytes; CU from `getTransaction`). These
-runs predate Pinocchio 0.12 and the switch to the live epoch-stakes program:
-they used the earlier per-builder table prototype
-(`66KR3f9vBBs1DRG18E6V7pG7zqyN8ZoKJagQasWWrQp5`).
+### Local, 2026-12-27 (Alpenglow test validator, real footers)
 
-**Local** (fresh ledger, one pass, 91 s). Feature checks: TXv1, SIMD-0387,
+solana-cli 4.4.1 test validator with `--alpenglow`, 128 slots per epoch
+(about 0.3 s slots), the plugin built against `agave-geyser-plugin-interface`
+`=5.0.0` (the version agave 4.4.x uses; the committed `=8.0.0` build crashes
+this validator at load, see the operator guide). Footers, roots and
+block-final certificates are the validator's own: nothing is synthesized.
+The plugin delivered every finalized block to all five sidecars
+(`footers_seen` 814 each, `windows_skipped` 0).
+
+Result: `GET /v1/latest` advanced 4 times in 40 s, one quorum per 64-slot
+window across an epoch boundary (epochs 5 and 6), each finalized 11 slots
+after its checkpoint (`finalize_latency_slots`):
+
+| Latest slot | Quorum |
+|---|---|
+| 702 | `5E9gt2xUqv2s3Nahks7HRtao8z5zTkCZvpFA6ZYJz7pX` |
+| 766 | `CjQGGmYnxfXcZDYQ6MJYtx6Yfw2sPCcMAo6YFzUGPDzE` |
+| 830 | `GmtWKNR4TxwovNpi721Z2rdSQj9nqcQn46tcSMdk8JUj` |
+| 891 | `2Fcv9u4Ebg5ejydFp6nSJsJ7HCtNTpv1DBFJ6qSwFRFc` |
+
+Whole run 3 min 16 s from a fresh ledger. All five sidecars' attestations
+for those checkpoints were accepted (`attestations_accepted_total` 20).
+The bootstrap validator holds about 77% of stake (the four new accounts do
+not vote, so they must stay below 40% or the single-node cluster stops
+finalizing), so its signature alone reaches 60% and the server, which picks
+the fewest signers, verified one signature per quorum. Rejections were
+expected: windows from before the crank started got 503 `NoStakeSet` (the
+plugin queues footers from validator start, so the sidecars first signed old
+windows) and 422 `NotNewerThanLatest` once newer quorums landed; no
+transaction failed (`tx_failures_total` 0).
+
+Transactions sent by the server's payer (from `e2e report`; sizes are wire
+bytes, CU from `getTransaction`):
+
+| Transaction | Size (B) | CU | Signature |
+|---|---|---|---|
+| init_latest | 250 | 4,463 | `2jEfxdr2wedqRFmR5cX9LuXdJtaa97BfVCwjeMSTvK692BfNguAVzxCUeYtGkBbJZbdm2cR2wafp1xybY3yCzgNy` |
+| register val0 | 1,852 | 299,502 | `6syAbagiQ2g4EW3D1S23p2am26SctNuXZkcYu5MdniWLzMa4kcXbgjng5N3p7BmtW18xfG922xoPtgWUPitSePT` |
+| register val1 | 1,852 | 299,280 | `5jC26u2Fk3tHecnmNwbprodjyUBNmJnNHCfNVhwQ9fUewvDEr9iybrkJt34AEDg3Bo8aSHrPPt9NFgXXUni5jrTN` |
+| register val2 | 1,852 | 275,335 | `3hg3Mc8jJRz7uwwxqNTB6senZhjoY49zDW6KBKBoSifo3ZnwWoY31hWcWJzcPM7XUcBqpRud7Y5FDS1HX8WrZPcL` |
+| register val3 | 1,852 | 286,295 | `3gHiqATPrka35z9TBDaqTyyVuibQwvSnxEMhJ7DTvfZd5jNTzpWY4gfiHqmXQXnL2Drgf6Q9cYVB7wVnvQhrsmSK` |
+| register bootstrap | 1,852 | 301,579 | `62PvyYBko3Gmwi4guCP6o8FxrZp1VGgwrvDWUKihTQA72Yi9seACGYXGZbRiUrG8FiCYT1ykzjYVrRVLJ2dSecLs` |
+| open (slot 702) | 409 | 3,503 | `2SdpRXZQpobv3RkSVAvggZh3oWnocqtyyGVDCob6MT7NpF1FormQVUfHcfTRssTHDNbBsEo1MgV9Rhf6GpcurY3r` |
+| verify, 1 signature | 983 | 175,510 | `3541Sg2B9XNZX4UUfGGk7h6jRbgy5JpyVyPUW1ByuZ2mExYBJdSR6LKUq3sSwb2bTe9Yaib5xxLSgL66XGQfq5VV` |
+| open (slot 766) | 409 | 3,503 | `3dRwJFyjw83GFhUCy7D8TgiMEkWqCnmiXkts7YdPowzM1iyrNNRnmJBBvBQFNLs2vr2fK3WxD4NRDhJboPDkhKGr` |
+| verify, 1 signature | 983 | 185,352 | `52YkYJwzQuoRpTzxSJb9vjX3x54yxMnWYNovKrD3x8RSqWd3dwLu4LFVSmEWT7BBgxbru4uQvjLJ4GMLN8Kvo8ER` |
+| close (quorum 702) | 250 | 1,746 | `53ATmdVUM9pBtkYr4bav4b9ZALc6XQjFhyQp9Zo29q7ASbwnPt735EUzgjmcijKxA436YZKRtg4w9rgC5QRMibHv` |
+| open (slot 830) | 409 | 3,503 | `S8RXqTkr94rhuFM8VK2Fc27jsKvVkyebjGp7jEVRcawWKFDbYpAWDPmDV66NBEXYAZdZ2c1GZrVz7gyReLmzwCo` |
+| verify, 1 signature | 983 | 185,372 | `3CaQc8DncxArmwiXxjUaXi5DixCwCMjoJ8gHteoVrKDZK5aKj1UA1DK6SvA9Th1sKnBF1jeEq8wvoCHzgLoaRYpr` |
+| close (quorum 766) | 250 | 1,746 | `3QKACTcMnu8F7TGzGW9EkT7Y1wxHMST8UxzQ9zdHBGAg9V6DstCMiYgk1i55M8o5QYnGvevhsFwckK53E6AsZb8p` |
+| open (slot 891) | 409 | 3,503 | `5rEWJMsuaFu6gmAEqrq2Tqh2RBFBab6yqCbvH6qCWdv6qecE1eP5YcG7nbSrksHtW22j4aTBjuAuN7sqktq3vTfS` |
+| verify, 1 signature | 983 | 185,208 | `ZghbstCYK4gaJ2MdmfLSdDvhEkgpdvUFBiE8GNxzv7RCBrtZ2RAA8XVXdgEWcncxPafSNavPjY6cjyDpYnRuLFq` |
+
+An earlier attempt the same day (before the two fixes above) also advanced
+`Latest` twice (slots 3838 and 3902), then the validator panicked as
+described.
+
+### Devnet, 2026-12-27
+
+| Item | Value |
+|---|---|
+| Upgrade | in place, 195 KB -> 292,248 B (`solana program deploy` auto-extends ProgramData); devnet ProgramData now matches `target/deploy/afterglow_program.so` byte for byte (sha256 `12382893…e42797`); last deploy slot 537370860, signature `5thoAnrgP6gyRt2x8muLCyxiSEFUv1Arb1ncMsR46AmjTMa7VpN1BeXAhYqRGGoTnQSzBZdL5WmstwZQuDoNFzbE` |
+| Existing FalconKey | `oRhUD6gMz4TVom5CwybqZZhzsDZoQyMzn7LXBFsxvec` still parses (`check.mjs --url`, all fields) |
+| Server against devnet | `afterglow-server` locally, devnet RPC, the deploy wallet as payer: created `Latest` `HoBjqKSfv72Zo2rrcYcLMq4TVyFsffDuYgoJ5rPk9ChC` (`init_latest` `42Nb9ka1nBTU5Y8CM4SNgbveHnJ7Zn1omDuSTEfM256LyjaLjNDERKjn2nywwa3aeoiTyPL44C9xL3PVZ2K8p2CP`); `GET /v1/latest` answers slot 0 |
+| Registration through the server | new BLS vote account `6V5Em3mJ4kd5RYd5R8JA6Bci92m1mTVifwgT5fRbKNLN` (voter `G7RX4UmNHMyggUHy3hLsLQYD7rS82N3Yh6wurzMTrAzJ`): `POST /v1/registrations` answered 404 `NotStaked`, as designed: the server only pays for votes in the current epoch's stake set, and a new vote account joins devnet's set two epoch boundaries (about 4 days) after its stake activates. 1.01 SOL is delegated to it (stake account `6Jk3WkideJ5xEPRTbvegcoLi5WsuYB5TMisk2CMtgaGm`, activating from epoch 1243) so the server registration can be retried from epoch 1245 |
+| Direct registration | vote `2iHNF6JqEFjAexmwyKFFwdBedRXHWeHVJpGCTXDs88tu` (voter `7BRxU6fbjbpuowZZgoccaifE9g62DbHMgZ9JDGUnWU9c`): `register` 1,852 B, 286,440 CU, `4idmgsPQBGbGezSYSZpWYCgKRrpBGxDBEcuRK3vqUqJffydVr429mguvVb4BKvcG6chGxM75hj2zVQefsLEfYnCS`; FalconKey `B9EVUrEULHWNuZKdFJNeZLJJA9jFBd7yZrVa1P5RXsGe` (counter 1, bls_recovery 1, prepared key matches) |
+| IDL | republished in place to the existing metadata account `78Tuk2EAFznjeenML6iRE9TdHKaSBXk6zVFxmQMw4xZy` (seed `idl`); the fetched IDL equals `idl/afterglow.json`; `check.mjs --url` passes on both FalconKeys and `Latest` |
+| Cost | 1.287 SOL from the wallet: upgrade 0.252 (ProgramData extension rent 0.2506 + fees; the temporary buffer is refunded), two vote accounts 0.010 each (rent at devnet's rates), `register` 0.003, `init_latest` and IDL update about 0.0015, and 1.01 SOL delegated stake (recoverable) |
+
+### Earlier runs, 2026-12-26 (e2e `local` / `devnet`, before the server)
+
+These predate Pinocchio 0.12, the faster BLS check and the switch to the live
+epoch-stakes program: they used the earlier per-builder table prototype
+(`66KR3f9vBBs1DRG18E6V7pG7zqyN8ZoKJagQasWWrQp5`), so `register` cost about
+1.0M CU then. They are the live record of a multi-signature `verify` (4
+signatures in one transaction). `e2e local` runs on a plain (TowerBFT) test
+validator: it creates 4 BLS vote accounts with 75,000 SOL each, registers
+them and the bootstrap vote account directly, cranks epoch-stakes once,
+opens a quorum and verifies it in two waves.
+
+**Local** (fresh ledger, one pass, 91 s, plain test validator). Feature checks: TXv1, SIMD-0387,
 Vote State v4, BLS12-381 syscalls and SIMD-0464 all active at genesis.
 
 | Transaction | Size (B) | CU | Signature |
@@ -305,7 +559,7 @@ the second: 5 signers, 100%, final; `Latest` (`HoBjqKSfv72Zo2rrcYcLMq4TVyFsffDuY
 points at quorum `FEPFY5WG5X2EZkaPeixmUmVhRMPVvWBm7B9ARVJDgryd` (slot 320).
 `idl/check.mjs --url` passes on the quorum, `Latest` and a `FalconKey`.
 
-**Devnet.** SIMD-0464 (`InitializeAccountV2`) is not active on devnet, so the
+**Devnet** (program then 195 KB). SIMD-0464 (`InitializeAccountV2`) is not active on devnet, so the
 vote account is created with `InitializeAccount` + `Authorize(VoterWithBLS)`
 (SIMD-0387) in one transaction; the BLS key is stored immediately.
 
@@ -319,6 +573,6 @@ vote account is created with `InitializeAccount` + `Authorize(VoterWithBLS)`
 | IDL (program-metadata, seed `idl`) | `78Tuk2EAFznjeenML6iRE9TdHKaSBXk6zVFxmQMw4xZy`; `check.mjs --url` passes on the FalconKey |
 | Cost | deploy 0.504 SOL (ProgramData rent 0.502), vote account + FalconKey 0.013, IDL 0.011 |
 
-Loaded-accounts-data limit: the program's ProgramData (195 KB) counts against
-it, so `tx::DEFAULT_LOADED_DATA_LIMIT` is 512 KiB; 128 KiB failed live with
-`MaxLoadedAccountsDataSizeExceeded`.
+Loaded-accounts-data limit: the program's ProgramData (195 KB then, 292 KB
+now) counts against it, so `tx::DEFAULT_LOADED_DATA_LIMIT` is 512 KiB; 128 KiB
+failed live with `MaxLoadedAccountsDataSizeExceeded`.

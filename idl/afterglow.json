@@ -550,7 +550,7 @@
             "kind": "instructionArgumentNode",
             "name": "hints",
             "docs": [
-              "Hash-to-G2 hints."
+              "Hash-to-G2 hints, 576 bytes: y0 || inv_sswu0 || y1 || inv_sswu1 || slope || inv_iso; each Fp2 is c0 || c1 and each Fp is its 48-byte big-endian Montgomery-form representative."
             ],
             "type": {
               "kind": "fixedSizeTypeNode",
@@ -719,6 +719,9 @@
           {
             "kind": "instructionArgumentNode",
             "name": "hints",
+            "docs": [
+              "Hash-to-G2 hints, 576 bytes: y0 || inv_sswu0 || y1 || inv_sswu1 || slope || inv_iso; each Fp2 is c0 || c1 and each Fp is its 48-byte big-endian Montgomery-form representative."
+            ],
             "type": {
               "kind": "fixedSizeTypeNode",
               "size": 576,
