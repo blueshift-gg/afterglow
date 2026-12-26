@@ -206,6 +206,9 @@ dependencies = [
 [[package]]
 name = "pq-quorum"
 version = "0.1.0"
+dependencies = [
+ "sha2 0.10.9",
+]
 
 [[package]]
 name = "pq-quorum-bls"

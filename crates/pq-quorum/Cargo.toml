@@ -3,3 +3,6 @@ name = "pq-quorum"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+
+[dev-dependencies]
+sha2 = "0.10"
