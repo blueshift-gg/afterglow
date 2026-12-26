@@ -22,6 +22,7 @@ use serde::Serialize;
 
 use crate::chain::Chain;
 use crate::ingest::{self, Reject};
+use crate::ratelimit::ip_key;
 use crate::state::State;
 
 /// Attestation bodies are ~1.7 KB of JSON.
@@ -119,7 +120,7 @@ async fn post_attestation<C: Chain>(
     body: Bytes,
 ) -> Response {
     if let Some(ip) = ip {
-        if !app.state.ip_limiter.try_take(&ip, Instant::now()) {
+        if !app.state.ip_limiter.try_take(&ip_key(ip), Instant::now()) {
             app.state.metrics.reject(Reject::RateLimited);
             return Reject::RateLimited.into_response();
         }

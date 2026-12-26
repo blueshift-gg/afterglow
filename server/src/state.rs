@@ -34,10 +34,35 @@ pub struct Candidate {
     pub message: [u8; MESSAGE_LEN],
     pub epoch: u64,
     pub total_stake: u64,
-    /// Rank in the epoch's stake set → (vote, signature).
-    pub signers: BTreeMap<u16, (Pubkey, [u8; FALCON_SIG_LEN])>,
+    /// Rank in the epoch's stake set → signer.
+    pub signers: BTreeMap<u16, Signer>,
     pub signed_stake: u64,
     pub status: CheckpointState,
+}
+
+/// A stored, verified attestation signature.
+#[derive(Clone, Copy, Debug)]
+#[allow(dead_code)] // `signature` is read by the finalizer
+pub struct Signer {
+    pub vote: Pubkey,
+    pub signature: [u8; FALCON_SIG_LEN],
+    /// The FalconKey counter of the key it verified under.
+    pub counter: u64,
+    pub stake: u64,
+}
+
+/// A cached FalconKey.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KeyEntry {
+    pub prepared: [u8; PREPARED_LEN],
+    pub counter: u64,
+    pub fetched_at: Instant,
+}
+
+impl KeyEntry {
+    fn same_key(&self, other: &KeyEntry) -> bool {
+        self.counter == other.counter && self.prepared == other.prepared
+    }
 }
 
 /// The cluster tip as last seen.
@@ -50,10 +75,11 @@ pub struct Tip {
 
 #[derive(Default)]
 pub struct Inner {
-    pub candidates: HashMap<CandidateKey, Candidate>,
+    /// Ordered by slot, so per-slot lookups and purges are range operations.
+    pub candidates: BTreeMap<CandidateKey, Candidate>,
     /// (vote, window) → the candidates it has signed in that window.
     pub vote_windows: HashMap<(Pubkey, u64), Vec<CandidateKey>>,
-    falcon_keys: HashMap<Pubkey, [u8; PREPARED_LEN]>,
+    falcon_keys: HashMap<Pubkey, KeyEntry>,
     stake_sets: BTreeMap<u64, Arc<OwnedStakeSet>>,
     /// Epochs whose stake set was absent, and when we last looked.
     missing_stake_sets: HashMap<u64, Instant>,
@@ -66,8 +92,13 @@ pub struct StateConfig {
     pub tip_ttl: Duration,
     /// How long an absent stake set is remembered before asking again.
     pub missing_stake_set_ttl: Duration,
+    /// A cached FalconKey older than this is refetched before use (rate
+    /// permitting), so a rotation takes effect within it.
+    pub falcon_key_ttl: Duration,
     /// FalconKey RPC fetches per vote: (per second, burst).
     pub vote_fetch_rate: (u32, u32),
+    /// FalconKey RPC fetches in total: (per second, burst).
+    pub refetch_rate: (u32, u32),
     /// Attestation posts per client IP: (per second, burst).
     pub ip_rate: (u32, u32),
 }
@@ -77,7 +108,9 @@ impl Default for StateConfig {
         Self {
             tip_ttl: Duration::from_millis(400),
             missing_stake_set_ttl: Duration::from_secs(2),
+            falcon_key_ttl: Duration::from_secs(5),
             vote_fetch_rate: (1, 5),
+            refetch_rate: (100, 200),
             ip_rate: (50, 200),
         }
     }
@@ -90,6 +123,8 @@ pub struct State {
     /// check) per vote. Accepting with a cached key is never limited, so
     /// posts spoofing a vote cannot lock its honest posts out.
     pub vote_limiter: RateLimiter<Pubkey>,
+    /// Caps all FalconKey RPC fetches.
+    pub refetch_limiter: RateLimiter<()>,
     pub ip_limiter: RateLimiter<IpAddr>,
     pub metrics: Metrics,
 }
@@ -99,6 +134,7 @@ impl State {
         Self {
             inner: Mutex::new(Inner::default()),
             vote_limiter: RateLimiter::new(cfg.vote_fetch_rate.0, cfg.vote_fetch_rate.1),
+            refetch_limiter: RateLimiter::new(cfg.refetch_rate.0, cfg.refetch_rate.1),
             ip_limiter: RateLimiter::new(cfg.ip_rate.0, cfg.ip_rate.1),
             cfg,
             metrics: Metrics::default(),
@@ -172,25 +208,46 @@ impl State {
         Ok(fetched)
     }
 
-    /// The cached prepared key of `vote`, if any.
-    pub fn cached_falcon_key(&self, vote: &Pubkey) -> Option<[u8; PREPARED_LEN]> {
+    pub fn config(&self) -> &StateConfig {
+        &self.cfg
+    }
+
+    /// The cached FalconKey of `vote`, if any.
+    pub fn cached_falcon_key(&self, vote: &Pubkey) -> Option<KeyEntry> {
         self.lock().falcon_keys.get(vote).copied()
     }
 
-    /// Fetches `vote`'s FalconKey and updates the cache (removing the entry
-    /// if the account is gone).
+    /// Fetches `vote`'s FalconKey and updates the cache. If the key changed
+    /// (or is gone), signatures stored under the old one are dropped: the
+    /// program would reject them, and the vote's new posts must not be
+    /// turned away as duplicates.
     pub async fn fetch_falcon_key(
         &self,
         chain: &impl Chain,
         vote: &Pubkey,
-    ) -> Result<Option<[u8; PREPARED_LEN]>> {
-        let key = chain.falcon_key(vote).await?.map(|(k, _counter)| k);
+    ) -> Result<Option<KeyEntry>> {
+        let fetched = chain
+            .falcon_key(vote)
+            .await?
+            .map(|(prepared, counter)| KeyEntry {
+                prepared,
+                counter,
+                fetched_at: Instant::now(),
+            });
         let mut g = self.lock();
-        match key {
+        let old = match fetched {
             Some(k) => g.falcon_keys.insert(*vote, k),
             None => g.falcon_keys.remove(vote),
         };
-        Ok(key)
+        let changed = match (old, fetched) {
+            (Some(o), Some(n)) => !o.same_key(&n),
+            (Some(_), None) => true,
+            _ => false,
+        };
+        if changed {
+            g.drop_signers(vote, fetched.map(|k| k.counter));
+        }
+        Ok(fetched)
     }
 
     /// Status of the candidate at `slot` with the most signed stake.
@@ -198,8 +255,7 @@ impl State {
         let g = self.lock();
         let latest = g.tip.and_then(|t| t.latest);
         g.candidates
-            .iter()
-            .filter(|((s, _), _)| *s == slot)
+            .range((slot, [0; 32])..=(slot, [0xff; 32]))
             .max_by_key(|(_, c)| c.signed_stake)
             .map(|((s, hash), c)| {
                 let finalized = latest.is_some_and(|l| l.slot == *s && l.message_hash == *hash);
@@ -222,9 +278,34 @@ impl Inner {
     /// Drops candidates (and per-vote window counts) older than `MAX_AGE`.
     pub fn purge(&mut self, current_slot: u64) {
         let oldest = current_slot.saturating_sub(MAX_AGE);
-        self.candidates.retain(|(slot, _), _| *slot >= oldest);
+        self.candidates = self.candidates.split_off(&(oldest, [0; 32]));
         self.vote_windows
             .retain(|(_, window), _| (window + 1) * WINDOW > oldest);
+    }
+
+    /// Removes `vote`'s stored signatures not made under key `counter`
+    /// (all of them if `None`), with their stake and window allowance.
+    fn drop_signers(&mut self, vote: &Pubkey, counter: Option<u64>) {
+        for (key, c) in self.candidates.iter_mut() {
+            let before = c.signers.len();
+            let mut removed = 0u64;
+            c.signers.retain(|_, s| {
+                let stale = s.vote == *vote && Some(s.counter) != counter;
+                if stale {
+                    removed += s.stake;
+                }
+                !stale
+            });
+            if c.signers.len() != before {
+                c.signed_stake = c.signed_stake.saturating_sub(removed);
+                let ks = self
+                    .vote_windows
+                    .entry((*vote, key.0 / WINDOW))
+                    .or_default();
+                ks.retain(|k| k != key);
+            }
+        }
+        self.vote_windows.retain(|_, ks| !ks.is_empty());
     }
 }
 

@@ -338,6 +338,8 @@ mod fake {
         pub latest: Option<LatestInfo>,
         pub sent: Vec<Vec<u8>>,
         pub accounts: HashMap<Pubkey, Vec<u8>>,
+        /// `falcon_key` fails (RPC error) while set.
+        pub fail_falcon_key: bool,
         /// Number of `falcon_key` calls (to observe caching).
         pub falcon_key_fetches: usize,
         /// Number of `stake_set` calls.
@@ -378,10 +380,13 @@ mod fake {
         }
 
         async fn falcon_key(&self, vote: &Pubkey) -> Result<Option<([u8; PREPARED_LEN], u64)>> {
-            Ok(self.with(|s| {
+            self.with(|s| {
                 s.falcon_key_fetches += 1;
-                s.falcon_keys.get(vote).copied()
-            }))
+                if s.fail_falcon_key {
+                    bail!("injected RPC failure");
+                }
+                Ok(s.falcon_keys.get(vote).copied())
+            })
         }
 
         async fn latest(&self) -> Result<Option<LatestInfo>> {

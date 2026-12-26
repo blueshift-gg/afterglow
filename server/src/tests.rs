@@ -129,7 +129,8 @@ async fn accepts_valid_attestation_and_accumulates_stake() {
     assert_eq!(c.epoch, 0);
     assert_eq!(c.message, attestation(slot, 1).message_bytes(&GENESIS));
     assert_eq!(c.signers.keys().copied().collect::<Vec<_>>(), vec![0, 2]);
-    assert_eq!(c.signers[&2].0, e.vals[2].vote);
+    assert_eq!(c.signers[&2].vote, e.vals[2].vote);
+    assert_eq!((c.signers[&2].stake, c.signers[&2].counter), (20, 0));
     assert_eq!(c.signed_stake, 70);
     assert_eq!(c.status, CheckpointState::Pending);
 }
@@ -275,6 +276,89 @@ async fn falcon_keys_are_cached_and_refetched_after_rotation() {
     let p = post_with(v, &attestation(TIP + 1, 1), &GENESIS, &new.sk);
     e.accept(p).await.unwrap();
     assert_eq!(e.chain.with(|c| c.falcon_key_fetches), 2);
+}
+
+#[tokio::test]
+async fn stale_key_is_refetched_and_old_key_signers_dropped() {
+    let mut e = Env::new(&[3, 1]);
+    e.state = State::new(StateConfig {
+        falcon_key_ttl: Duration::ZERO,
+        ..test_config()
+    });
+    let v = &e.vals[0];
+    let a = attestation(TIP, 1);
+    let with_a = post_with(v, &a, &GENESIS, &v.sk);
+    assert_eq!(e.accept(with_a.clone()).await.unwrap().signed_stake, 3);
+    e.accept(post(&e.vals[1], TIP - 64, 2)).await.unwrap();
+
+    // Rotate onchain to key B (counter + 1).
+    let b = val();
+    e.chain
+        .with(|c| c.falcon_keys.insert(v.vote, (b.prepared, 1)));
+    // A fresh post with the old key no longer verifies, and the signer
+    // stored under the old key is gone.
+    let again_a = post_with(v, &a, &GENESIS, &v.sk);
+    assert_eq!(e.accept(again_a).await, Err(Reject::BadSignature));
+    {
+        let g = e.state.lock();
+        let c = &g.candidates[&(TIP, r_key(&a))];
+        assert!(c.signers.is_empty());
+        assert_eq!(c.signed_stake, 0);
+        assert!(!g.vote_windows.contains_key(&(v.vote, TIP / 64)));
+    }
+    // The validator's real post (key B) for the same message is stored.
+    let with_b = post_with(v, &a, &GENESIS, &b.sk);
+    let r = e.accept(with_b).await.unwrap();
+    assert_eq!((r.duplicate, r.signed_stake), (false, 3));
+    assert_eq!(
+        e.state.lock().candidates[&(TIP, r_key(&a))].signers[&0].counter,
+        1
+    );
+}
+
+fn r_key(a: &Attestation) -> [u8; 32] {
+    use sha2::Digest;
+    sha2::Sha256::digest(a.message_bytes(&GENESIS)).into()
+}
+
+#[tokio::test]
+async fn failed_refetch_is_retryable_and_unchanged_key_is_bad_signature() {
+    let e = Env::new(&[1]);
+    let v = &e.vals[0];
+    e.accept(post(v, TIP - 64, 1)).await.unwrap();
+    let forged = post_with(v, &attestation(TIP, 1), &GENESIS, &val().sk);
+    // Refetch succeeds and the key is unchanged: 422.
+    assert_eq!(e.accept(forged.clone()).await, Err(Reject::BadSignature));
+    // Refetch fails: 503.
+    e.chain.with(|c| c.fail_falcon_key = true);
+    assert_eq!(e.accept(forged).await, Err(Reject::ChainUnavailable));
+    assert_eq!(
+        Reject::ChainUnavailable.status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+}
+
+#[tokio::test]
+async fn global_refetch_budget_limits_key_fetches() {
+    let mut e = Env::new(&[1, 1, 1]);
+    e.state = State::new(StateConfig {
+        refetch_rate: (0, 2),
+        ..test_config()
+    });
+    e.accept(post(&e.vals[0], TIP, 1)).await.unwrap();
+    e.accept(post(&e.vals[1], TIP, 1)).await.unwrap();
+    assert_eq!(
+        e.accept(post(&e.vals[2], TIP, 1)).await,
+        Err(Reject::RateLimited)
+    );
+    assert_eq!(e.chain.with(|c| c.falcon_key_fetches), 2);
+}
+
+#[test]
+fn reject_all_is_indexed_by_discriminant() {
+    for (i, r) in Reject::ALL.iter().enumerate() {
+        assert_eq!(*r as usize, i, "{r:?}");
+    }
 }
 
 #[tokio::test]

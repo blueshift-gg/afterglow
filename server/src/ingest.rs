@@ -15,7 +15,8 @@ use solana_pubkey::Pubkey;
 
 use crate::chain::Chain;
 use crate::state::{
-    Candidate, CandidateKey, Inner, State, MAX_AGE, MAX_CANDIDATES_PER_VOTE_WINDOW,
+    Candidate, CandidateKey, Inner, KeyEntry, Signer, State, MAX_AGE,
+    MAX_CANDIDATES_PER_VOTE_WINDOW,
 };
 
 /// Why an attestation was not stored. `code()` is the wire code.
@@ -158,6 +159,20 @@ async fn check_and_store(
         .ok_or(Reject::NoStakeSet)?;
     let (rank, stake) = set.rank_of(&vote).ok_or(Reject::NotStaked)?;
 
+    // 4. The registered key: cached, refetched when older than the TTL
+    // (falling back to the cached key if the refetch is refused or fails).
+    // Refetching first matters: a changed key drops this vote's signatures
+    // made under the old one, so they can't block its new post as a repeat.
+    let (key_entry, fresh) = match state.cached_falcon_key(&vote) {
+        Some(k) if k.fetched_at.elapsed() < state.config().falcon_key_ttl => (Some(k), false),
+        Some(k) => match refetch(state, chain, &vote, false).await {
+            Ok(f) => (f, true),
+            Err(_) => (Some(k), false),
+        },
+        None => (refetch(state, chain, &vote, true).await?, true),
+    };
+    let key_entry = key_entry.ok_or(Reject::NotRegistered)?;
+
     // Cheap checks before verifying: a repeat, or one candidate too many.
     let key: CandidateKey = (slot, Sha256::digest(message).into());
     let window = slot / WINDOW;
@@ -165,31 +180,24 @@ async fn check_and_store(
         return done;
     }
 
-    // 4. Signature against the registered key; refetch once on failure in
-    // case the key was just rotated.
-    let cached = state.cached_falcon_key(&vote);
-    let valid = match cached {
-        Some(k) if signature_valid(&k, &message, &sig) => true,
-        _ => {
-            if !state.vote_limiter.try_take(&vote, Instant::now()) {
-                return Err(Reject::RateLimited);
-            }
-            if cached.is_some() {
-                state.metrics.falcon_key_refetches.fetch_add(1, Relaxed);
-            }
-            let fresh = state
-                .fetch_falcon_key(chain, &vote)
-                .await
-                .map_err(unavailable)?
-                .ok_or(Reject::NotRegistered)?;
-            Some(fresh) != cached && signature_valid(&fresh, &message, &sig)
-        }
-    };
-    if !valid {
+    // 5. The signature. A cached key that fails is refetched once in case
+    // the key was just rotated; an RPC failure there is retryable (503).
+    let counter = if signature_valid(&key_entry.prepared, &message, &sig) {
+        key_entry.counter
+    } else if fresh {
         return Err(Reject::BadSignature);
-    }
+    } else {
+        state.metrics.falcon_key_refetches.fetch_add(1, Relaxed);
+        let k = refetch(state, chain, &vote, true)
+            .await?
+            .ok_or(Reject::NotRegistered)?;
+        if k.prepared == key_entry.prepared || !signature_valid(&k.prepared, &message, &sig) {
+            return Err(Reject::BadSignature);
+        }
+        k.counter
+    };
 
-    // 5. Store (re-checking under the lock: another post may have raced us).
+    // 6. Store (re-checking under the lock: another post may have raced us).
     let mut g = state.lock();
     if let Some(done) = g.admit(&key, rank, vote, window) {
         return done;
@@ -203,7 +211,15 @@ async fn check_and_store(
         signed_stake: 0,
         status: CheckpointState::Pending,
     });
-    c.signers.insert(rank, (vote, sig));
+    c.signers.insert(
+        rank,
+        Signer {
+            vote,
+            signature: sig,
+            counter,
+            stake,
+        },
+    );
     c.signed_stake = c.signed_stake.saturating_add(stake);
     let accepted = Accepted {
         duplicate: false,
@@ -213,6 +229,27 @@ async fn check_and_store(
     let n = g.candidates.len();
     state.metrics.candidates.store(n as u64, Relaxed);
     Ok(accepted)
+}
+
+/// Fetches `vote`'s FalconKey within the global budget (and, if
+/// `per_vote`, the vote's own).
+async fn refetch(
+    state: &State,
+    chain: &impl Chain,
+    vote: &Pubkey,
+    per_vote: bool,
+) -> Result<Option<KeyEntry>, Reject> {
+    let now = Instant::now();
+    if per_vote && !state.vote_limiter.try_take(vote, now) {
+        return Err(Reject::RateLimited);
+    }
+    if !state.refetch_limiter.try_take(&(), now) {
+        return Err(Reject::RateLimited);
+    }
+    state
+        .fetch_falcon_key(chain, vote)
+        .await
+        .map_err(unavailable)
 }
 
 fn decode_hex<const N: usize>(s: &str) -> Result<[u8; N], Reject> {

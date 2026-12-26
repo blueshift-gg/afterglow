@@ -6,6 +6,7 @@
 //! genesis_hash = "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d"  # optional; checked against rpc
 //! ip_rate = [50, 200]          # posts per client IP: per second, burst (optional)
 //! vote_fetch_rate = [1, 5]     # FalconKey RPC fetches per vote: per second, burst (optional)
+//! refetch_rate = [100, 200]    # FalconKey RPC fetches in total: per second, burst (optional)
 //! ```
 
 use std::net::SocketAddr;
@@ -30,6 +31,8 @@ pub struct Config {
     pub ip_rate: Option<(u32, u32)>,
     #[serde(default)]
     pub vote_fetch_rate: Option<(u32, u32)>,
+    #[serde(default)]
+    pub refetch_rate: Option<(u32, u32)>,
 }
 
 fn default_bind() -> SocketAddr {
@@ -56,6 +59,7 @@ impl Config {
         StateConfig {
             ip_rate: self.ip_rate.unwrap_or(d.ip_rate),
             vote_fetch_rate: self.vote_fetch_rate.unwrap_or(d.vote_fetch_rate),
+            refetch_rate: self.refetch_rate.unwrap_or(d.refetch_rate),
             ..d
         }
     }
@@ -86,11 +90,13 @@ rpc = "http://r"
 bind = "127.0.0.1:9000"
 genesis_hash = "11111111111111111111111111111111"
 ip_rate = [5, 10]
+refetch_rate = [7, 8]
 "#,
         )
         .unwrap();
         assert_eq!(c.bind, "127.0.0.1:9000".parse().unwrap());
         assert_eq!(c.state_config().ip_rate, (5, 10));
+        assert_eq!(c.state_config().refetch_rate, (7, 8));
         assert!(Config::parse("rpc = \"x\"\ngenesis_hash = \"nope\"").is_err());
         assert!(Config::parse("rpc = \"x\"\nunknown = 1").is_err());
     }
