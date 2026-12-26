@@ -1,4 +1,9 @@
-use crate::{ix, quorum::plan_batches, registration::*, tx};
+use crate::{
+    ix,
+    quorum::{plan_batches, signature_valid},
+    registration::*,
+    tx,
+};
 use epoch_stakes::Table;
 use solana_bls_signatures::{SignatureCompressed, VerifiableSignature};
 use solana_hash::Hash;
@@ -64,7 +69,7 @@ fn signed_registration_json_roundtrip() {
 
 fn build(ixs: &[Instruction], cu: u32) -> Vec<u8> {
     let payer = Keypair::new();
-    tx::build_v1(&payer, ixs, unique_hash(), cu, 128 * 1024)
+    tx::build_v1(&payer, ixs, unique_hash(), cu, 128 * 1024, 0).unwrap()
 }
 
 #[test]
@@ -74,7 +79,7 @@ fn register_tx_fits() {
     let r = sign_register(&voter, vote, &falcon_pk());
     let payer = Keypair::new();
     let i = ix::register(&payer.pubkey(), &r);
-    let bytes = tx::build_v1(&payer, &[i], unique_hash(), tx::REGISTER_CU, 128 * 1024);
+    let bytes = tx::build_v1(&payer, &[i], unique_hash(), tx::REGISTER_CU, 128 * 1024, 0).unwrap();
     println!("register tx: {} bytes", bytes.len());
     assert!(bytes.len() <= tx::MAX_TX_LEN);
 }
@@ -99,13 +104,14 @@ fn build_v1_roundtrips_with_config() {
     use solana_message::v1;
     let i = ix::close(&Pubkey::new_unique(), &Pubkey::new_unique());
     let payer = Keypair::new();
-    let bytes = tx::build_v1(&payer, &[i], unique_hash(), 123_456, 65_536);
+    let bytes = tx::build_v1(&payer, &[i], unique_hash(), 123_456, 65_536, 777).unwrap();
     // message ‖ one 64-byte signature
     let msg_bytes = &bytes[1..bytes.len() - 64];
     let m = v1::deserialize(msg_bytes).unwrap();
     assert_eq!(bytes[0], v1::V1_PREFIX);
     assert_eq!(m.config.compute_unit_limit, Some(123_456));
     assert_eq!(m.config.loaded_accounts_data_size_limit, Some(65_536));
+    assert_eq!(m.config.priority_fee, Some(777));
     assert_eq!(m.fee_payer(), Some(&payer.pubkey()));
     let sig = solana_signer::Signer::sign_message(&payer, &bytes[..bytes.len() - 64]);
     assert_eq!(sig.as_ref(), &bytes[bytes.len() - 64..]);
@@ -124,7 +130,7 @@ fn plan_batches_orders_by_rank_and_stops_at_threshold() {
     let table = Table::parse_any(&data).unwrap();
     // Submit in reverse order, all registered.
     let sigs: Vec<_> = votes.iter().rev().map(|v| (*v, [1u8; 666])).collect();
-    let batches = plan_batches(&table, &|_| true, &sigs);
+    let batches = plan_batches(&table, &|_, _| true, &sigs);
     let flat: Vec<_> = batches.iter().flatten().collect();
     // 100+90+80+70 = 340 >= 330 after 4 signers.
     assert_eq!(flat.len(), 4);
@@ -142,7 +148,7 @@ fn plan_batches_chunks_of_five() {
     let data = table_bytes(&stakes);
     let table = Table::parse_any(&data).unwrap();
     let sigs: Vec<_> = votes.iter().map(|v| (*v, [1u8; 666])).collect();
-    let batches = plan_batches(&table, &|_| true, &sigs);
+    let batches = plan_batches(&table, &|_, _| true, &sigs);
     // 12 of 20 needed.
     assert_eq!(
         batches.iter().map(Vec::len).collect::<Vec<_>>(),
@@ -165,12 +171,71 @@ fn plan_batches_drops_unregistered_and_duplicates() {
         (votes[2], [5u8; 666]),
     ];
     let unreg = votes[1];
-    let batches = plan_batches(&table, &|v| *v != unreg, &sigs);
+    let batches = plan_batches(&table, &|v, _| *v != unreg, &sigs);
     let flat: Vec<_> = batches.into_iter().flatten().collect();
     assert_eq!(flat.len(), 2);
     assert_eq!(flat[0].1, votes[0]);
     assert_eq!(flat[0].2, [1u8; 666]); // first occurrence wins
     assert_eq!(flat[1].1, votes[2]);
+}
+
+#[test]
+fn build_v1_rejects_oversize_transaction() {
+    let payer = Keypair::new();
+    let items: Vec<(u16, Pubkey, [u8; 666])> = (0..7)
+        .map(|i| (i as u16, Pubkey::new_unique(), [7u8; 666]))
+        .collect();
+    let i = ix::verify(
+        &ix::quorum_address(9, &[0u8; 126]),
+        &Pubkey::new_unique(),
+        &items,
+    );
+    let r = tx::build_v1(&payer, &[i], unique_hash(), tx::VERIFY_CU, 128 * 1024, 0);
+    assert!(matches!(r, Err(tx::TxError::TooLarge { .. })), "{r:?}");
+}
+
+fn prepared_of(pk: &pqcrypto_falcon::falcon512::PublicKey) -> [u8; 1024] {
+    use pqcrypto_traits::sign::PublicKey as _;
+    let p = solana_falcon512::Falcon512Pubkey::<false>::try_from_slice(pk.as_bytes())
+        .unwrap()
+        .try_prepare_pubkey()
+        .unwrap();
+    let mut out = [0u8; 1024];
+    out.copy_from_slice(p.as_bytes());
+    out
+}
+
+#[test]
+fn signature_valid_accepts_real_and_rejects_tampered() {
+    let (pk, sk) = pqcrypto_falcon::falcon512::keypair();
+    let prepared = prepared_of(&pk);
+    let msg = [3u8; 126];
+    let sig = falcon_sign(&sk, &msg);
+    assert!(signature_valid(&prepared, &msg, &sig));
+    let mut bad = sig;
+    bad[100] ^= 1;
+    assert!(!signature_valid(&prepared, &msg, &bad));
+    let mut other = msg;
+    other[0] ^= 1;
+    assert!(!signature_valid(&prepared, &other, &sig));
+}
+
+#[test]
+fn plan_batches_drops_invalid_signature_and_still_reaches_quorum() {
+    let votes: Vec<Pubkey> = (0..10).map(|_| Pubkey::new_unique()).collect();
+    let stakes: Vec<_> = votes.iter().map(|v| (*v, 10u64)).collect();
+    let data = table_bytes(&stakes);
+    let table = Table::parse_any(&data).unwrap();
+    let (pk, sk) = pqcrypto_falcon::falcon512::keypair();
+    let prepared = prepared_of(&pk);
+    let msg = [5u8; 126];
+    let mut sigs: Vec<_> = votes.iter().map(|v| (*v, falcon_sign(&sk, &msg))).collect();
+    sigs[1].1[50] ^= 0xff; // rank 1 signs garbage
+    let batches = plan_batches(&table, &|_, s| signature_valid(&prepared, &msg, s), &sigs);
+    let flat: Vec<_> = batches.into_iter().flatten().collect();
+    // 6 of 10 equal stakes needed; rank 1 dropped, so ranks 0,2..=6.
+    let ranks: Vec<u16> = flat.iter().map(|x| x.0).collect();
+    assert_eq!(ranks, vec![0, 2, 3, 4, 5, 6]);
 }
 
 #[test]

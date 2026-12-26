@@ -28,8 +28,14 @@ use std::time::{Duration, Instant};
 
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use epoch_stakes::Table;
-use pq_quorum::{FalconKey, Latest, Quorum, FALCON_SIG_LEN, MESSAGE_LEN, THRESHOLD_BPS};
-use pq_quorum_client::{ix, quorum::plan_batches, registration, tx};
+use pq_quorum::{
+    FalconKey, Latest, Quorum, FALCON_SIG_LEN, MESSAGE_LEN, PREPARED_LEN, THRESHOLD_BPS,
+};
+use pq_quorum_client::{
+    ix,
+    quorum::{plan_batches, signature_valid},
+    registration, tx,
+};
 use pqcrypto_falcon::falcon512;
 use pqcrypto_traits::sign::{PublicKey as _, SecretKey as _};
 use serde_json::{json, Value};
@@ -412,7 +418,8 @@ fn register(
         rpc.blockhash()?,
         tx::REGISTER_CU,
         tx::DEFAULT_LOADED_DATA_LIMIT,
-    );
+        0,
+    )?;
     rpc.send(label, &raw, log)?;
     Ok(())
 }
@@ -604,7 +611,8 @@ fn local(rpc: &Rpc, ledger: &Path, dir: &Path, epoch_stakes_bin: &Path) -> Res<(
             rpc.blockhash()?,
             tx::LIGHT_CU,
             tx::DEFAULT_LOADED_DATA_LIMIT,
-        );
+            0,
+        )?;
         rpc.send("init_latest", &raw, &mut log)?;
     }
 
@@ -729,7 +737,8 @@ fn local(rpc: &Rpc, ledger: &Path, dir: &Path, epoch_stakes_bin: &Path) -> Res<(
         rpc.blockhash()?,
         tx::LIGHT_CU,
         tx::DEFAULT_LOADED_DATA_LIMIT,
-    );
+        0,
+    )?;
     rpc.send("open", &raw, &mut log)?;
 
     // Every validator signs the message with its Falcon key.
@@ -737,13 +746,27 @@ fn local(rpc: &Rpc, ledger: &Path, dir: &Path, epoch_stakes_bin: &Path) -> Res<(
         .iter()
         .map(|v| (v.vote, registration::falcon_sign(&v.falcon_sk, &msg)))
         .collect();
-    let registered = |_: &Pubkey| true;
+    // Screen each signature against the signer's on-chain prepared key: one
+    // invalid signature would fail a whole verify transaction.
+    let mut prepared: std::collections::HashMap<Pubkey, [u8; PREPARED_LEN]> = Default::default();
+    for v in &vals {
+        let (owner, data) = rpc
+            .account(&ix::falcon_key_address(&v.vote))?
+            .ok_or("FalconKey missing")?;
+        let k = FalconKey::parse(&owner.to_bytes(), &data).map_err(|e| format!("{e:?}"))?;
+        prepared.insert(v.vote, *k.prepared_key());
+    }
+    let accept = |vote: &Pubkey, sig: &[u8; FALCON_SIG_LEN]| {
+        prepared
+            .get(vote)
+            .is_some_and(|key| signature_valid(key, &msg, sig))
+    };
 
     // Signatures arrive in two waves: the four new validators, then the
     // bootstrap validator. Each wave is planned and cranked as it arrives.
     let mut final_seen = false;
     for (wave, upto) in [("wave 1 (val0..val3)", 4), ("wave 2 (+bootstrap)", 5)] {
-        let batches = plan_batches(&table, &registered, &sigs[..upto]);
+        let batches = plan_batches(&table, &accept, &sigs[..upto]);
         for (i, items) in batches.iter().enumerate() {
             let raw = tx::build_v1(
                 &payer,
@@ -751,7 +774,8 @@ fn local(rpc: &Rpc, ledger: &Path, dir: &Path, epoch_stakes_bin: &Path) -> Res<(
                 rpc.blockhash()?,
                 tx::VERIFY_CU,
                 tx::DEFAULT_LOADED_DATA_LIMIT,
-            );
+                0,
+            )?;
             let ranks: Vec<u16> = items.iter().map(|x| x.0).collect();
             rpc.send(
                 &format!("verify {wave} batch {i} ranks {ranks:?}"),

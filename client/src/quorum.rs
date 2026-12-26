@@ -3,18 +3,21 @@
 use std::collections::{HashMap, HashSet};
 
 use epoch_stakes::Table;
-use pq_quorum::{FALCON_SIG_LEN, MAX_VERIFY, THRESHOLD_BPS};
+use pq_quorum::{FALCON_SIG_LEN, MAX_VERIFY, MESSAGE_LEN, PREPARED_LEN, THRESHOLD_BPS};
+use solana_falcon512::{Falcon512PreparedPubkey, Falcon512Signature};
 use solana_pubkey::Pubkey;
 
 /// Turns collected signatures into `verify` batches of at most `MAX_VERIFY`.
 ///
-/// Signers missing from `table` or for which `registered` is false are
-/// dropped, as are repeat signers (the first signature wins). The rest are
+/// Signers missing from `table` or for which `accept(vote, sig)` is false are
+/// dropped (use it to screen unregistered signers and, via
+/// [`signature_valid`], bad signatures: one invalid signature fails a whole
+/// `verify` transaction), as are repeat signers (the first signature wins). The rest are
 /// ordered by rank and taken until their cumulative stake reaches the quorum
 /// threshold; later signers are not needed and are left out.
 pub fn plan_batches(
     table: &Table,
-    registered: &impl Fn(&Pubkey) -> bool,
+    accept: &impl Fn(&Pubkey, &[u8; FALCON_SIG_LEN]) -> bool,
     sigs: &[(Pubkey, [u8; FALCON_SIG_LEN])],
 ) -> Vec<Vec<(u16, Pubkey, [u8; FALCON_SIG_LEN])>> {
     let ranks: HashMap<[u8; 32], usize> = (0..table.len())
@@ -26,7 +29,7 @@ pub fn plan_batches(
         .iter()
         .filter_map(|(vote, sig)| {
             let rank = *ranks.get(&vote.to_bytes())?;
-            if rank > u16::MAX as usize || !registered(vote) || !seen.insert(*vote) {
+            if rank > u16::MAX as usize || !accept(vote, sig) || !seen.insert(*vote) {
                 return None;
             }
             Some((rank, *vote, *sig))
@@ -45,4 +48,21 @@ pub fn plan_batches(
         }
     }
     out.chunks(MAX_VERIFY).map(<[_]>::to_vec).collect()
+}
+
+/// Checks a Falcon-512 signature over `message` against a signer's stored
+/// prepared key (`FalconKey::prepared_key`), exactly as the program does.
+/// Malformed keys or signatures count as invalid.
+pub fn signature_valid(
+    prepared_key: &[u8; PREPARED_LEN],
+    message: &[u8; MESSAGE_LEN],
+    sig: &[u8; FALCON_SIG_LEN],
+) -> bool {
+    let Ok(sig) = Falcon512Signature::try_from_slice(sig) else {
+        return false;
+    };
+    let Ok(prepared) = Falcon512PreparedPubkey::<false>::try_from_slice(prepared_key) else {
+        return false;
+    };
+    sig.verify_with_prepared(message, prepared)
 }

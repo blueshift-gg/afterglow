@@ -42,7 +42,15 @@ replace a registered Falcon key immediately. See below.
 | `set_bls_recovery` | Falcon signature, current key | Turn BLS recovery off or on; off also clears any pending request |
 
 Every signed message is `"pq-quorum-<action>-v1" ‖ program ‖ vote ‖ … ‖ counter`
-and the per-key `counter` increases on each signed action, so nothing replays.
+and the per-key `counter` increases on each signed action, so a signature
+cannot be replayed against the same key on the same cluster.
+
+**Cross-cluster caveat.** `program` does not separate clusters: devnet and
+mainnet use the same program id (`9N2YhE1G6m2ZVUj7VTeG1NTEsnQZdgq1zp2pa72xggRc`).
+An operator who reuses the same authorized voter or Falcon keys on two clusters
+produces registration and rotation signatures that are valid on both. The
+impact is limited to installing that operator's own chosen keys. Use distinct
+keys per cluster, or deploy separate program ids.
 
 **Delayed recovery.** For a lost Falcon key or a vote account that changed
 hands, the BLS key can request a re-registration. It only takes effect two
@@ -93,17 +101,25 @@ about 170k CU per block on average.
 
 For the sidecar and API; there is no standalone CLI.
 
-- `ix`: instruction builders for all nine instructions and PDA helpers.
+- `ix`: instruction builders for all ten instructions and PDA helpers.
 - `registration`: derive the BLS key from the voter keypair
   (`derive_from_signer(voter, b"alpenglow")`), sign register/re-register
   messages with hints (`sign_register`, `sign_reregister`; serializable, so a
   validator can sign offline and anyone can submit), and Falcon-signed payloads
   for rotate, cancel and recovery.
 - `quorum::plan_batches`: from an epoch-stakes table and `(vote, signature)`
-  pairs, drop unregistered or repeat signers, order by rank and batch 5 per
-  `verify` until 60% is reached.
-- `tx::build_v1`: TXv1 transactions with the compute-unit and loaded-data
-  limits set.
+  pairs, drop repeat signers and any pair the `accept(&vote, &sig)` predicate
+  rejects, order by rank and batch 5 per `verify` until 60% is reached.
+  One invalid signature fails a whole `verify` transaction, so screen with
+  `quorum::signature_valid(prepared_key, message, sig)`: fetch each signer's
+  `FalconKey`, read `FalconKey::parse(..).prepared_key()` and check the
+  signature before planning.
+- `tx::build_v1`: TXv1 transactions with the compute-unit, loaded-data and
+  total priority fee (lamports, `0` = unset) set. It returns
+  `Err(TxError::TooLarge)` if the transaction exceeds `MAX_TX_LEN` (4096).
+
+`open` accepts any 126-byte message: it checks only the slot. Consumers must
+check the message prefix and version and the genesis hash themselves.
 
 ## Reading a quorum from another program
 

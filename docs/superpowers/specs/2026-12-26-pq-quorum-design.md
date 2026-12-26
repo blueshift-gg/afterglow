@@ -117,7 +117,7 @@ Decided in conversation:
 
 `counter` increases on every successful `register`, `rotate`,
 `request_reregister`, `cancel_reregister` and `set_bls_recovery`, and every signed message includes
-it, so no signed message can be replayed.
+it, so no signed message can be replayed on the same cluster.
 
 ### `register` (first registration)
 
@@ -137,7 +137,9 @@ The program:
 3. Builds the registration message:
    `"pq-quorum-register-v1" || program_id || vote || sha256(falcon_pubkey) || counter (u64 LE, 0 here)`.
    Registration always starts with `bls_recovery = 1`.
-   `program_id` separates clusters/deployments.
+   `program_id` separates deployments, not clusters: devnet and mainnet share
+   one program id, so an operator reusing keys across clusters produces
+   signatures valid on both (use distinct keys per cluster).
 4. Verifies the BLS signature exactly as Alpenglow's `solana-bls-signatures`
    does for `sign(message)`: public key in G1 (48 B compressed), signature in
    G2 (96 B compressed), DST `BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_`.

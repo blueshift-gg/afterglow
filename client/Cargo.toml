@@ -16,6 +16,7 @@ pqcrypto-traits = "0.3"
 serde = { version = "1", features = ["derive"] }
 sha2 = "0.10"
 solana-bls-signatures = { version = "4.1.0", features = ["solana-signer-derive"] }
+solana-falcon512 = "0.2.1"
 solana-hash = "4"
 solana-instruction = "4"
 solana-keypair = "4"
@@ -28,7 +29,6 @@ solana-signer = "4"
 base64 = "0.22"
 bs58 = "0.5"
 serde_json = "1"
-solana-falcon512 = "0.2.1"
 solana-stake-interface = { version = "5.1", features = ["bincode"] }
 solana-vote-interface = { version = "10", features = ["bincode"] }
 ureq = { version = "2", features = ["json"] }
