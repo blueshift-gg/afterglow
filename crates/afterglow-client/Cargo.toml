@@ -1,6 +1,6 @@
 [package]
 name = "afterglow-client"
-description = "Sidecar client for afterglow: instruction builders, registration signing, batch planning, TXv1 encoding."
+description = "Sidecar client for Afterglow: instruction builders, registration signing, batch planning, TXv1 encoding."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

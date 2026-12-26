@@ -14,7 +14,7 @@ quorum status (planned).
 
 Program id: `9N2YhE1G6m2ZVUj7VTeG1NTEsnQZdgq1zp2pa72xggRc`
 
-Design: [docs/superpowers/specs/2026-12-26-afterglow-design.md](docs/superpowers/specs/2026-12-26-afterglow-design.md)
+Design: [docs/superpowers/specs/2026-12-27-afterglow-design.md](docs/superpowers/specs/2026-12-27-afterglow-design.md)
 
 ## What it proves and why you can trust it
 
@@ -56,9 +56,11 @@ replace a registered Falcon key immediately. See below.
 | `finish_reregister` | anyone, from `pending_epoch + 2` | Install the key matching the pending hash |
 | `set_bls_recovery` | Falcon signature, current key | Turn BLS recovery off or on; off also clears any pending request |
 
-Every signed message is `"afterglow-<action>-v1" ‖ program ‖ vote ‖ … ‖ counter`
+Every signed message is `"pq-quorum-<action>-v1" ‖ program ‖ vote ‖ … ‖ counter`
 and the per-key `counter` increases on each signed action, so a signature
 cannot be replayed against the same key on the same cluster.
+The `pq-quorum-` prefix is kept from the project's earlier name for compatibility
+with existing registrations.
 
 **Cross-cluster caveat.** `program` does not separate clusters: devnet and
 mainnet use the same program id (`9N2YhE1G6m2ZVUj7VTeG1NTEsnQZdgq1zp2pa72xggRc`).
@@ -208,7 +210,7 @@ solana-test-validator --slots-per-epoch 64 --ledger <ledger> --rpc-port 18899 \
 cargo run --release -p afterglow-client --example e2e -- local \
   --rpc http://127.0.0.1:18899 --ledger <ledger> --dir <scratch>
 
-# Devnet registration (program deployed with deploy/afterglow-keypair.json)
+# Devnet registration (program deployed with deploy/pq_quorum-keypair.json)
 cargo run --release -p afterglow-client --example e2e -- devnet --dir <scratch>
 ```
 
