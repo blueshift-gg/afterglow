@@ -6,6 +6,14 @@ edition.workspace = true
 license.workspace = true
 publish = false
 
+[lib]
+name = "afterglow_server"
+path = "src/lib.rs"
+
+[features]
+# Exposes `fake::FakeChain`, an in-memory chain model, for load generation.
+mock = ["dep:solana-message"]
+
 [[bin]]
 name = "afterglow-server"
 path = "src/main.rs"
@@ -31,6 +39,7 @@ solana-falcon512 = "0.2.1"
 solana-hash = "4"
 solana-instruction = "4"
 solana-keypair = "4"
+solana-message = { version = "6", features = ["wincode"], optional = true }
 solana-pubkey = "4.1"
 solana-signature = "3"
 solana-signer = "4"

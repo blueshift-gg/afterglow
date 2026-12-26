@@ -69,6 +69,11 @@ impl<K: Hash + Eq + Clone> RateLimiter<K> {
     pub fn len(&self) -> usize {
         self.buckets.lock().unwrap().map.len()
     }
+
+    #[cfg(test)]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
 }
 
 /// The rate-limit key for a client address: IPv4 as is (also when

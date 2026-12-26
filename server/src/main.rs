@@ -4,23 +4,6 @@
 //! configured, finalizes them onchain, closes superseded quorums and submits
 //! registrations and key actions for validators. In-memory and best effort.
 
-mod chain;
-mod config;
-#[cfg(test)]
-mod fake;
-mod finalizer;
-mod http;
-mod ingest;
-mod metrics;
-mod purger;
-mod ratelimit;
-mod state;
-mod submit;
-#[cfg(test)]
-mod tests;
-mod tx;
-mod verify;
-
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -29,11 +12,12 @@ use std::time::Duration;
 use anyhow::{bail, Result};
 use clap::Parser;
 
-use crate::chain::{Chain, RpcChain};
-use crate::config::{parse_hash, read_keypair, Config};
-use crate::http::{router, App};
-use crate::state::State;
-use crate::tx::Payer;
+use afterglow_server::chain::{Chain, RpcChain};
+use afterglow_server::config::{parse_hash, read_keypair, Config};
+use afterglow_server::http::{router, App};
+use afterglow_server::state::State;
+use afterglow_server::tx::Payer;
+use afterglow_server::{finalizer, purger};
 
 const DEFAULT_CONFIG: &str = "/etc/afterglow/server.toml";
 /// How often the finalizer looks for a candidate (about one slot).

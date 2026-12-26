@@ -64,6 +64,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "afterglow-loadgen"
+version = "0.1.0"
+dependencies = [
+ "afterglow",
+ "afterglow-client",
+ "afterglow-core",
+ "afterglow-server",
+ "anyhow",
+ "axum",
+ "bs58",
+ "clap",
+ "hex",
+ "pqcrypto-falcon",
+ "pqcrypto-traits",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "solana-falcon512",
+ "solana-keypair",
+ "solana-pubkey 4.4.0",
+ "tokio",
+]
+
+[[package]]
 name = "afterglow-plugin"
 version = "0.1.0"
 dependencies = [

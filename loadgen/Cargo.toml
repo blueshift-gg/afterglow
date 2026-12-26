@@ -1,0 +1,35 @@
+[package]
+name = "afterglow-loadgen"
+description = "Load generator for the Afterglow server's attestation ingest."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+name = "afterglow_loadgen"
+path = "src/lib.rs"
+
+[[bin]]
+name = "afterglow-loadgen"
+path = "src/main.rs"
+
+[dependencies]
+afterglow = { path = "../crates/afterglow" }
+afterglow-client = { path = "../crates/afterglow-client" }
+afterglow-core = { path = "../crates/afterglow-core" }
+afterglow-server = { path = "../server", features = ["mock"] }
+anyhow = "1"
+axum = "0.8"
+bs58 = "0.5"
+clap = { version = "4", features = ["derive"] }
+hex = "0.4"
+pqcrypto-falcon = "0.4"
+pqcrypto-traits = "0.3"
+reqwest = { version = "0.13", features = ["json"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+solana-falcon512 = "0.2.1"
+solana-keypair = "4"
+solana-pubkey = "4.1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync"] }
