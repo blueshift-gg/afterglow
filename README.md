@@ -58,7 +58,7 @@ replace a registered Falcon key immediately. See below.
 | `rotate` | Falcon signature, current key | Replace the key now; clears any pending re-registration |
 | `request_reregister` | BLS key of the vote account | Start a delayed replacement (fails if `bls_recovery = 0`) |
 | `cancel_reregister` | Falcon signature, current key | Clear the pending request |
-| `finish_reregister` | anyone, from `pending_epoch + 2` | Install the key matching the pending hash |
+| `finish_reregister` | anyone, from `pending_epoch + 2` | Install the key matching the pending hash; `counter` increases |
 | `set_bls_recovery` | Falcon signature, current key | Turn BLS recovery off or on; off also clears any pending request |
 
 Every signed message is `"pq-quorum-<action>-v1" ‖ program ‖ vote ‖ … ‖ counter`
@@ -383,8 +383,10 @@ For the sidecar and API; there is no standalone CLI.
   total priority fee (lamports, `0` = unset) set. It returns
   `Err(TxError::TooLarge)` if the transaction exceeds `MAX_TX_LEN` (4096).
 
-`open` accepts any 126-byte message: it checks only the slot. Consumers must
-check the message prefix and version and the genesis hash themselves.
+`open` accepts only a 126-byte message that starts with the Afterglow v1
+header (`afterglow-attestation` and version 1), so a quorum, and `Latest`,
+is always over an attestation. The program cannot see the genesis hash:
+consumers must check it themselves.
 
 ## Reading a quorum from another program
 

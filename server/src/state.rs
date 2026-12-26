@@ -65,7 +65,8 @@ pub struct KeyEntry {
     pub refresh_at: Instant,
     /// Assigned by the cache: a fresh value on every change of `vote`'s key
     /// (new counter, new bytes, or removal then re-adding), so it tells
-    /// keys apart even when `finish_reregister` keeps the counter. Ignored
+    /// keys apart even if the counter is the same (before the program bumped
+    /// it in `finish_reregister`, it could be). Ignored
     /// on input to [`State::apply_fetched`].
     pub generation: u64,
 }

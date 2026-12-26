@@ -388,7 +388,7 @@ impl FakeState {
                 let (prepared, counter) = w.falcon_keys[&vote];
                 let meta = w.key_meta.get(&vote).copied().unwrap_or_default();
                 let v = vote.to_bytes();
-                let (new_key, bump, new_meta) = match tag {
+                let (new_key, new_meta) = match tag {
                     ROTATE => {
                         let pk = d.get(..FALCON_PK_LEN).ok_or("BadInstruction")?;
                         let new = prepare_falcon(pk).ok_or("BadFalconKey")?;
@@ -398,7 +398,6 @@ impl FakeState {
                         }
                         (
                             new,
-                            true,
                             KeyMeta {
                                 pending: None,
                                 ..meta
@@ -413,7 +412,6 @@ impl FakeState {
                         }
                         (
                             prepared,
-                            true,
                             KeyMeta {
                                 pending: None,
                                 ..meta
@@ -429,7 +427,6 @@ impl FakeState {
                         let pending = if enabled { meta.pending } else { None };
                         (
                             prepared,
-                            true,
                             KeyMeta {
                                 pending,
                                 bls_recovery: enabled,
@@ -447,7 +444,6 @@ impl FakeState {
                         let new = prepare_falcon(d).ok_or("BadFalconKey")?;
                         (
                             new,
-                            false,
                             KeyMeta {
                                 pending: None,
                                 ..meta
@@ -455,8 +451,7 @@ impl FakeState {
                         )
                     }
                 };
-                w.falcon_keys
-                    .insert(vote, (new_key, counter + u64::from(bump)));
+                w.falcon_keys.insert(vote, (new_key, counter + 1));
                 w.key_meta.insert(vote, new_meta);
             }
             REQUEST_REREGISTER => {

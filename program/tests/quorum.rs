@@ -391,6 +391,19 @@ fn open_rejects_slot_mismatch() {
     assert_err(&r, Error::WrongPda);
 }
 
+/// Refuses a quorum over anything but an Afterglow v1 attestation, so
+/// `Latest` can never point at another kind of signed message.
+#[test]
+fn open_rejects_other_message_kinds() {
+    let mut env = Env::new(&small_stakes(), 0);
+    for at in [0, 21] {
+        let mut msg = message(64, 1);
+        msg[at] ^= 1;
+        let ix = open_ix(&env.payer, &quorum_pda(64, &msg).0, &env.table, &msg);
+        assert_err(&env.run(&ix), Error::BadInstruction);
+    }
+}
+
 /// A zeroed `previous` (an epoch was skipped) has `count == 0`, and its
 /// epoch 0 would otherwise match slot 64.
 #[test]

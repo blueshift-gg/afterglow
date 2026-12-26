@@ -376,7 +376,7 @@ async fn same_counter_new_bytes_between_verify_and_store_is_refused() {
     let e = Env::new(&[3, 1]);
     let v = &e.vals[0];
     e.accept(post(v, TIP - 64, 1)).await.unwrap(); // caches key A (counter 0)
-                                                   // finish_reregister installs key C without bumping the counter.
+                                                   // Key C with the same counter (an old finish_reregister).
     let c = val();
     let (vote, c_prepared) = (v.vote, c.prepared);
     e.state.set_before_store(Box::new(move |st: &State| {
@@ -1736,7 +1736,7 @@ async fn reregistration_actions_are_checked_offchain() {
     assert_eq!(s, StatusCode::ACCEPTED, "{body}");
     let (prepared, counter) = app.chain.with(|c| c.falcon_keys[&vote]);
     assert_eq!(prepared, crate::verify::prepare_falcon(&new_pk).unwrap());
-    assert_eq!(counter, 1);
+    assert_eq!(counter, 2);
     assert!(app.chain.with(|c| c.sent.iter().all(|t| t.ok)));
 }
 

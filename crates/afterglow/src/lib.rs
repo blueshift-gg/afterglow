@@ -79,6 +79,8 @@ pub const CLOSE: u8 = 8;
 pub const INIT_LATEST: u8 = 9;
 
 pub const MESSAGE_LEN: usize = 126;
+/// Every attestation message starts with this: the domain tag and version 1.
+pub const MESSAGE_HEADER: [u8; 22] = *b"afterglow-attestation\x01";
 pub const FALCON_PK_LEN: usize = 897;
 pub const FALCON_SIG_LEN: usize = 666;
 pub const BLS_SIG_LEN: usize = 96;

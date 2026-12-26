@@ -10,7 +10,7 @@ use pinocchio::{cpi::Seed, error::ProgramError, AccountView, Address, ProgramRes
 use afterglow::stakes::{StakeSet, StakesError};
 use afterglow::{
     quorum_len, FalconKey, Quorum, FALCON_SIG_LEN, LATEST_DISC, LATEST_LEN, LATEST_SEED, L_BUMP,
-    L_MESSAGE_HASH, L_QUORUM, L_SLOT, MAX_VERIFY, MESSAGE_LEN, PREPARED_LEN, QUORUM_DISC,
+    L_MESSAGE_HASH, L_QUORUM, L_SLOT, MAX_VERIFY, MESSAGE_HEADER, MESSAGE_LEN, PREPARED_LEN, QUORUM_DISC,
     QUORUM_SEED, Q_BITMAP, Q_BITMAP_LEN, Q_BUMP, Q_EPOCH, Q_MESSAGE, Q_OPENER, Q_SIGNED, Q_SIGNERS,
     Q_SLOT, Q_STATUS, Q_TABLE, Q_TOTAL, THRESHOLD_BPS,
 };
@@ -152,13 +152,14 @@ pub fn init_latest(
 
 /// Accounts: payer (signer, writable), quorum PDA (writable), epoch-stakes
 /// `current` or `previous` (whichever holds the slot's epoch), system
-/// program. Data: the 126-byte message. The account's address is recorded in
-/// the quorum's `table` field.
+/// program. Data: the 126-byte message, which must start with
+/// `MESSAGE_HEADER`. The account's address is recorded in the quorum's
+/// `table` field.
 pub fn open(program_id: &Address, accounts: &mut [AccountView], data: &[u8]) -> ProgramResult {
     let [payer, quorum, table, _system, ..] = accounts else {
         return Err(ProgramError::NotEnoughAccountKeys);
     };
-    if data.len() != MESSAGE_LEN {
+    if data.len() != MESSAGE_LEN || data[..MESSAGE_HEADER.len()] != MESSAGE_HEADER {
         return Err(Error::BadInstruction.into());
     }
     if !payer.is_signer() {

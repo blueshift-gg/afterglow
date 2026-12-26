@@ -58,6 +58,7 @@ dependencies = [
 name = "afterglow-core"
 version = "0.1.0"
 dependencies = [
+ "afterglow",
  "afterglow-client",
  "serde",
  "serde_json",

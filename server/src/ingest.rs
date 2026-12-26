@@ -9,7 +9,7 @@ use std::time::Instant;
 use afterglow::{FALCON_SIG_LEN, MESSAGE_LEN};
 use afterglow_client::quorum::signature_valid;
 use afterglow_core::api::{AttestationPost, CheckpointState};
-use afterglow_core::{Attestation, ATTESTATION_DOMAIN, ATTESTATION_VERSION, WINDOW};
+use afterglow_core::{Attestation, MESSAGE_HEADER, WINDOW};
 use sha2::{Digest, Sha256};
 use solana_pubkey::Pubkey;
 
@@ -130,9 +130,7 @@ async fn check_and_store(
     let vote = Pubkey::from_str(&post.vote).map_err(|_| Reject::BadEncoding)?;
     let message: [u8; MESSAGE_LEN] = decode_hex(&post.message)?;
     let sig: [u8; FALCON_SIG_LEN] = decode_hex(&post.signature)?;
-    if &message[..ATTESTATION_DOMAIN.len()] != ATTESTATION_DOMAIN
-        || message[ATTESTATION_DOMAIN.len()] != ATTESTATION_VERSION
-    {
+    if message[..MESSAGE_HEADER.len()] != MESSAGE_HEADER {
         return Err(Reject::BadEncoding);
     }
     let genesis = chain.genesis().await.map_err(unavailable)?;

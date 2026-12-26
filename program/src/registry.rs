@@ -310,7 +310,8 @@ pub fn cancel_reregister(
 }
 
 /// Accounts: falcon_key (writable). Data: `new_pk[897]`. Permissionless once
-/// the delay has passed; the key must match the pending hash.
+/// the delay has passed; the key must match the pending hash. Bumps the
+/// counter like every other key change, so it names one key for good.
 pub fn finish_reregister(
     program_id: &Address,
     accounts: &mut [AccountView],
@@ -322,7 +323,7 @@ pub fn finish_reregister(
     if data.len() != FALCON_PK_LEN {
         return Err(Error::BadInstruction.into());
     }
-    load_key(program_id, falcon_key)?;
+    let (_, counter) = load_key(program_id, falcon_key)?;
     let pending = pending_hash(falcon_key)?;
     let pending_epoch = le_u64(&falcon_key.try_borrow()?, FK_PENDING_EPOCH);
     if Clock::get()?.epoch < pending_epoch.saturating_add(REREGISTER_DELAY_EPOCHS) {
@@ -333,7 +334,9 @@ pub fn finish_reregister(
     }
     let prepared = prepare_falcon(data)?;
     let mut d = falcon_key.try_borrow_mut()?;
-    install_key(&mut d, &prepared)
+    install_key(&mut d, &prepared)?;
+    bump_counter(&mut d, counter);
+    Ok(())
 }
 
 /// Accounts: falcon_key (writable). Data: `enabled u8 ‖ falcon_sig[666]`.

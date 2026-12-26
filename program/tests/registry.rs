@@ -318,7 +318,7 @@ fn reregister_flow_after_two_epochs() {
     let r = env.run(&env.finish_ix(&pk2));
     assert!(r.program_result.is_ok(), "{:?}", r.program_result);
     env.fk(|k| {
-        assert_eq!(k.counter(), 2);
+        assert_eq!(k.counter(), 3);
         assert_eq!(k.pending_key_hash(), None);
         assert_eq!(k.prepared_key().to_vec(), Env::prepared(&pk2));
         assert_eq!(k.registered_slot(), env.m.sysvars().clock.slot);
