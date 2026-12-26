@@ -11,11 +11,25 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 afterglow-core = { path = "../crates/afterglow-core" }
-agave-geyser-plugin-interface = "=8.0.0"
+# The geyser interface must match the validator's Agave release exactly (see
+# README, "Geyser plugin"). Pick exactly one feature; for a non-default one use
+# `--no-default-features --features agave-4-4`.
+agp5 = { package = "agave-geyser-plugin-interface", version = "=5.0.0", optional = true }
+agp6 = { package = "agave-geyser-plugin-interface", version = "=6.0.0", optional = true }
+agp8 = { package = "agave-geyser-plugin-interface", version = "=8.0.0", optional = true }
 libc = "0.2"
 log = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+
+[features]
+default = ["agave-4-5"]
+# Agave 4.4.x (geyser interface 5.0.0).
+agave-4-4 = ["dep:agp5"]
+# Agave 4.5.x (geyser interface 6.0.0).
+agave-4-5 = ["dep:agp6"]
+# Agave 5.0 (geyser interface 8.0.0).
+agave-5-0 = ["dep:agp8"]
 
 [dev-dependencies]
 solana-hash = "4.7.0"

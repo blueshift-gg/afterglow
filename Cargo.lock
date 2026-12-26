@@ -92,7 +92,9 @@ name = "afterglow-plugin"
 version = "0.1.0"
 dependencies = [
  "afterglow-core",
- "agave-geyser-plugin-interface",
+ "agave-geyser-plugin-interface 5.0.0",
+ "agave-geyser-plugin-interface 6.0.0",
+ "agave-geyser-plugin-interface 8.0.0",
  "libc",
  "log",
  "serde",
@@ -197,6 +199,44 @@ dependencies = [
 
 [[package]]
 name = "agave-geyser-plugin-interface"
+version = "5.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "71a938d2ff613006f35792369d7a85e8a2905b19d5c69e50814c4472d8269e24"
+dependencies = [
+ "log",
+ "solana-bls-signatures",
+ "solana-clock",
+ "solana-hash",
+ "solana-message 5.1.0",
+ "solana-pubkey 4.4.0",
+ "solana-reward-info 7.0.0",
+ "solana-signature",
+ "solana-transaction 5.1.0",
+ "solana-transaction-error",
+ "thiserror 2.0.24",
+]
+
+[[package]]
+name = "agave-geyser-plugin-interface"
+version = "6.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a91c20a2247c7c7597bf38599b3a2d99292218ced923487c390357b37059722f"
+dependencies = [
+ "log",
+ "solana-bls-signatures",
+ "solana-clock",
+ "solana-hash",
+ "solana-message 6.0.0",
+ "solana-pubkey 4.4.0",
+ "solana-reward-info 9.0.0",
+ "solana-signature",
+ "solana-transaction 6.0.0",
+ "solana-transaction-error",
+ "thiserror 2.0.24",
+]
+
+[[package]]
+name = "agave-geyser-plugin-interface"
 version = "8.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "697f615044b06f88a2cead13f4a1e4a23d23b724a0916ac713b9fbda2df46252"
@@ -207,7 +247,7 @@ dependencies = [
  "solana-hash",
  "solana-message 6.0.0",
  "solana-pubkey 4.4.0",
- "solana-reward-info",
+ "solana-reward-info 9.0.0",
  "solana-signature",
  "solana-transaction 6.0.0",
  "solana-transaction-error",
@@ -4059,6 +4099,12 @@ dependencies = [
  "solana-sysvar-id",
  "wincode",
 ]
+
+[[package]]
+name = "solana-reward-info"
+version = "7.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0d20f0760fe5f41208593d5111a13dff725a0b1af9986924c4a4ce5461520d0d"
 
 [[package]]
 name = "solana-reward-info"

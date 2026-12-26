@@ -117,7 +117,10 @@ impl GeyserPlugin for AfterglowPlugin {
 
         self.loaded = Some(Loaded { events: tx, worker });
         log::info!(
-            "afterglow: loaded (socket {}, max_queue {})",
+            "afterglow: loaded v{} (agave-geyser-plugin-interface {}, Agave {}.x; socket {}, max_queue {})",
+            env!("CARGO_PKG_VERSION"),
+            crate::GEYSER_INTERFACE_VERSION,
+            crate::AGAVE_RELEASE,
             cfg.socket.display(),
             cfg.max_queue
         );

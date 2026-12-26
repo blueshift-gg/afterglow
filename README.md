@@ -150,23 +150,37 @@ queues and are dropped (and counted) when full. While the sidecar is away,
 up to `max_queue` frames wait and are delivered oldest first when it
 reconnects.
 
-**Build it against your validator's geyser interface.** A geyser plugin is a
-Rust `cdylib` loaded into the validator process; its
-`agave-geyser-plugin-interface` version must be the one your Agave release
-uses, or the validator crashes at startup (a mismatched vtable; seen live as
-a SIGBUS in `GeyserPluginService::new`). The pin in `plugin/Cargo.toml`
-is `=8.0.0` (Agave 5.0 betas). For other releases change the pin and
-rebuild:
+**Build it for your validator's Agave release.** A geyser plugin is a Rust
+`cdylib` loaded into the validator process and called through a
+`dyn GeyserPlugin` vtable, which is not a stable ABI. Two things must match
+the validator exactly, or it crashes at load (seen live as a SIGBUS in
+`GeyserPluginService::new`, before the plugin logs anything):
 
-| Agave | `agave-geyser-plugin-interface` |
-|---|---|
-| 4.4.x (solana-cli 4.4.1 test validator) | `=5.0.0` |
-| 4.5.x | `=6.0.0` |
-| 5.0.0-alpha / beta | `=8.0.0` (current pin) |
+- the `agave-geyser-plugin-interface` version, chosen with a Cargo feature
+  (exactly one may be enabled):
+
+  | Agave | Feature | Interface | Status |
+  |---|---|---|---|
+  | 4.4.x | `agave-4-4` | `=5.0.0` | verified live on the solana-cli 4.4.1 test validator |
+  | 4.5.x (devnet, mainnet) | `agave-4-5` (default) | `=6.0.0` | compile-verified only |
+  | 5.0 (alpha / beta) | `agave-5-0` | `=8.0.0` | compile-verified only |
+
+- the Rust compiler: build with the same `rustc` as the Agave release (the
+  version in that release's `rust-toolchain.toml`), e.g.
+  `cargo +1.xx.y build ...`.
 
 ```sh
-cargo build --release -p afterglow-plugin   # target/release/libafterglow_plugin.so (.dylib on macOS)
+# Agave 4.5.x (default feature): target/release/libafterglow_plugin.so (.dylib on macOS)
+cargo build --release -p afterglow-plugin
+# Agave 4.4.x or 5.0: the default feature must be switched off, or two are enabled
+cargo build --release -p afterglow-plugin --no-default-features --features agave-4-4
+cargo build --release -p afterglow-plugin --no-default-features --features agave-5-0
 ```
+
+On load the plugin logs its version and interface, e.g. `afterglow: loaded
+v0.1.0 (agave-geyser-plugin-interface 6.0.0, Agave 4.5.x; ...)`; if the
+validator dies before that line, rebuild with the matching feature and
+toolchain.
 
 Config (JSON), passed with `--geyser-plugin-config <file>`:
 
@@ -260,7 +274,8 @@ fabricated footers.
 not expose a block's bank hash or block-final certificate (`getBlock`
 returns only `blockHeight`, `blockTime`, `blockhash`, `parentSlot` and
 `previousBlockhash`; checked live on devnet, Agave 4.5.0, 2026-12-27). There is no Geyser-stream source because no stream exposing
-footers is available. The plugin is the only way to get footers.
+footers is available. The plugin socket is the only supported footer source
+today; whether to add RPC or Geyser-stream sources is pending a decision.
 
 Metrics (`afterglow_sidecar_*`): `footers_seen`, `windows_signed`, `posts_ok`,
 `posts_failed` (each failed attempt), `posts_rejected`, `posts_expired`,
@@ -427,7 +442,8 @@ cargo build-sbf --manifest-path program/Cargo.toml && cargo build --release -p e
 
 # Local: plugin -> sidecars -> server -> program, until Latest advances 3 times.
 EPOCH_STAKES_DIR=../epoch-stakes-program scripts/e2e-local.sh /tmp/afterglow-e2e
-#   PLUGIN_LIB=<plugin built for your test validator's geyser interface (see the operator guide)>
+#   The script builds the plugin with `--no-default-features --features agave-4-4` (solana-cli 4.4.x
+#   test validator) unless PLUGIN_LIB=<plugin built for your test validator's Agave release> is set.
 #   SOCK_DIR=<short directory for the Unix sockets>  ADVANCES=3  SLOTS_PER_EPOCH=128
 
 # Devnet: a BLS vote account, then register through the server or directly.
@@ -458,8 +474,9 @@ staked account shares one, so each gets its own identity.
 
 solana-cli 4.4.1 test validator with `--alpenglow`, 128 slots per epoch
 (about 0.3 s slots), the plugin built against `agave-geyser-plugin-interface`
-`=5.0.0` (the version agave 4.4.x uses; the committed `=8.0.0` build crashes
-this validator at load, see the operator guide). Footers, roots and
+`=5.0.0` (the version agave 4.4.x uses, now the `agave-4-4` feature; the
+then-committed `=8.0.0` build crashed this validator at load, see the
+operator guide). Footers, roots and
 block-final certificates are the validator's own: nothing is synthesized.
 The plugin delivered every finalized block to all five sidecars
 (`footers_seen` 814 each, `windows_skipped` 0).
