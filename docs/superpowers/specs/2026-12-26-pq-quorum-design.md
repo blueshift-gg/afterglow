@@ -273,7 +273,8 @@ the table address, allocates the bitmap.
 
 ### `verify`
 
-Accounts: quorum (writable), epoch-stakes table, then up to 5 `FalconKey` PDAs.
+Accounts: quorum (writable), epoch-stakes table, latest (writable), then up to
+5 `FalconKey` PDAs.
 The fee payer is only the transaction's fee payer.
 
 Data: up to 5 × `(rank: u16, signature: [u8; 666])`, in the same order as the
@@ -296,17 +297,44 @@ Verifying after final is allowed (adds signers, for completeness) or rejected;
 
 Requires `quorum.table` to equal the passed table.
 
-Budget per transaction (TXv1): 9 addresses (fee payer, program, quorum, table,
-5 PDAs) = 288 B; 5 × 668 = 3,340 B of data; ~126 B other; **~3,754 B**.
+Budget per transaction (TXv1): 10 addresses (fee payer, program, quorum, table,
+latest, 5 PDAs) = 320 B; 5 × 668 = 3,340 B of data; ~127 B other; **~3,787 B**.
 Compute ~5 × 177.7k ≈ 890k CU (measured: 177,746 CU per standard verify with a
 prepared key on SBPF v3) plus account checks; the transaction sets its CU limit
 accordingly.
 
+### Account: `Latest`, PDA `["latest"]` (the last verified QC)
+
+| Field | Type | Notes |
+|---|---|---|
+| discriminator | [u8; 8] | `sha256("account:Latest")[..8]` |
+| slot | u64 | slot of the latest final quorum |
+| quorum | Pubkey | that quorum account |
+| message_hash | [u8; 32] | sha256 of its message |
+| bump | u8 | |
+
+Created once by a permissionless `init_latest` (payer, latest PDA, system
+program). `verify` takes it as a writable account; when a batch turns a quorum
+final and `quorum.slot > latest.slot`, it records that quorum. Consumers read
+this account to get the newest QC.
+
+### Operating model (user, 2026-12-26)
+
+Validators run a sidecar on Geyser and attest to a checkpoint every 64 slots
+(the last block of a leader-schedule window; ~12.8 s at 200 ms blocks). They
+publish Falcon signatures to Blueshift's API, which also submits their BLS
+registrations. The API accumulates attestations per checkpoint and submits the
+quorum onchain once 60% of stake has signed; it drops a checkpoint once it is
+640 slots old. **Staleness is offchain only**: the program has no age checks
+and assumes validators do not sign checkpoints older than 640 slots. The
+program does not enforce the 64-slot cadence either; the sidecar and API
+choose the slots (my call, to keep the program lean; easy to add later).
+
 ### `close`
 
-Quorums: closable by anyone once `current_epoch >= quorum.epoch + 3`, rent to
-`opener` (same rule as epoch-stakes tables, so a quorum never outlives its
-table without warning). Registry PDAs are never closed by this program.
+A quorum is closable by anyone once it is superseded: `latest.slot >
+quorum.slot` (final or not). Rent goes to `opener`. Accounts: quorum (w),
+opener (w), latest. Registry PDAs and `Latest` are never closed.
 
 ## Reader crate `pq-quorum`
 
@@ -343,9 +371,9 @@ not render Codama account data today; that is accepted.
 ## Cost (for the user's cadence decision)
 
 Per quorum on mainnet today: ~60 signers, ~12 transactions, ~10.7M CU,
-12 × 5,000 lamports base fees plus priority fees, and ~0.003 SOL rent locked
-for 3 epochs. Doing every slot (432,000 per epoch) would use roughly 18% of
-every block's compute; checkpoints are the realistic cadence.
+12 × 5,000 lamports base fees plus priority fees, ~0.003 SOL rent until the next
+QC supersedes it. At one checkpoint per 64 slots that is ~170k CU per block on
+average.
 
 ## Builder notes
 
