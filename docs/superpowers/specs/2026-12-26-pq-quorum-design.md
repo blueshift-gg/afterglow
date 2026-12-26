@@ -1,0 +1,344 @@
+# pq-quorum design
+
+## Intent
+
+A public, permissionless Solana program that proves, onchain, that at least
+60% of an epoch's stake signed an Afterglow attestation with post-quantum
+(Falcon-512) keys.
+
+Two parts:
+
+1. **Registry.** Any validator binds a Falcon-512 public key to its vote
+   account. The binding lives in a PDA derived from the vote account and is
+   authorized by a BLS signature from the BLS key already stored in that vote
+   account (SIMD-0387). Anyone can submit it; the validator only signs.
+2. **Quorum.** For a given slot and Afterglow message, anyone submits batches
+   of validators' Falcon signatures. The program verifies each against the
+   signer's registered key, sets the signer's bit in a bitmap indexed by its
+   rank in that epoch's epoch-stakes table, adds its stake, and marks the
+   quorum final at >= 60% of the table's total stake.
+
+It builds on the epoch-stakes program (`66KR3f9vBBs1DRG18E6V7pG7zqyN8ZoKJagQasWWrQp5`,
+repo `../epoch-stakes`), which publishes a verified, canonical
+`(vote, stake)` table per epoch sorted by `(stake desc, vote asc)`.
+
+## Goals
+
+- Permissionless registration authorized by each vote account's BLS key, using
+  standard Alpenglow BLS signing (validators need no new signing scheme).
+- Standard Falcon-512 everywhere: 666-byte padded signatures with their own
+  random nonce. Validators' Falcon signers need nothing beyond standard Falcon.
+- Quorum proofs in about 12 transactions per slot on mainnet (5 signatures per
+  4 KiB TXv1 transaction, highest stake first).
+- A `no_std` reader crate so other programs can check a quorum in a few lines.
+- A CLI that registers a validator and cranks a quorum from a set of signatures.
+- Accounts readable on Solana Explorer (see Constraints).
+
+## Non-goals
+
+- Changing Afterglow's signer from ML-DSA-44 to Falcon-512 or wiring the
+  aggregator to this program. That is Afterglow work; this project takes
+  signatures as input.
+- Deciding which slots get quorums (every slot, checkpoints, on demand). The
+  program is agnostic; see Cost.
+- Shared nonces, signature grinding, or denser signature encodings. All were
+  considered and dropped (see Approaches).
+- Historical epochs: a quorum needs that epoch's epoch-stakes table to exist.
+
+## Anti-goals
+
+- Any trusted party. Every write is checked against onchain state: the vote
+  account's BLS key, the epoch-stakes table, and signatures.
+- A design that fails as soon as a quantum attacker exists. Once a Falcon key is
+  registered, a classical signature (BLS) alone must not be able to replace it.
+- Non-standard cryptography. Hash-to-curve is RFC 9380 exactly; Falcon is
+  round-3 Falcon-512 exactly.
+
+## Constraints
+
+- Mainnet and devnet have Vote State v4, SIMD-0387 (BLS key in vote account)
+  and SIMD-0388 (BLS12-381 syscalls) active. As of 2026-12-26 every mainnet
+  vote account (637, 100% of stake) and every devnet one (23) has a BLS key set.
+- Transactions are TXv1 (SIMD-0385): up to 4096 bytes, **no address lookup
+  tables**, compute-unit limit and loaded-accounts-data-size limit must be set
+  in the config mask (unset means 0).
+- Build for SBPF v3 (`cargo build-sbf --arch v3`, the default). Test with
+  Mollusk 0.18.1. Follow epoch-stakes' pins: Agave runtime crates `~4.4`,
+  `SBF_OUT_DIR` via `.cargo/config.toml`.
+- Pinocchio, like epoch-stakes.
+- Falcon verification: `solana-falcon512` (`../solana-falcon512`, published
+  crate). Do not modify that repo (it has uncommitted work); depend on the
+  published version.
+- No `big_mod_exp` syscall (not active on mainnet) and no hash-to-curve
+  syscall. SIMD-0388 offers G1/G2 add/sub (no subgroup check), multiply
+  (rejects points outside the subgroup), decompress (rejects points outside the
+  subgroup), validate, and a pairing product.
+- Default branch `master`. Mainnet deploys only with the user.
+
+## Approaches
+
+Decided in conversation:
+
+- **Signature format.** Considered: a shared per-slot nonce (one hash per
+  transaction, signatures ~614 B, ~82.7k CU each after the first), plus either
+  arithmetic coding of s2 or grinding to a length cap to fit 6 per transaction.
+  Dropped for **standard 666-byte signatures, 5 per transaction**: no
+  determinism requirement on signers (two different signatures for one shared
+  target leak a short lattice vector; a hot spare on different floating-point
+  behaviour would do it), no signer changes, fits with room to spare.
+- **Pre-hashing the message** to 32 bytes to save one SHAKE absorb
+  (~10k CU/signature, ~5%): dropped as not worth it. Validators sign the
+  126-byte Afterglow message directly.
+- **Where stake comes from.** Considered `sol_get_epoch_stake` directly with a
+  registration-index bitmap (fewer bytes, but a quorum must finish inside its
+  epoch). With 5 signatures per transaction the byte savings no longer matter,
+  so: **the epoch-stakes table, with each signer's rank sent alongside its
+  signature.** No per-epoch indexing crank.
+- **Registration authority.** Considered Ed25519 from the authorized voter or
+  withdrawer (trivial onchain). The user chose **the vote account's BLS key**.
+- **Lookup tables** for the Falcon PDAs: ruled out, incompatible with TXv1.
+
+## Registry
+
+### Account: `FalconKey`, PDA `["falcon", vote]`
+
+| Field | Type | Notes |
+|---|---|---|
+| discriminator | [u8; 8] | Anchor-style, see Constraints/Explorer |
+| vote | Pubkey | the vote account |
+| counter | u64 | registrations/rotations so far; replay protection |
+| registered_slot | u64 | slot of the last key change |
+| pending_key_hash | [u8; 32] | sha256 of a pending re-registration's raw key; zero if none |
+| pending_epoch | u64 | epoch the pending re-registration was requested |
+| bump | u8 | |
+| prepared_key | [u16; 512] (1024 B) | Falcon-512 public key in prepared (NTT) form |
+
+`counter` increases on every successful `register`, `rotate`,
+`request_reregister` and `cancel_reregister`, and every signed message includes
+it, so no signed message can be replayed.
+
+### `register` (first registration)
+
+Accounts: payer (signer, writable), vote account, `FalconKey` PDA (writable),
+system program.
+
+Data: the 897-byte Falcon-512 public key, the 96-byte compressed BLS signature,
+and hash-to-curve hints (below).
+
+The program:
+
+1. Checks the vote account is owned by the Vote program, is `VoteStateV4`
+   (discriminant 3), and has a BLS key (`Option` tag at offset 144 == 1; key at
+   145..193). Offsets per `solana-vote-interface` 10.0.0, confirmed against
+   mainnet data.
+2. Requires the PDA to be uninitialized (rotation is a separate instruction).
+3. Builds the registration message:
+   `"pq-quorum-register-v1" || program_id || vote || sha256(falcon_pubkey) || counter (u64 LE, 0 here)`.
+   `program_id` separates clusters/deployments.
+4. Verifies the BLS signature exactly as Alpenglow's `solana-bls-signatures`
+   does for `sign(message)`: public key in G1 (48 B compressed), signature in
+   G2 (96 B compressed), DST `BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_`.
+   Check `e(pk, H(m)) == e(g1, sig)` with the pairing syscall. Decompress `pk`
+   and `sig` with the syscalls (they enforce subgroup membership).
+5. Prepares the Falcon key onchain (`try_prepare_pubkey`, ~99k CU) and stores
+   it. Taking the raw key and preparing onchain guarantees the stored form
+   matches what the BLS signature committed to.
+
+The validator signs with its BLS keypair, derived from its authorized voter
+keypair the way Alpenglow does (`BlsKeypair::derive_from_signer`). The CLI
+does this.
+
+### Hash-to-G2 onchain (the hard part)
+
+RFC 9380 `hash_to_curve` for BLS12-381 G2 must be computed in BPF; no syscall
+covers it. To keep it to one transaction, the client supplies **hints** and the
+program only **verifies** them:
+
+- `expand_message_xmd` with SHA-256: `sol_sha256` syscall.
+- `hash_to_field`: four 512-bit -> Fp reductions, in BPF.
+- `map_to_curve_simple_swu` on E2' (twice): the expensive step is a square
+  root in Fp2. The client supplies `y`; the program checks `y^2 == g(x)` for
+  the branch RFC 9380 selects and `sgn0(y) == sgn0(u)`. Exactly one of the two
+  SSWU candidates has a square root (Z is a non-square), so a hint cannot pick
+  a different point. Inversions are hinted the same way (`a * inv == 1`, with
+  the RFC's exceptional cases handled).
+- 3-isogeny map to E2 (twice), inversions hinted.
+- Add the two points and clear the cofactor with the endomorphism method
+  (`[x^2 - x - 1]P + [x - 1]psi(P) + psi^2(2P)`, x = BLS parameter, 64-bit,
+  low Hamming weight). The point arithmetic goes through the **G2 addition
+  syscall** (no subgroup check, 203 CU; doubling is `add(P, P)`). Multiply can't
+  be used: it rejects points outside the subgroup. `psi` is a few Fp2
+  multiplications in BPF.
+
+Estimated cost (unmeasured): a few hundred Fp multiplications in BPF, about
+150 G2 additions (~30k CU), two decompressions (~5k), a two-pair pairing
+(~38.5k), plus ~99k for Falcon key preparation; roughly 300-500k CU in all.
+**Measure this first** (see Builder notes). If it exceeds one transaction,
+split registration into a staged account across transactions.
+
+Correctness bar: `H(m)` must match `solana-bls-signatures`' hash for random
+messages, and RFC 9380's G2 test vectors (`BLS12381G2_XMD:SHA-256_SSWU_RO_`)
+with their DST.
+
+### `rotate`
+
+Replaces the Falcon key immediately. Authorized by a **Falcon signature from
+the current registered key** over
+`"pq-quorum-rotate-v1" || program_id || vote || sha256(new_falcon_pubkey) || counter`.
+Data: new 897-byte key + 666-byte signature. Clears any pending
+re-registration. A BLS signature alone cannot rotate immediately (anti-goal: a
+future quantum attacker could forge BLS).
+
+### Recovery: delayed BLS re-registration (user decided: option b)
+
+For a lost Falcon key or a vote account changing hands.
+
+- `request_reregister`: authorized by the vote account's **current** BLS key
+  (same verification as `register`) over
+  `"pq-quorum-reregister-v1" || program_id || vote || sha256(new_falcon_pubkey) || counter`.
+  Stores `pending_key_hash` and `pending_epoch = current epoch`. A new request
+  replaces an older pending one.
+- `cancel_reregister`: authorized by a Falcon signature from the **current
+  registered key** over
+  `"pq-quorum-cancel-v1" || program_id || vote || pending_key_hash || counter`.
+  Clears the pending request.
+- `finish_reregister`: permissionless once `current epoch >= pending_epoch + 2`.
+  Data: the raw 897-byte key; must hash to `pending_key_hash`. Prepares and
+  installs it, clears pending, updates `registered_slot`.
+
+The current key keeps working for quorums while a request is pending.
+Accepted limitation: if a thief registered first, it holds the current Falcon
+key and can cancel every request.
+
+## Quorum
+
+### Message
+
+Afterglow's attestation message, unchanged (`afterglow-core/src/message.rs`):
+`"afterglow-attestation" (21) || version 1 || genesis_hash (32) || slot LE (8) || block_id (32) || bank_hash (32)`
+= 126 bytes. Validators sign it with standard Falcon-512 (random 40-byte nonce,
+666-byte padded signature, header 0x39).
+
+### Account: `Quorum`, PDA `["quorum", slot LE, sha256(message)]`
+
+| Field | Type | Notes |
+|---|---|---|
+| discriminator | [u8; 8] | |
+| slot | u64 | |
+| epoch | u64 | epoch of `slot` |
+| table | Pubkey | the epoch-stakes table used |
+| total_stake | u64 | from the table |
+| signed_stake | u64 | |
+| signers | u32 | count of set bits |
+| status | u8 | 0 open, 1 final |
+| bump | u8 | |
+| opener | Pubkey | paid rent; receives it on close |
+| message | [u8; 126] | |
+| bitmap | [u8; ceil(table.len / 8)] | bit i = table rank i (690 entries -> 87 B) |
+
+Several quorums can exist for one slot (different messages). Consumers decide
+what conflicting final quorums mean; with a 60% threshold two can only both
+finalize if more than 20% of stake equivocated.
+
+### `open`
+
+Accounts: payer (signer, writable), quorum PDA (writable), epoch-stakes table,
+system program. Data: the 126-byte message.
+
+Checks: message slot == PDA slot; `epoch = epoch_of(slot)` (EpochSchedule);
+the table is a final epoch-stakes table for that epoch (reader crate
+`epoch_stakes::Table::parse_for_epoch`). Any final table for the epoch is
+accepted (they are identical by construction). Copies `total_stake`, records
+the table address, allocates the bitmap.
+
+### `verify`
+
+Accounts: quorum (writable), epoch-stakes table, then up to 5 `FalconKey` PDAs.
+The fee payer is only the transaction's fee payer.
+
+Data: up to 5 × `(rank: u16, signature: [u8; 666])`, in the same order as the
+`FalconKey` accounts.
+
+For each item:
+
+1. `FalconKey` owned by this program with the right discriminator.
+2. `table.entry(rank).vote == falcon_key.vote` (so the PDA belongs to the
+   validator at that rank).
+3. If the bit is already set, skip (so a crank racing another crank doesn't
+   fail its whole transaction).
+4. Verify the Falcon signature over the stored message with the stored prepared
+   key (`verify_with_prepared`). A bad signature fails the transaction.
+5. Set the bit, add `table.entry(rank).stake` to `signed_stake`.
+
+After the batch: if `signed_stake * 10_000 >= total_stake * 6_000`, set final.
+Verifying after final is allowed (adds signers, for completeness) or rejected;
+**builder's call**, document it.
+
+Requires `quorum.table` to equal the passed table.
+
+Budget per transaction (TXv1): 9 addresses (fee payer, program, quorum, table,
+5 PDAs) = 288 B; 5 × 668 = 3,340 B of data; ~126 B other; **~3,754 B**.
+Compute ~5 × 177.7k ≈ 890k CU (measured: 177,746 CU per standard verify with a
+prepared key on SBPF v3) plus account checks; the transaction sets its CU limit
+accordingly.
+
+### `close`
+
+Quorums: closable by anyone once `current_epoch >= quorum.epoch + 3`, rent to
+`opener` (same rule as epoch-stakes tables, so a quorum never outlives its
+table without warning). Registry PDAs are never closed by this program.
+
+## Reader crate `pq-quorum`
+
+`no_std`, zero-copy, like `epoch-stakes`: `Quorum::parse(owner, data)`,
+`is_final()`, `slot()`, `epoch()`, `message()`, `signed_stake()`,
+`total_stake()`, `has_signed(rank)`, and `FalconKey::parse`. Consumers that
+care about the exact block check `message()` themselves.
+
+## CLI `pq-quorum`
+
+- `register --voter <keypair> --falcon-pubkey <file> [--payer <keypair>]`:
+  derives the BLS keypair from the voter keypair (Alpenglow's derivation), signs
+  the registration message, computes the hash-to-curve hints, submits.
+  `--sign-only` prints the signed registration so another party can submit.
+- `rotate --falcon-secret <file> --new-falcon-pubkey <file>`.
+- `reregister --voter <keypair> --falcon-pubkey <file>`, `cancel --falcon-secret <file>`,
+  `finish --vote <pubkey> --falcon-pubkey <file>`.
+- `quorum --message <hex> --signatures <file>`: opens the quorum if needed,
+  sorts signers by stake, packs 5 per transaction, submits until final.
+  Signatures file: JSON list of `{vote, signature_hex}`.
+- `status --slot <slot>`.
+
+Builds TXv1 transactions directly (as epoch-stakes' CLI builds legacy ones by
+hand), retries with backoff on HTTP 429.
+
+## Explorer
+
+Explorer decodes account data only from Anchor IDLs. Use Anchor-compatible
+Borsh layouts (8-byte discriminators = `sha256("account:<Name>")[..8]`, fixed
+fields, the bitmap as a Borsh `Vec<u8>` with a u32 length prefix) and publish
+an Anchor IDL via the Program Metadata program. **Builder's call** on exact
+encoding, as long as Explorer renders both account types.
+
+## Cost (for the user's cadence decision)
+
+Per quorum on mainnet today: ~60 signers, ~12 transactions, ~10.7M CU,
+12 × 5,000 lamports base fees plus priority fees, and ~0.003 SOL rent locked
+for 3 epochs. Doing every slot (432,000 per epoch) would use roughly 18% of
+every block's compute; checkpoints are the realistic cadence.
+
+## Builder notes
+
+- Do the onchain hash-to-G2 first, as its own task, with a CU measurement in
+  Mollusk. It decides whether registration is one transaction or staged.
+- Cross-check BLS verification end to end against `solana-bls-signatures`
+  4.1.0 (sign with a derived keypair, verify onchain).
+- Use real mainnet-shaped data in tests: a 690-entry epoch-stakes table built
+  with the epoch-stakes program in Mollusk, Falcon keys from PQClean.
+- End-to-end run (user decided): a full quorum on a local `solana-test-validator`
+  where we create the vote accounts (with BLS keys) and stake, so we control
+  100% of stake: registration, an epoch-stakes table, a quorum reaching 60%.
+  On devnet: deploy and register a vote account we create (BLS key, no stake),
+  proving BLS verification and registration on a real cluster. The CLI or a
+  test script needs helpers to create such vote accounts and to sign Falcon
+  attestations with test keys.
