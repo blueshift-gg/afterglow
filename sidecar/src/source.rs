@@ -1,10 +1,8 @@
-//! Finalized-footer sources.
-//!
-//! - [`SocketSource`]: the `afterglow-plugin` geyser plugin connects to a
-//!   Unix socket and writes fixed 89-byte frames
-//!   ([`afterglow_core::checkpoint::encode_frame`]).
-//! - [`RpcSource`]: placeholder. Agave JSON-RPC does not expose a block's
-//!   footer (bank hash and block-final certificate), so it fails at startup.
+//! Finalized-footer source: the `afterglow-plugin` geyser plugin connects to
+//! a Unix socket and writes fixed 89-byte frames
+//! ([`afterglow_core::checkpoint::encode_frame`]). Geyser is the only Agave
+//! interface that exposes block footers; JSON-RPC carries neither the bank
+//! hash nor the block-final certificate.
 
 use std::path::{Path, PathBuf};
 
@@ -13,7 +11,6 @@ use afterglow_core::FinalizedFooter;
 use anyhow::{bail, Context, Result};
 use tokio::io::AsyncReadExt;
 
-use crate::commands::redact_url;
 use tokio::net::{UnixListener, UnixStream};
 
 /// A stream of finalized block footers in increasing slot order (gaps are
@@ -133,32 +130,6 @@ impl FooterSource for SocketSource {
                 Err(e) => self.drop_conn(&format!("read error: {e}")),
             }
         }
-    }
-}
-
-/// Error returned by [`RpcSource`].
-pub const RPC_UNSUPPORTED: &str = "RPC does not expose block footers on this Agave version: \
-     getBlock returns parentSlot but neither the bank hash nor the block-final certificate. \
-     Use source = \"socket:<path>\" with afterglow-plugin.";
-
-/// Polls finalized blocks over JSON-RPC. Agave's RPC (`getBlock`,
-/// `UiConfirmedBlock`) has `parentSlot` but no bank hash or block-final
-/// certificate, so this source cannot produce footers yet and fails at
-/// startup instead of guessing.
-pub struct RpcSource {
-    pub url: String,
-}
-
-impl RpcSource {
-    pub fn connect(url: &str) -> Result<Self> {
-        let src = RpcSource { url: url.into() };
-        bail!("{RPC_UNSUPPORTED} (rpc: {})", redact_url(&src.url))
-    }
-}
-
-impl FooterSource for RpcSource {
-    async fn next(&mut self) -> Result<FinalizedFooter> {
-        bail!("{RPC_UNSUPPORTED} (rpc: {})", redact_url(&self.url))
     }
 }
 
@@ -306,18 +277,5 @@ mod tests {
         let file = dir.path().join("plain");
         std::fs::write(&file, b"x").unwrap();
         rt.block_on(async { assert!(SocketSource::bind(&file).is_err()) });
-    }
-
-    #[tokio::test]
-    async fn rpc_source_fails_clearly() {
-        let e = RpcSource::connect("https://user:pw@rpc.example.com:8899/sec?api-key=k")
-            .err()
-            .unwrap()
-            .to_string();
-        assert!(e.contains("does not expose block footers"));
-        assert!(e.contains("https://rpc.example.com:8899"), "{e}");
-        for secret in ["user", "pw", "sec", "api-key"] {
-            assert!(!e.contains(secret), "{e}");
-        }
     }
 }

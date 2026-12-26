@@ -139,7 +139,7 @@ while read -r name vote voter; do
 server = "$SERVER"
 vote = "$vote"
 falcon_key = "$KEYS/$name.falcon"
-source = "socket:$SOCK_DIR/$name.sock"
+socket = "$SOCK_DIR/$name.sock"
 genesis_hash = "$GENESIS"
 metrics_bind = "127.0.0.1:$((SERVER_PORT + 1 + i))"
 EOF

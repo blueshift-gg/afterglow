@@ -258,24 +258,24 @@ Config (TOML):
 server = "https://afterglow.example.com"
 vote = "<vote account>"
 falcon_key = "/etc/afterglow/falcon.key"       # public key at falcon.key.pub
-source = "socket:/run/afterglow/footers.sock"  # same path as the plugin's `socket`
+socket = "/run/afterglow/footers.sock"         # same path as the plugin's `socket`
 genesis_hash = "<base58>"                      # or `rpc = "<url>"` to fetch it
 metrics_bind = "127.0.0.1:9464"                # /health and /metrics (this default)
 ```
 
-Footer sources: `socket:<path>` reads the plugin's 89-byte frames. A partial
+The sidecar reads the plugin's 89-byte frames from `socket`. A partial
 frame at disconnect is discarded. The socket is created with mode 0600 and
 accepts one connection at a time; a second connection is closed while the
 first is live. Run the sidecar and the validator as the same user and keep the
 socket directory owned by that user: any process that can connect could feed
 fabricated footers.
 
-**No RPC footer source.** `rpc:<url>` exits at startup: Agave JSON-RPC does
-not expose a block's bank hash or block-final certificate (`getBlock`
-returns only `blockHeight`, `blockTime`, `blockhash`, `parentSlot` and
-`previousBlockhash`; checked live on devnet, Agave 4.5.0, 2026-12-27). There is no Geyser-stream source because no stream exposing
-footers is available. The plugin socket is the only supported footer source
-today; whether to add RPC or Geyser-stream sources is pending a decision.
+**Footers come only from Geyser.** Agave exposes block footers only through
+the Geyser `notify_block_footer` callback. JSON-RPC carries neither a block's
+bank hash nor its block-final certificate (`getBlock` returns only
+`blockHeight`, `blockTime`, `blockhash`, `parentSlot` and
+`previousBlockhash`; checked live on devnet, Agave 4.5.0, 2026-12-27), so the
+sidecar has no RPC source.
 
 Metrics (`afterglow_sidecar_*`): `footers_seen`, `windows_signed`, `posts_ok`,
 `posts_failed` (each failed attempt), `posts_rejected`, `posts_expired`,

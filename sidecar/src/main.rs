@@ -19,11 +19,11 @@ use clap::{Args, Parser, Subcommand};
 use solana_pubkey::Pubkey;
 use tokio::sync::watch;
 
-use crate::config::{parse_hash, Config, SourceSpec};
+use crate::config::{parse_hash, Config};
 use crate::poster::Poster;
 use crate::run::{run_loop, serve_http, Metrics};
 use crate::signer::{FalconKeypair, Signer};
-use crate::source::{RpcSource, SocketSource};
+use crate::source::SocketSource;
 
 const DEFAULT_CONFIG: &str = "/etc/afterglow/sidecar.toml";
 
@@ -141,14 +141,6 @@ async fn main() -> Result<()> {
     }
 }
 
-/// `source` for logs: RPC URLs reduced to scheme and host.
-fn redacted_source(source: &str) -> String {
-    match source.split_once(':') {
-        Some(("rpc", url)) => format!("rpc:{}", commands::redact_url(url)),
-        _ => source.to_string(),
-    }
-}
-
 async fn run(cfg: Config) -> Result<()> {
     let vote = cfg.vote_pubkey()?;
     let falcon = FalconKeypair::load(&cfg.falcon_key)?;
@@ -159,12 +151,8 @@ async fn run(cfg: Config) -> Result<()> {
             .context("fetching genesis hash")?,
         (None, None) => unreachable!("checked by Config::load"),
     };
-    // Fail on an unusable source before starting anything else.
-    let spec = cfg.source_spec()?;
-    let rpc_source = match &spec {
-        SourceSpec::Rpc(url) => Some(RpcSource::connect(url)?),
-        SourceSpec::Socket(_) => None,
-    };
+    // Fail on an unusable socket before starting anything else.
+    let src = SocketSource::bind(&cfg.socket)?;
     let signer = Signer {
         falcon_sk: falcon.secret,
         vote,
@@ -174,19 +162,12 @@ async fn run(cfg: Config) -> Result<()> {
     serve_http(cfg.metrics_bind, metrics.clone()).await?;
     let (tip_tx, tip_rx) = watch::channel(0u64);
     let mut poster = Poster::new(&cfg.server, tip_rx, metrics.clone());
-    tracing::info!(%vote, server = %cfg.server, source = %redacted_source(&cfg.source), "afterglow-sidecar running");
+    tracing::info!(%vote, server = %cfg.server, "afterglow-sidecar running");
 
-    let result = match (spec, rpc_source) {
-        (_, Some(src)) => run_loop(src, &signer, &mut poster, &tip_tx, &metrics).await,
-        (SourceSpec::Socket(path), None) => {
-            let src = SocketSource::bind(&path)?;
-            tracing::info!(path = %path.display(), "waiting for afterglow-plugin");
-            tokio::select! {
-                r = run_loop(src, &signer, &mut poster, &tip_tx, &metrics) => r,
-                _ = tokio::signal::ctrl_c() => Ok(()),
-            }
-        }
-        (SourceSpec::Rpc(_), None) => unreachable!("connected above"),
+    tracing::info!(path = %cfg.socket.display(), "waiting for afterglow-plugin");
+    let result = tokio::select! {
+        r = run_loop(src, &signer, &mut poster, &tip_tx, &metrics) => r,
+        _ = tokio::signal::ctrl_c() => Ok(()),
     };
     tracing::info!("shutting down");
     result

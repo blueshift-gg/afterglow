@@ -4,10 +4,10 @@
 > `parent_slot` (`slot ‖ parent_slot ‖ bank_hash ‖ has_cert ‖ cert_slot ‖
 > cert_block_id`), not 72 bytes: ruled during Task 3 so the checkpoint
 > tracker can detect gaps. References to a 72-byte frame below are
-> superseded. (2) RPC and Geyser-stream footer sources are pending a user
-> decision: current Agave JSON-RPC exposes neither a block's bank hash nor its
-> block-final certificate, and no footer stream exists. The plugin socket is
-> the only supported source; `rpc:` fails at startup with that explanation.
+> superseded. (2) Footers come only from the geyser plugin (user decision):
+> Agave JSON-RPC exposes neither a block's bank hash nor its block-final
+> certificate. The sidecar config takes `socket = "<path>"`; there is no RPC
+> or Geyser-stream source.
 
 ## Intent
 
@@ -62,8 +62,7 @@ pq-quorum work, already built, reviewed and run on devnet; it is renamed.
   Validators sign it with standard Falcon-512 (random nonce, 666-byte padded signature).
 - Footers: a geyser plugin receives `notify_block_footer` (bank_hash, block-final cert with
   block_id) and `update_bank_status`; the old plugin's `pairing.rs` pairs them into finalized
-  `(slot, block_id, bank_hash)`. The user confirmed footers are also obtainable from RPC or a
-  Geyser stream; the builder confirms the exact RPC method / stream fields.
+  `(slot, block_id, bank_hash)`. Geyser is the only footer source (see amendment 2).
 - Stake set: epoch-stakes `current` (9rWmn3hLqDRk1o336UPsqCi7hsBys2mAdRcDtMPWDQVa) and
   `previous` (526DWBGBhZJDnsXDNJGHsroXbtQ9TN82WCNLZN4efk7Y), read with `pq_quorum::stakes::StakeSet`.
 - Program id `9N2YhE1G6m2ZVUj7VTeG1NTEsnQZdgq1zp2pa72xggRc` (keypair local, gitignored) stays.
@@ -122,7 +121,7 @@ No keys, no network.
 ### Sidecar (sidecar/)
 
 - Config: server URL, vote account, Falcon key file, genesis hash (or fetched from RPC once),
-  footer source = `socket:<path>` | `rpc:<url>` | `geyser:<endpoint>`.
+  plugin socket path.
 - Keeps the last ~2 windows of finalized footers in memory; applies the checkpoint rule; for
   each window signs `Attestation::message_bytes` once with Falcon and POSTs
   `{vote, slot, message, signature}` to the server; retries with backoff for up to 640 slots,
@@ -216,7 +215,7 @@ redeploy the program (hint format and Pinocchio 0.12 changed), register via the 
 
 ## Left to the builder
 
-- RPC/Geyser footer-source specifics; socket framing details beyond the 72-byte frame.
+- Socket framing details beyond the frame layout.
 - HTTP framework details, metric names, rate-limit numbers, retry/backoff constants.
 - How the server detects finalization (poll Latest vs. websocket).
 - Loadgen depth.
