@@ -138,10 +138,10 @@ impl GeyserPlugin for AfterglowPlugin {
                 let s = sender.stats();
                 sender.shutdown();
                 log::info!(
-                    "afterglow: unloaded (sent {}, dropped frames {}, lost frames {}, dropped events {})",
+                    "afterglow: unloaded (sent {}, dropped frames {}, failed writes {}, dropped events {})",
                     s.sent,
                     s.dropped,
-                    s.lost,
+                    s.failed_writes,
                     self.dropped_events()
                 );
             }
@@ -293,11 +293,11 @@ impl std::fmt::Display for StatsSummary {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "afterglow: stats: sent {}, dropped frames {}, lost frames {}, connects {}, \
+            "afterglow: stats: sent {}, dropped frames {}, failed writes {}, connects {}, \
              dropped events {}, skipped {}",
             self.sender.sent,
             self.sender.dropped,
-            self.sender.lost,
+            self.sender.failed_writes,
             self.sender.connects,
             self.dropped_events,
             self.skipped

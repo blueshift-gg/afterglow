@@ -4,8 +4,9 @@
 //! [`FrameSender::send`] never blocks: it `try_send`s and counts a drop when
 //! the queue is full. While the sidecar is absent, frames queue up to the
 //! capacity and newer ones are dropped; they are delivered oldest-first once
-//! it comes back. A frame whose write fails is lost (the connection is
-//! dropped and re-dialed); the sidecar detects the hole from `parent_slot`.
+//! it comes back. A frame whose write fails is kept and written again on the
+//! next connection (the sidecar discards the partial frame of a connection
+//! that ended), so a sidecar restart loses nothing.
 
 use std::{
     io,
@@ -30,8 +31,8 @@ pub struct SenderStats {
     pub sent: u64,
     /// Frames dropped because the queue was full (or the writer gone).
     pub dropped: u64,
-    /// Frames lost to a failed write.
-    pub lost: u64,
+    /// Writes that failed; the frame is written again after reconnecting.
+    pub failed_writes: u64,
     /// Successful connections to the sidecar.
     pub connects: u64,
 }
@@ -90,7 +91,7 @@ impl FrameSender {
         SenderStats {
             sent: c.sent.load(Ordering::Relaxed),
             dropped: c.dropped.load(Ordering::Relaxed),
-            lost: c.lost.load(Ordering::Relaxed),
+            failed_writes: c.failed_writes.load(Ordering::Relaxed),
             connects: c.connects.load(Ordering::Relaxed),
         }
     }
@@ -121,7 +122,7 @@ impl Drop for FrameSender {
 struct Counters {
     sent: AtomicU64,
     dropped: AtomicU64,
-    lost: AtomicU64,
+    failed_writes: AtomicU64,
     connects: AtomicU64,
 }
 
@@ -129,6 +130,8 @@ fn run_writer(socket: &Path, rx: &Receiver<Frame>, c: &Counters, stop: &AtomicBo
     let mut conn: Option<UnixStream> = None;
     let mut backoff = BACKOFF_MIN;
     let mut warned = false;
+    // The frame whose write failed, to write first on the next connection.
+    let mut unsent: Option<Frame> = None;
     while !stop.load(Ordering::Relaxed) {
         let Some(stream) = conn.as_mut() else {
             match connect(socket) {
@@ -154,19 +157,21 @@ fn run_writer(socket: &Path, rx: &Receiver<Frame>, c: &Counters, stop: &AtomicBo
             }
             continue;
         };
-        match rx.recv_timeout(TICK) {
-            Ok(frame) => match stream.write_frame(&frame) {
-                Ok(()) => {
-                    c.sent.fetch_add(1, Ordering::Relaxed);
-                }
-                Err(e) => {
-                    log::warn!("afterglow: write to sidecar failed ({e}); reconnecting");
-                    c.lost.fetch_add(1, Ordering::Relaxed);
-                    conn = None;
-                }
-            },
-            Err(RecvTimeoutError::Timeout) => {}
+        let frame = match unsent.take().map_or_else(|| rx.recv_timeout(TICK), Ok) {
+            Ok(frame) => frame,
+            Err(RecvTimeoutError::Timeout) => continue,
             Err(RecvTimeoutError::Disconnected) => return,
+        };
+        match stream.write_frame(&frame) {
+            Ok(()) => {
+                c.sent.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(e) => {
+                log::warn!("afterglow: write to sidecar failed ({e}); reconnecting");
+                c.failed_writes.fetch_add(1, Ordering::Relaxed);
+                unsent = Some(frame);
+                conn = None;
+            }
         }
     }
 }
@@ -336,8 +341,8 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         let l = UnixListener::bind(&path).unwrap();
 
-        // Keep sending; frames written into the dead connection are lost,
-        // later ones reach the new listener.
+        // Keep sending; the frame whose write hit the dead connection is
+        // written again to the new one, so nothing is missing.
         let done = Arc::new(AtomicBool::new(false));
         let feeder = {
             let (s, done) = (s.clone(), done.clone());
@@ -356,7 +361,7 @@ mod tests {
         let second = read_frame(&mut c);
         done.store(true, Ordering::Relaxed);
         feeder.join().unwrap();
-        assert!(first.slot >= 2);
+        assert_eq!(first.slot, 2, "the frame that failed is resent");
         assert_eq!(second.slot, first.slot + 1, "in order after reconnect");
         assert!(s.stats().connects >= 2);
         Arc::try_unwrap(s).ok().unwrap().shutdown();

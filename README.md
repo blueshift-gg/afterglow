@@ -149,7 +149,8 @@ socket: `slot ‖ parent_slot ‖ bank_hash ‖ has_cert ‖ cert_slot ‖
 cert_block_id`. Callbacks never block the validator: events go onto bounded
 queues and are dropped (and counted) when full. While the sidecar is away,
 up to `max_queue` frames wait and are delivered oldest first when it
-reconnects.
+reconnects, starting with the frame whose write failed: a sidecar restart
+loses none.
 
 **Build it for your validator's Agave release.** A geyser plugin is a Rust
 `cdylib` loaded into the validator process and called through a
