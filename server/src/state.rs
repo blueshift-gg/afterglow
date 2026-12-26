@@ -27,6 +27,9 @@ const STAKE_SETS_KEPT: usize = 4;
 
 pub type CandidateKey = (u64, [u8; 32]);
 
+#[cfg(test)]
+pub type BeforeStore = Box<dyn FnOnce(&State) + Send>;
+
 /// A checkpoint message validators are signing.
 #[derive(Clone, Debug)]
 #[allow(dead_code)] // `message` / `epoch` are read by the finalizer
@@ -56,7 +59,9 @@ pub struct Signer {
 pub struct KeyEntry {
     pub prepared: [u8; PREPARED_LEN],
     pub counter: u64,
-    pub fetched_at: Instant,
+    /// When to refetch it: `falcon_key_ttl` after a fetch, or
+    /// `refetch_backoff` after a failed one.
+    pub refresh_at: Instant,
 }
 
 impl KeyEntry {
@@ -95,6 +100,9 @@ pub struct StateConfig {
     /// A cached FalconKey older than this is refetched before use (rate
     /// permitting), so a rotation takes effect within it.
     pub falcon_key_ttl: Duration,
+    /// After a failed TTL refetch, the cached key is used this long before
+    /// trying again.
+    pub refetch_backoff: Duration,
     /// FalconKey RPC fetches per vote: (per second, burst).
     pub vote_fetch_rate: (u32, u32),
     /// FalconKey RPC fetches in total: (per second, burst).
@@ -109,6 +117,7 @@ impl Default for StateConfig {
             tip_ttl: Duration::from_millis(400),
             missing_stake_set_ttl: Duration::from_secs(2),
             falcon_key_ttl: Duration::from_secs(5),
+            refetch_backoff: Duration::from_secs(5),
             vote_fetch_rate: (1, 5),
             refetch_rate: (100, 200),
             ip_rate: (50, 200),
@@ -127,6 +136,9 @@ pub struct State {
     pub refetch_limiter: RateLimiter<()>,
     pub ip_limiter: RateLimiter<IpAddr>,
     pub metrics: Metrics,
+    /// Test hook run just before an accepted post is stored.
+    #[cfg(test)]
+    before_store: Mutex<Option<BeforeStore>>,
 }
 
 impl State {
@@ -138,6 +150,8 @@ impl State {
             ip_limiter: RateLimiter::new(cfg.ip_rate.0, cfg.ip_rate.1),
             cfg,
             metrics: Metrics::default(),
+            #[cfg(test)]
+            before_store: Mutex::new(None),
         }
     }
 
@@ -208,10 +222,6 @@ impl State {
         Ok(fetched)
     }
 
-    pub fn config(&self) -> &StateConfig {
-        &self.cfg
-    }
-
     /// The cached FalconKey of `vote`, if any.
     pub fn cached_falcon_key(&self, vote: &Pubkey) -> Option<KeyEntry> {
         self.lock().falcon_keys.get(vote).copied()
@@ -232,10 +242,24 @@ impl State {
             .map(|(prepared, counter)| KeyEntry {
                 prepared,
                 counter,
-                fetched_at: Instant::now(),
+                refresh_at: Instant::now() + self.cfg.falcon_key_ttl,
             });
+        Ok(self.apply_fetched(vote, fetched))
+    }
+
+    /// Records a fetched FalconKey and returns the effective cached one. A
+    /// key with a lower counter than the cached one is a stale answer
+    /// (counters only go up) and is ignored; a higher counter or the same
+    /// counter with other bytes is a change.
+    pub fn apply_fetched(&self, vote: &Pubkey, fetched: Option<KeyEntry>) -> Option<KeyEntry> {
         let mut g = self.lock();
-        let old = match fetched {
+        let old = g.falcon_keys.get(vote).copied();
+        if let (Some(o), Some(n)) = (old, fetched) {
+            if n.counter < o.counter {
+                return Some(o);
+            }
+        }
+        match fetched {
             Some(k) => g.falcon_keys.insert(*vote, k),
             None => g.falcon_keys.remove(vote),
         };
@@ -245,9 +269,36 @@ impl State {
             _ => false,
         };
         if changed {
-            g.drop_signers(vote, fetched.map(|k| k.counter));
+            // Signatures under the new counter survive, unless the counter is
+            // the same and only the bytes changed: then none can be trusted.
+            let keep = match (old, fetched) {
+                (Some(o), Some(n)) if o.counter != n.counter => Some(n.counter),
+                _ => None,
+            };
+            g.drop_signers(vote, keep);
         }
-        Ok(fetched)
+        fetched
+    }
+
+    /// After a failed refetch: keep using the cached key, and don't try
+    /// again for `refetch_backoff`.
+    pub fn back_off_refetch(&self, vote: &Pubkey) {
+        if let Some(k) = self.lock().falcon_keys.get_mut(vote) {
+            k.refresh_at = Instant::now() + self.cfg.refetch_backoff;
+        }
+    }
+
+    #[cfg(test)]
+    pub fn set_before_store(&self, f: BeforeStore) {
+        *self.before_store.lock().unwrap() = Some(f);
+    }
+
+    /// Runs the test hook, if any (no-op outside tests).
+    pub fn run_before_store(&self) {
+        #[cfg(test)]
+        if let Some(f) = self.before_store.lock().unwrap().take() {
+            f(self);
+        }
     }
 
     /// Status of the candidate at `slot` with the most signed stake.
@@ -275,6 +326,16 @@ impl State {
 }
 
 impl Inner {
+    /// The counter of `vote`'s cached key.
+    pub fn cached_counter(&self, vote: &Pubkey) -> Option<u64> {
+        self.falcon_keys.get(vote).map(|k| k.counter)
+    }
+
+    #[cfg(test)]
+    pub fn set_cached_key_raw(&mut self, vote: Pubkey, k: KeyEntry) {
+        self.falcon_keys.insert(vote, k);
+    }
+
     /// Drops candidates (and per-vote window counts) older than `MAX_AGE`.
     pub fn purge(&mut self, current_slot: u64) {
         let oldest = current_slot.saturating_sub(MAX_AGE);

@@ -20,7 +20,7 @@ use tower::ServiceExt;
 use crate::chain::{stake_set_data, FakeChain, LatestInfo};
 use crate::http::{router, App};
 use crate::ingest::{accept, Accepted, Reject};
-use crate::state::{State, StateConfig, MAX_AGE};
+use crate::state::{KeyEntry, State, StateConfig, MAX_AGE};
 
 const GENESIS: [u8; 32] = [7; 32];
 const SLOTS_PER_EPOCH: u64 = 10_000;
@@ -351,6 +351,117 @@ async fn global_refetch_budget_limits_key_fetches() {
         e.accept(post(&e.vals[2], TIP, 1)).await,
         Err(Reject::RateLimited)
     );
+    assert_eq!(e.chain.with(|c| c.falcon_key_fetches), 2);
+}
+
+fn key_entry(prepared: [u8; PREPARED_LEN], counter: u64) -> KeyEntry {
+    KeyEntry {
+        prepared,
+        counter,
+        refresh_at: std::time::Instant::now() + Duration::from_secs(3600),
+    }
+}
+
+#[tokio::test]
+async fn rotation_between_verify_and_store_refuses_the_old_key_signature() {
+    let e = Env::new(&[3, 1]);
+    let v = &e.vals[0];
+    e.accept(post(v, TIP - 64, 1)).await.unwrap(); // caches key A (counter 0)
+    let b = val();
+    let (vote, b_prepared) = (v.vote, b.prepared);
+    // Another task learns of the rotation to B right after this post was
+    // verified against A, before it is stored.
+    e.state.set_before_store(Box::new(move |st: &State| {
+        st.apply_fetched(&vote, Some(key_entry(b_prepared, 1)));
+    }));
+    let a_post = post(v, TIP, 1);
+    assert_eq!(e.accept(a_post).await, Err(Reject::KeyChanged));
+    assert_eq!(Reject::KeyChanged.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(!e
+        .state
+        .lock()
+        .candidates
+        .contains_key(&(TIP, r_key(&attestation(TIP, 1)))));
+    e.chain
+        .with(|c| c.falcon_keys.insert(vote, (b_prepared, 1)));
+    let b_post = post_with(v, &attestation(TIP, 1), &GENESIS, &b.sk);
+    let r = e.accept(b_post).await.unwrap();
+    assert_eq!((r.duplicate, r.signed_stake), (false, 3));
+}
+
+#[tokio::test]
+async fn signer_under_an_older_counter_is_not_a_duplicate() {
+    let e = Env::new(&[3, 1]);
+    let v = &e.vals[0];
+    let a = attestation(TIP, 1);
+    e.accept(post(v, TIP, 1)).await.unwrap(); // stored under counter 0
+    let b = val();
+    // The cache moves to B without the old signer being dropped (a lost race).
+    e.state
+        .lock()
+        .set_cached_key_raw(v.vote, key_entry(b.prepared, 1));
+    let r = e.accept(post_with(v, &a, &GENESIS, &b.sk)).await.unwrap();
+    assert_eq!((r.duplicate, r.signed_stake), (false, 3));
+    let g = e.state.lock();
+    let c = &g.candidates[&(TIP, r_key(&a))];
+    assert_eq!((c.signers.len(), c.signers[&0].counter), (1, 1));
+    assert_eq!(g.vote_windows[&(v.vote, TIP / 64)].len(), 1);
+}
+
+#[tokio::test]
+async fn out_of_order_refetch_with_older_counter_is_ignored() {
+    let e = Env::new(&[3, 1]);
+    let v = &e.vals[0];
+    let b = val();
+    e.chain
+        .with(|c| c.falcon_keys.insert(v.vote, (b.prepared, 1)));
+    let r = e
+        .accept(post_with(v, &attestation(TIP, 1), &GENESIS, &b.sk))
+        .await
+        .unwrap();
+    assert_eq!(r.signed_stake, 3);
+    // A slow RPC node answers with the pre-rotation key (counter 0).
+    e.chain
+        .with(|c| c.falcon_keys.insert(v.vote, (v.prepared, 0)));
+    let got = e.state.fetch_falcon_key(&e.chain, &v.vote).await.unwrap();
+    assert_eq!(got.map(|k| k.counter), Some(1));
+    assert_eq!(
+        e.state.cached_falcon_key(&v.vote).unwrap().prepared,
+        b.prepared
+    );
+    assert_eq!(
+        e.state.lock().candidates[&(TIP, r_key(&attestation(TIP, 1)))].signed_stake,
+        3
+    );
+    // Same counter, different bytes counts as a change.
+    let c = val();
+    let changed = e
+        .state
+        .apply_fetched(&v.vote, Some(key_entry(c.prepared, 1)));
+    assert_eq!(changed.unwrap().prepared, c.prepared);
+    assert_eq!(
+        e.state.lock().candidates[&(TIP, r_key(&attestation(TIP, 1)))].signed_stake,
+        0
+    );
+}
+
+#[tokio::test]
+async fn failing_ttl_refetch_backs_off_per_vote() {
+    let mut e = Env::new(&[1]);
+    e.state = State::new(StateConfig {
+        falcon_key_ttl: Duration::ZERO,
+        refetch_backoff: Duration::from_secs(3600),
+        ..test_config()
+    });
+    let v = &e.vals[0];
+    e.accept(post(v, TIP - 64, 1)).await.unwrap();
+    assert_eq!(e.chain.with(|c| c.falcon_key_fetches), 1);
+    e.chain.with(|c| c.fail_falcon_key = true);
+    for i in 2..7 {
+        // The cached key keeps working.
+        e.accept(post(v, TIP - 64 * i, 1)).await.unwrap();
+    }
+    // One failed attempt, then no more until the back-off ends.
     assert_eq!(e.chain.with(|c| c.falcon_key_fetches), 2);
 }
 

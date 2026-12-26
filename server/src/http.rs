@@ -58,7 +58,9 @@ impl Reject {
             | Reject::BadSignature
             | Reject::TooManyCandidates => StatusCode::UNPROCESSABLE_ENTITY,
             Reject::NotStaked | Reject::NotRegistered => StatusCode::NOT_FOUND,
-            Reject::NoStakeSet | Reject::ChainUnavailable => StatusCode::SERVICE_UNAVAILABLE,
+            Reject::NoStakeSet | Reject::ChainUnavailable | Reject::KeyChanged => {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
             Reject::RateLimited => StatusCode::TOO_MANY_REQUESTS,
         }
     }
@@ -82,6 +84,7 @@ impl Reject {
             }
             Reject::RateLimited => "rate limited; retry later",
             Reject::ChainUnavailable => "RPC unavailable; retry later",
+            Reject::KeyChanged => "the vote's Falcon key changed during the check; retry",
         }
     }
 }

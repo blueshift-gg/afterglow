@@ -48,10 +48,12 @@ pub enum Reject {
     RateLimited,
     /// RPC failed (retry later).
     ChainUnavailable,
+    /// The vote's key changed while the post was being checked (retry).
+    KeyChanged,
 }
 
 impl Reject {
-    pub const ALL: [Reject; 13] = [
+    pub const ALL: [Reject; 14] = [
         Reject::BadEncoding,
         Reject::WrongGenesis,
         Reject::SlotMismatch,
@@ -65,6 +67,7 @@ impl Reject {
         Reject::TooManyCandidates,
         Reject::RateLimited,
         Reject::ChainUnavailable,
+        Reject::KeyChanged,
     ];
 
     pub fn code(self) -> &'static str {
@@ -82,6 +85,7 @@ impl Reject {
             Reject::TooManyCandidates => "TooManyCandidates",
             Reject::RateLimited => "RateLimited",
             Reject::ChainUnavailable => "ChainUnavailable",
+            Reject::KeyChanged => "KeyChanged",
         }
     }
 }
@@ -164,10 +168,13 @@ async fn check_and_store(
     // Refetching first matters: a changed key drops this vote's signatures
     // made under the old one, so they can't block its new post as a repeat.
     let (key_entry, fresh) = match state.cached_falcon_key(&vote) {
-        Some(k) if k.fetched_at.elapsed() < state.config().falcon_key_ttl => (Some(k), false),
+        Some(k) if Instant::now() < k.refresh_at => (Some(k), false),
         Some(k) => match refetch(state, chain, &vote, false).await {
             Ok(f) => (f, true),
-            Err(_) => (Some(k), false),
+            Err(_) => {
+                state.back_off_refetch(&vote);
+                (Some(k), false)
+            }
         },
         None => (refetch(state, chain, &vote, true).await?, true),
     };
@@ -197,12 +204,20 @@ async fn check_and_store(
         k.counter
     };
 
-    // 6. Store (re-checking under the lock: another post may have raced us).
+    // 6. Store (re-checking under the lock: another post may have raced us,
+    // or the key may have changed since we verified).
+    state.run_before_store();
     let mut g = state.lock();
+    if g.cached_counter(&vote) != Some(counter) {
+        return Err(Reject::KeyChanged);
+    }
     if let Some(done) = g.admit(&key, rank, vote, window) {
         return done;
     }
-    g.vote_windows.entry((vote, window)).or_default().push(key);
+    let ks = g.vote_windows.entry((vote, window)).or_default();
+    if !ks.contains(&key) {
+        ks.push(key);
+    }
     let c = g.candidates.entry(key).or_insert_with(|| Candidate {
         message,
         epoch,
@@ -211,6 +226,10 @@ async fn check_and_store(
         signed_stake: 0,
         status: CheckpointState::Pending,
     });
+    // Replacing a signature made under an older key (see `admit`).
+    if let Some(old) = c.signers.remove(&rank) {
+        c.signed_stake = c.signed_stake.saturating_sub(old.stake);
+    }
     c.signers.insert(
         rank,
         Signer {
@@ -263,7 +282,8 @@ fn decode_hex<const N: usize>(s: &str) -> Result<[u8; N], Reject> {
 
 impl Inner {
     /// `Some(outcome)` when the post is settled without verifying it:
-    /// `vote` (at `rank`) already signed `key` (a duplicate), or it already
+    /// `vote` (at `rank`) already signed `key` under its current key (a
+    /// duplicate; one under an older key will be replaced), or it already
     /// has `MAX_CANDIDATES_PER_VOTE_WINDOW` other candidates in `window`.
     fn admit(
         &self,
@@ -273,7 +293,11 @@ impl Inner {
         window: u64,
     ) -> Option<Result<Accepted, Reject>> {
         if let Some(c) = self.candidates.get(key) {
-            if c.signers.contains_key(&rank) {
+            let current = self.cached_counter(&vote);
+            if c.signers
+                .get(&rank)
+                .is_some_and(|s| Some(s.counter) == current)
+            {
                 return Some(Ok(Accepted {
                     duplicate: true,
                     signed_stake: c.signed_stake,
