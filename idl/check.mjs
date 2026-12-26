@@ -1,0 +1,134 @@
+// Decodes pq-quorum accounts with the IDL and cross-checks every field
+// against the raw byte layout (crates/pq-quorum/src/lib.rs offsets).
+//
+//   node check.mjs --fixtures ../target/idl-fixtures
+//   node check.mjs --url <rpc> <address>...
+//
+// Fixtures come from `cargo test -p pq-quorum-program --test idl_fixtures`.
+import { readFileSync, existsSync } from 'node:fs';
+import { parseAccountData, parseInstructionData } from '@codama/dynamic-parsers';
+import { getAddressDecoder } from '@solana/kit';
+
+const root = JSON.parse(readFileSync(new URL('./pq_quorum.json', import.meta.url)));
+const b58 = (bytes) => getAddressDecoder().decode(bytes);
+const hex = (bytes) => Buffer.from(bytes).toString('hex');
+const bytesOf = (v) => (Array.isArray(v) && v.length === 2 && typeof v[0] === 'string' ? Buffer.from(v[1], v[0] === 'base16' ? 'hex' : v[0]) : Buffer.from(v));
+
+let failures = 0;
+function expect(label, got, want) {
+  const ok = got === want;
+  if (!ok) failures++;
+  console.log(`  ${ok ? 'ok  ' : 'FAIL'} ${label}${ok ? '' : `: decoded ${got}, raw ${want}`}`);
+}
+
+function checkFalconKey(d, raw) {
+  const v = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+  expect('length', raw.length, 1122);
+  expect('vote', d.vote, b58(raw.subarray(8, 40)));
+  expect('counter', BigInt(d.counter), v.getBigUint64(40, true));
+  expect('registeredSlot', BigInt(d.registeredSlot), v.getBigUint64(48, true));
+  expect('pendingKeyHash', hex(bytesOf(d.pendingKeyHash)), hex(raw.subarray(56, 88)));
+  expect('pendingEpoch', BigInt(d.pendingEpoch), v.getBigUint64(88, true));
+  expect('blsRecovery', d.blsRecovery, raw[96]);
+  expect('bump', d.bump, raw[97]);
+  expect('preparedKey length', d.preparedKey.length, 512);
+  let same = true;
+  for (let i = 0; i < 512; i++) if (d.preparedKey[i] !== v.getUint16(98 + 2 * i, true)) same = false;
+  expect('preparedKey (512 x u16 LE)', same, true);
+}
+
+function checkQuorum(d, raw) {
+  const v = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+  const n = v.getUint32(236, true);
+  expect('length', raw.length, 240 + Math.ceil(n / 8));
+  expect('slot', BigInt(d.slot), v.getBigUint64(8, true));
+  expect('epoch', BigInt(d.epoch), v.getBigUint64(16, true));
+  expect('table', d.table, b58(raw.subarray(24, 56)));
+  expect('totalStake', BigInt(d.totalStake), v.getBigUint64(56, true));
+  expect('signedStake', BigInt(d.signedStake), v.getBigUint64(64, true));
+  expect('signers', d.signers, v.getUint32(72, true));
+  expect('status', d.status, raw[76]);
+  expect('bump', d.bump, raw[77]);
+  expect('opener', d.opener, b58(raw.subarray(78, 110)));
+  expect('message', hex(bytesOf(d.message)), hex(raw.subarray(110, 236)));
+  expect('bitmapLen', d.bitmapLen, n);
+  expect('bitmap', hex(bytesOf(d.bitmap)), hex(raw.subarray(240)));
+  let bits = 0;
+  for (const byte of raw.subarray(240)) for (let i = 0; i < 8; i++) bits += (byte >> i) & 1;
+  expect('signers == popcount(bitmap)', d.signers, bits);
+}
+
+function checkLatest(d, raw) {
+  const v = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+  expect('length', raw.length, 81);
+  expect('slot', BigInt(d.slot), v.getBigUint64(8, true));
+  expect('quorum', d.quorum, b58(raw.subarray(16, 48)));
+  expect('messageHash', hex(bytesOf(d.messageHash)), hex(raw.subarray(48, 80)));
+  expect('bump', d.bump, raw[80]);
+}
+
+const checks = { falconKey: checkFalconKey, quorum: checkQuorum, latest: checkLatest };
+
+function decode(label, bytes, want) {
+  console.log(`${label} (${bytes.length} bytes)`);
+  const raw = new Uint8Array(bytes);
+  const parsed = parseAccountData(root, raw);
+  const name = parsed?.path.at(-1).name;
+  expect('identified as', name, want ?? name);
+  if (!checks[name]) throw new Error(`${label}: unrecognized account`);
+  checks[name](parsed.data, raw);
+  return { name, data: parsed.data };
+}
+
+const args = process.argv.slice(2);
+if (args[0] === '--fixtures') {
+  const dir = args[1] ?? '../target/idl-fixtures';
+  const meta = existsSync(`${dir}/meta.json`) ? JSON.parse(readFileSync(`${dir}/meta.json`)) : null;
+  const fk = decode('falcon_key.bin', readFileSync(`${dir}/falcon_key.bin`), 'falconKey').data;
+  const q = decode('quorum.bin', readFileSync(`${dir}/quorum.bin`), 'quorum').data;
+  const l = decode('latest.bin', readFileSync(`${dir}/latest.bin`), 'latest').data;
+  console.log('cross-account');
+  if (meta) {
+    expect('falconKey.vote == fixture vote', fk.vote, meta.vote);
+    expect('quorum.table == fixture table', q.table, meta.table);
+    expect('latest.quorum == fixture quorum', l.quorum, meta.quorum);
+    expect('latest.messageHash == fixture hash', hex(bytesOf(l.messageHash)), meta.messageHash);
+  }
+  expect('latest.slot == quorum.slot', BigInt(l.slot), BigInt(q.slot));
+  expect('quorum final', q.status, 1);
+  expect('quorum.signers', q.signers, 1);
+  expect('quorum.message slot == slot', Buffer.from(bytesOf(q.message)).readBigUInt64LE(54), BigInt(q.slot));
+} else if (args[0] === '--url') {
+  const [, rpc, ...addrs] = args;
+  if (!rpc || !addrs.length) throw new Error('usage: node check.mjs --url <rpc> <address>...');
+  for (const addr of addrs) {
+    const r = await (await fetch(rpc, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'getAccountInfo', params: [addr, { encoding: 'base64' }] }) })).json();
+    if (r.error || !r.result?.value) throw new Error(`${addr}: ${JSON.stringify(r.error ?? 'not found')}`);
+    if (r.result.value.owner !== root.program.publicKey) throw new Error(`${addr}: not owned by ${root.program.publicKey}`);
+    decode(addr, Buffer.from(r.result.value.data[0], 'base64'));
+  }
+} else {
+  throw new Error('usage: node check.mjs --fixtures <dir> | --url <rpc> <address>...');
+}
+
+// Instruction data round trips.
+console.log('instructions');
+const rt = (label, data, name, f) => {
+  const ix = parseInstructionData(root, new Uint8Array(data));
+  const ok = ix?.path.at(-1).name === name && f(ix.data);
+  if (!ok) failures++;
+  console.log(`  ${ok ? 'ok  ' : 'FAIL'} ${label}`);
+};
+const sig = (fill) => new Array(666).fill(fill);
+rt('verify (2 items, no count prefix)', [7, 3, 0, ...sig(1), 9, 1, ...sig(2)], 'verify',
+  (d) => d.items.length === 2 && d.items[0].rank === 3 && d.items[1].rank === 265 && bytesOf(d.items[1].signature)[0] === 2);
+rt('open', [6, ...new Array(126).fill(5)], 'open', (d) => bytesOf(d.message).length === 126);
+rt('setBlsRecovery', [5, 1, ...sig(0)], 'setBlsRecovery', (d) => d.enabled === true);
+rt('register', [0, ...new Array(897 + 96 + 576).fill(0)], 'register', (d) => bytesOf(d.falconPubkey).length === 897 && bytesOf(d.hints).length === 576);
+rt('close', [8], 'close', () => true);
+
+if (failures) {
+  console.error(`${failures} check(s) failed`);
+  process.exit(1);
+}
+console.log('all checks passed');

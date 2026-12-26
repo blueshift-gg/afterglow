@@ -1,0 +1,300 @@
+// Builds idl/pq_quorum.json, the Codama IDL for the pq-quorum program.
+// Layouts mirror crates/pq-quorum/src/lib.rs and program/src/{registry,quorum}.rs.
+//
+//   npm run build
+import { writeFileSync } from 'node:fs';
+import {
+  accountNode,
+  accountValueNode,
+  arrayTypeNode,
+  booleanTypeNode,
+  bytesTypeNode,
+  bytesValueNode,
+  constantDiscriminatorNode,
+  constantPdaSeedNodeFromString,
+  constantValueNode,
+  errorNode,
+  fieldDiscriminatorNode,
+  fixedCountNode,
+  fixedSizeTypeNode,
+  instructionAccountNode,
+  instructionArgumentNode,
+  instructionNode,
+  numberTypeNode,
+  numberValueNode,
+  pdaLinkNode,
+  pdaNode,
+  pdaSeedValueNode,
+  pdaValueNode,
+  programNode,
+  publicKeyTypeNode,
+  publicKeyValueNode,
+  remainderCountNode,
+  rootNode,
+  structFieldTypeNode,
+  structTypeNode,
+  variablePdaSeedNode,
+} from 'codama';
+
+const PROGRAM_ID = '9N2YhE1G6m2ZVUj7VTeG1NTEsnQZdgq1zp2pa72xggRc';
+const SYSTEM_PROGRAM = '11111111111111111111111111111111';
+
+// crates/pq-quorum/src/lib.rs
+const FALCON_KEY_DISC = [0x37, 0x05, 0xb0, 0x38, 0xd5, 0xde, 0xb8, 0x2a];
+const QUORUM_DISC = [0x97, 0x1d, 0xc5, 0x6c, 0xe9, 0x93, 0x5c, 0xe7];
+const LATEST_DISC = [0xee, 0x54, 0x39, 0x5b, 0xde, 0x0a, 0xe5, 0xa7];
+const PREPARED_COUNT = 512; // u16 each = PREPARED_LEN 1024
+const MESSAGE_LEN = 126;
+const FALCON_PK_LEN = 897;
+const FALCON_SIG_LEN = 666;
+const BLS_SIG_LEN = 96;
+const HINTS_LEN = 576;
+
+const u8 = numberTypeNode('u8');
+const u16 = numberTypeNode('u16');
+const u32 = numberTypeNode('u32');
+const u64 = numberTypeNode('u64');
+const fixedBytes = (n) => fixedSizeTypeNode(bytesTypeNode(), n);
+const hex = (bytes) => Buffer.from(bytes).toString('hex');
+const discField = (bytes) =>
+  structFieldTypeNode({
+    name: 'discriminator',
+    type: fixedBytes(8),
+    defaultValue: bytesValueNode('base16', hex(bytes)),
+    defaultValueStrategy: 'omitted',
+  });
+const discriminator = (bytes) =>
+  constantDiscriminatorNode(constantValueNode(fixedBytes(8), bytesValueNode('base16', hex(bytes))), 0);
+
+// PDAs
+const falconKeyPda = pdaNode({
+  name: 'falconKey',
+  docs: ["A vote account's registered Falcon-512 key."],
+  seeds: [constantPdaSeedNodeFromString('utf8', 'falcon'), variablePdaSeedNode('vote', publicKeyTypeNode())],
+});
+const quorumPda = pdaNode({
+  name: 'quorum',
+  docs: ['A quorum over one checkpoint message.'],
+  seeds: [
+    constantPdaSeedNodeFromString('utf8', 'quorum'),
+    variablePdaSeedNode('slot', u64, 'Slot in the message, u64 LE.'),
+    variablePdaSeedNode('messageHash', fixedBytes(32), 'sha256 of the 126-byte message.'),
+  ],
+});
+const latestPda = pdaNode({
+  name: 'latest',
+  docs: ['The newest finalized quorum.'],
+  seeds: [constantPdaSeedNodeFromString('utf8', 'latest')],
+});
+
+// Accounts
+const falconKey = accountNode({
+  name: 'falconKey',
+  docs: ["A validator's Falcon-512 key, bound to its vote account and authorized by the vote account's BLS key."],
+  pda: pdaLinkNode('falconKey'),
+  discriminators: [discriminator(FALCON_KEY_DISC)],
+  data: structTypeNode([
+    discField(FALCON_KEY_DISC),
+    structFieldTypeNode({ name: 'vote', type: publicKeyTypeNode() }),
+    structFieldTypeNode({ name: 'counter', type: u64, docs: ['Increases on every signed action; replay protection.'] }),
+    structFieldTypeNode({ name: 'registeredSlot', type: u64, docs: ['Slot of the last key change.'] }),
+    structFieldTypeNode({ name: 'pendingKeyHash', type: fixedBytes(32), docs: ['sha256 of a pending re-registration key; all zero if none.'] }),
+    structFieldTypeNode({ name: 'pendingEpoch', type: u64, docs: ['Epoch the pending re-registration was requested.'] }),
+    structFieldTypeNode({ name: 'blsRecovery', type: u8, docs: ['1 = BLS re-registration allowed, 0 = disabled by the validator.'] }),
+    structFieldTypeNode({ name: 'bump', type: u8 }),
+    structFieldTypeNode({
+      name: 'preparedKey',
+      type: arrayTypeNode(u16, fixedCountNode(PREPARED_COUNT)),
+      docs: ['Falcon-512 public key in prepared (NTT) form, 512 u16 LE.'],
+    }),
+  ]),
+});
+
+const quorum = accountNode({
+  name: 'quorum',
+  docs: ['Stake-weighted Falcon signatures over one Afterglow checkpoint message. Final at >= 60% of the table total.'],
+  pda: pdaLinkNode('quorum'),
+  discriminators: [discriminator(QUORUM_DISC)],
+  data: structTypeNode([
+    discField(QUORUM_DISC),
+    structFieldTypeNode({ name: 'slot', type: u64 }),
+    structFieldTypeNode({ name: 'epoch', type: u64 }),
+    structFieldTypeNode({ name: 'table', type: publicKeyTypeNode(), docs: ['The epoch-stakes table used.'] }),
+    structFieldTypeNode({ name: 'totalStake', type: u64 }),
+    structFieldTypeNode({ name: 'signedStake', type: u64 }),
+    structFieldTypeNode({ name: 'signers', type: u32, docs: ['Count of set bits in the bitmap.'] }),
+    structFieldTypeNode({ name: 'status', type: u8, docs: ['0 open, 1 final.'] }),
+    structFieldTypeNode({ name: 'bump', type: u8 }),
+    structFieldTypeNode({ name: 'opener', type: publicKeyTypeNode(), docs: ['Paid the rent and receives it on close.'] }),
+    structFieldTypeNode({ name: 'message', type: fixedBytes(MESSAGE_LEN), docs: ['The Afterglow attestation message.'] }),
+    structFieldTypeNode({ name: 'bitmapLen', type: u32, docs: ['Number of table ranks the bitmap covers (not bytes).'] }),
+    structFieldTypeNode({
+      name: 'bitmap',
+      type: bytesTypeNode(),
+      docs: ['To the end of the account: ceil(bitmapLen / 8) bytes. Bit i (LSB first within each byte) = table rank i has signed.'],
+    }),
+  ]),
+});
+
+const latest = accountNode({
+  name: 'latest',
+  docs: ['The newest finalized quorum (the last verified QC).'],
+  pda: pdaLinkNode('latest'),
+  discriminators: [discriminator(LATEST_DISC)],
+  data: structTypeNode([
+    discField(LATEST_DISC),
+    structFieldTypeNode({ name: 'slot', type: u64 }),
+    structFieldTypeNode({ name: 'quorum', type: publicKeyTypeNode() }),
+    structFieldTypeNode({ name: 'messageHash', type: fixedBytes(32), docs: ['sha256 of the quorum message.'] }),
+    structFieldTypeNode({ name: 'bump', type: u8 }),
+  ]),
+});
+
+// Instructions
+const tag = (value) =>
+  instructionArgumentNode({ name: 'discriminator', type: u8, defaultValue: numberValueNode(value), defaultValueStrategy: 'omitted' });
+const arg = (name, type, docs) => instructionArgumentNode({ name, type, docs });
+const bytesArg = (name, n, docs) => arg(name, fixedBytes(n), docs);
+
+const sys = instructionAccountNode({
+  name: 'systemProgram',
+  isSigner: false,
+  isWritable: false,
+  defaultValue: publicKeyValueNode(SYSTEM_PROGRAM, 'systemProgram'),
+});
+const payer = (docs) => instructionAccountNode({ name: 'payer', isSigner: true, isWritable: true, docs });
+const falconKeyFromVote = pdaValueNode(pdaLinkNode('falconKey'), [pdaSeedValueNode('vote', accountValueNode('vote'))]);
+const latestDefault = pdaValueNode(pdaLinkNode('latest'), []);
+const falconKeyAcc = (docs) => instructionAccountNode({ name: 'falconKey', isSigner: false, isWritable: true, docs });
+const voteAcc = (docs) => instructionAccountNode({ name: 'vote', isSigner: false, isWritable: false, docs });
+
+const ix = (name, t, docs, accounts, args) =>
+  instructionNode({ name, docs, accounts, arguments: [tag(t), ...args], discriminators: [fieldDiscriminatorNode('discriminator')] });
+
+const instructions = [
+  ix('register', 0, [
+    "Bind a Falcon-512 key to a vote account, authorized by a BLS signature from the vote account's BLS key.",
+    'Anyone can submit it. Signs "pq-quorum-register-v1" || program || vote || sha256(falconPubkey) || 0.',
+  ], [
+    payer('Pays for the account.'),
+    voteAcc('The vote account (VoteStateV4 with a BLS key).'),
+    instructionAccountNode({ name: 'falconKey', isSigner: false, isWritable: true, defaultValue: falconKeyFromVote }),
+    sys,
+  ], [
+    bytesArg('falconPubkey', FALCON_PK_LEN, 'Raw Falcon-512 public key.'),
+    bytesArg('blsSignature', BLS_SIG_LEN, 'Compressed G2 signature.'),
+    bytesArg('hints', HINTS_LEN, 'Hash-to-G2 hints.'),
+  ]),
+  ix('rotate', 1, [
+    'Replace the Falcon key immediately. Signed by the current Falcon key over',
+    '"pq-quorum-rotate-v1" || program || vote || sha256(newFalconPubkey) || counter. Clears any pending re-registration.',
+  ], [falconKeyAcc()], [
+    bytesArg('newFalconPubkey', FALCON_PK_LEN),
+    bytesArg('signature', FALCON_SIG_LEN, 'Falcon-512 signature, zero padded.'),
+  ]),
+  ix('requestReregister', 2, [
+    "Start a delayed re-registration, authorized by the vote account's current BLS key (fails while blsRecovery is 0).",
+    'Signs "pq-quorum-reregister-v1" || program || vote || newKeyHash || counter. Finishable two epochs later.',
+  ], [
+    instructionAccountNode({ name: 'falconKey', isSigner: false, isWritable: true, defaultValue: falconKeyFromVote }),
+    voteAcc(),
+  ], [
+    bytesArg('newKeyHash', 32, 'sha256 of the new raw Falcon public key.'),
+    bytesArg('blsSignature', BLS_SIG_LEN),
+    bytesArg('hints', HINTS_LEN),
+  ]),
+  ix('cancelReregister', 3, [
+    'Clear a pending re-registration. Signed by the current Falcon key over',
+    '"pq-quorum-cancel-v1" || program || vote || pendingKeyHash || counter.',
+  ], [falconKeyAcc()], [bytesArg('signature', FALCON_SIG_LEN)]),
+  ix('finishReregister', 4, [
+    'Permissionless once current epoch >= pendingEpoch + 2: installs the key whose sha256 is pendingKeyHash.',
+  ], [falconKeyAcc()], [bytesArg('newFalconPubkey', FALCON_PK_LEN)]),
+  ix('setBlsRecovery', 5, [
+    'Enable or disable BLS re-registration. Signed by the current Falcon key over',
+    '"pq-quorum-recovery-v1" || program || vote || enabled || counter. Disabling clears any pending re-registration.',
+  ], [falconKeyAcc()], [arg('enabled', booleanTypeNode(u8)), bytesArg('signature', FALCON_SIG_LEN)]),
+  ix('open', 6, [
+    'Open a quorum for a checkpoint message against a final epoch-stakes table for its epoch.',
+    'The quorum PDA is ["quorum", slot LE, sha256(message)].',
+  ], [
+    payer('Pays rent and receives it back on close.'),
+    instructionAccountNode({ name: 'quorum', isSigner: false, isWritable: true }),
+    instructionAccountNode({ name: 'table', isSigner: false, isWritable: false, docs: ['Final epoch-stakes table for the message epoch.'] }),
+    sys,
+  ], [bytesArg('message', MESSAGE_LEN, 'Afterglow attestation message.')]),
+  ix('verify', 7, [
+    'Verify up to 5 Falcon signatures over the quorum message. Accounts after `latest` are the signers\' FalconKey',
+    'accounts in item order (remaining accounts). A batch that reaches 60% finalizes the quorum and advances Latest if newer.',
+  ], [
+    instructionAccountNode({ name: 'quorum', isSigner: false, isWritable: true }),
+    instructionAccountNode({ name: 'table', isSigner: false, isWritable: false }),
+    instructionAccountNode({ name: 'latest', isSigner: false, isWritable: true, defaultValue: latestDefault }),
+  ], [
+    arg('items', arrayTypeNode(
+      structTypeNode([
+        structFieldTypeNode({ name: 'rank', type: u16, docs: ['Rank in the epoch-stakes table.'] }),
+        structFieldTypeNode({ name: 'signature', type: fixedBytes(FALCON_SIG_LEN) }),
+      ]),
+      remainderCountNode(),
+    ), 'At most 5; no count prefix.'),
+  ]),
+  ix('close', 8, [
+    'Close a superseded quorum (latest.slot > quorum.slot); rent goes to its opener. Permissionless.',
+  ], [
+    instructionAccountNode({ name: 'quorum', isSigner: false, isWritable: true }),
+    instructionAccountNode({ name: 'opener', isSigner: false, isWritable: true }),
+    instructionAccountNode({ name: 'latest', isSigner: false, isWritable: false, defaultValue: latestDefault }),
+  ], []),
+  ix('initLatest', 9, ['Create the Latest account. Permissionless, once.'], [
+    payer(),
+    instructionAccountNode({ name: 'latest', isSigner: false, isWritable: true, defaultValue: latestDefault }),
+    sys,
+  ], []),
+];
+
+// program/src/lib.rs `Error`, in order.
+const errors = [
+  ['badInstruction', 'Instruction data is malformed'],
+  ['notVoteAccount', 'The account is not a VoteStateV4 vote account'],
+  ['noBlsKey', 'The vote account has no BLS key'],
+  ['badBlsSignature', 'The BLS signature or hints do not verify'],
+  ['badHints', 'The hash-to-curve hints are invalid'],
+  ['badFalconKey', 'The Falcon public key is malformed'],
+  ['alreadyRegistered', 'The vote account already has a Falcon key'],
+  ['notRegistered', 'The vote account has no Falcon key'],
+  ['wrongPda', 'The account is not the canonical PDA'],
+  ['badFalconSignature', 'The Falcon signature does not verify'],
+  ['recoveryDisabled', 'BLS re-registration is disabled for this key'],
+  ['noPending', 'There is no pending re-registration'],
+  ['tooEarly', 'Too early for this action'],
+  ['pendingMismatch', 'The key does not match the pending hash'],
+  ['wrongTable', 'The epoch-stakes table is wrong for this quorum'],
+  ['tableNotFinal', 'The epoch-stakes table is not final'],
+  ['wrongEpoch', 'The table is not for the epoch of the slot'],
+  ['badRank', 'The rank is out of range'],
+  ['voteMismatch', 'The Falcon key is not the vote account at that rank'],
+  ['tooManySignatures', 'At most 5 signatures per verify'],
+  ['wrongSlot', 'The message slot does not match the quorum'],
+  ['wrongOpener', 'The receiving account is not the quorum opener'],
+  ['notOwned', 'The account is not owned by this program'],
+  ['alreadyInitialized', 'The account is already initialized'],
+].map(([name, message], code) => errorNode({ name, code, message }));
+
+const root = rootNode(
+  programNode({
+    name: 'pqQuorum',
+    publicKey: PROGRAM_ID,
+    version: '0.1.0',
+    origin: undefined,
+    docs: ['Falcon-512 keys bound to Solana vote accounts, and stake-weighted Falcon quorums over Afterglow checkpoints.'],
+    accounts: [falconKey, quorum, latest],
+    instructions,
+    definedTypes: [],
+    pdas: [falconKeyPda, quorumPda, latestPda],
+    errors,
+  }),
+);
+
+writeFileSync(new URL('./pq_quorum.json', import.meta.url), JSON.stringify(root, null, 2) + '\n');
+console.log('wrote idl/pq_quorum.json');

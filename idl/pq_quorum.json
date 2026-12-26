@@ -1,0 +1,1465 @@
+{
+  "kind": "rootNode",
+  "standard": "codama",
+  "version": "1.9.2",
+  "program": {
+    "kind": "programNode",
+    "name": "pqQuorum",
+    "publicKey": "9N2YhE1G6m2ZVUj7VTeG1NTEsnQZdgq1zp2pa72xggRc",
+    "version": "0.1.0",
+    "docs": [
+      "Falcon-512 keys bound to Solana vote accounts, and stake-weighted Falcon quorums over Afterglow checkpoints."
+    ],
+    "accounts": [
+      {
+        "kind": "accountNode",
+        "name": "falconKey",
+        "docs": [
+          "A validator's Falcon-512 key, bound to its vote account and authorized by the vote account's BLS key."
+        ],
+        "data": {
+          "kind": "structTypeNode",
+          "fields": [
+            {
+              "kind": "structFieldTypeNode",
+              "name": "discriminator",
+              "defaultValueStrategy": "omitted",
+              "type": {
+                "kind": "fixedSizeTypeNode",
+                "size": 8,
+                "type": {
+                  "kind": "bytesTypeNode"
+                }
+              },
+              "defaultValue": {
+                "kind": "bytesValueNode",
+                "data": "3705b038d5deb82a",
+                "encoding": "base16"
+              }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "vote",
+              "type": {
+                "kind": "publicKeyTypeNode"
+              }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "counter",
+              "docs": [
+                "Increases on every signed action; replay protection."
+              ],
+              "type": {
+                "kind": "numberTypeNode",
+                "format": "u64",
+                "endian": "le"
+              }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "registeredSlot",
+              "docs": [
+                "Slot of the last key change."
+              ],
+              "type": {
+                "kind": "numberTypeNode",
+                "format": "u64",
+                "endian": "le"
+              }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "pendingKeyHash",
+              "docs": [
+                "sha256 of a pending re-registration key; all zero if none."
+              ],
+              "type": {
+                "kind": "fixedSizeTypeNode",
+                "size": 32,
+                "type": {
+                  "kind": "bytesTypeNode"
+                }
+              }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "pendingEpoch",
+              "docs": [
+                "Epoch the pending re-registration was requested."
+              ],
+              "type": {
+                "kind": "numberTypeNode",
+                "format": "u64",
+                "endian": "le"
+              }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "blsRecovery",
+              "docs": [
+                "1 = BLS re-registration allowed, 0 = disabled by the validator."
+              ],
+              "type": {
+                "kind": "numberTypeNode",
+                "format": "u8",
+                "endian": "le"
+              }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "bump",
+              "type": {
+                "kind": "numberTypeNode",
+                "format": "u8",
+                "endian": "le"
+              }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "preparedKey",
+              "docs": [
+                "Falcon-512 public key in prepared (NTT) form, 512 u16 LE."
+              ],
+              "type": {
+                "kind": "arrayTypeNode",
+                "item": {
+                  "kind": "numberTypeNode",
+                  "format": "u16",
+                  "endian": "le"
+                },
+                "count": {
+                  "kind": "fixedCountNode",
+                  "value": 512
+                }
+              }
+            }
+          ]
+        },
+        "pda": {
+          "kind": "pdaLinkNode",
+          "name": "falconKey"
+        },
+        "discriminators": [
+          {
+            "kind": "constantDiscriminatorNode",
+            "offset": 0,
+            "constant": {
+              "kind": "constantValueNode",
+              "type": {
+                "kind": "fixedSizeTypeNode",
+                "size": 8,
+                "type": {
+                  "kind": "bytesTypeNode"
+                }
+              },
+              "value": {
+                "kind": "bytesValueNode",
+                "data": "3705b038d5deb82a",
+                "encoding": "base16"
+              }
+            }
+          }
+        ]
+      },
+      {
+        "kind": "accountNode",
+        "name": "quorum",
+        "docs": [
+          "Stake-weighted Falcon signatures over one Afterglow checkpoint message. Final at >= 60% of the table total."
+        ],
+        "data": {
+          "kind": "structTypeNode",
+          "fields": [
+            {
+              "kind": "structFieldTypeNode",
+              "name": "discriminator",
+              "defaultValueStrategy": "omitted",
+              "type": {
+                "kind": "fixedSizeTypeNode",
+                "size": 8,
+                "type": {
+                  "kind": "bytesTypeNode"
+                }
+              },
+              "defaultValue": {
+                "kind": "bytesValueNode",
+                "data": "971dc56ce9935ce7",
+                "encoding": "base16"
+              }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "slot",
+              "type": {
+                "kind": "numberTypeNode",
+                "format": "u64",
+                "endian": "le"
+              }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "epoch",
+              "type": {
+                "kind": "numberTypeNode",
+                "format": "u64",
+                "endian": "le"
+              }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "table",
+              "docs": [
+                "The epoch-stakes table used."
+              ],
+              "type": {
+                "kind": "publicKeyTypeNode"
+              }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "totalStake",
+              "type": {
+                "kind": "numberTypeNode",
+                "format": "u64",
+                "endian": "le"
+              }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "signedStake",
+              "type": {
+                "kind": "numberTypeNode",
+                "format": "u64",
+                "endian": "le"
+              }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "signers",
+              "docs": [
+                "Count of set bits in the bitmap."
+              ],
+              "type": {
+                "kind": "numberTypeNode",
+                "format": "u32",
+                "endian": "le"
+              }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "status",
+              "docs": [
+                "0 open, 1 final."
+              ],
+              "type": {
+                "kind": "numberTypeNode",
+                "format": "u8",
+                "endian": "le"
+              }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "bump",
+              "type": {
+                "kind": "numberTypeNode",
+                "format": "u8",
+                "endian": "le"
+              }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "opener",
+              "docs": [
+                "Paid the rent and receives it on close."
+              ],
+              "type": {
+                "kind": "publicKeyTypeNode"
+              }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "message",
+              "docs": [
+                "The Afterglow attestation message."
+              ],
+              "type": {
+                "kind": "fixedSizeTypeNode",
+                "size": 126,
+                "type": {
+                  "kind": "bytesTypeNode"
+                }
+              }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "bitmapLen",
+              "docs": [
+                "Number of table ranks the bitmap covers (not bytes)."
+              ],
+              "type": {
+                "kind": "numberTypeNode",
+                "format": "u32",
+                "endian": "le"
+              }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "bitmap",
+              "docs": [
+                "To the end of the account: ceil(bitmapLen / 8) bytes. Bit i (LSB first within each byte) = table rank i has signed."
+              ],
+              "type": {
+                "kind": "bytesTypeNode"
+              }
+            }
+          ]
+        },
+        "pda": {
+          "kind": "pdaLinkNode",
+          "name": "quorum"
+        },
+        "discriminators": [
+          {
+            "kind": "constantDiscriminatorNode",
+            "offset": 0,
+            "constant": {
+              "kind": "constantValueNode",
+              "type": {
+                "kind": "fixedSizeTypeNode",
+                "size": 8,
+                "type": {
+                  "kind": "bytesTypeNode"
+                }
+              },
+              "value": {
+                "kind": "bytesValueNode",
+                "data": "971dc56ce9935ce7",
+                "encoding": "base16"
+              }
+            }
+          }
+        ]
+      },
+      {
+        "kind": "accountNode",
+        "name": "latest",
+        "docs": [
+          "The newest finalized quorum (the last verified QC)."
+        ],
+        "data": {
+          "kind": "structTypeNode",
+          "fields": [
+            {
+              "kind": "structFieldTypeNode",
+              "name": "discriminator",
+              "defaultValueStrategy": "omitted",
+              "type": {
+                "kind": "fixedSizeTypeNode",
+                "size": 8,
+                "type": {
+                  "kind": "bytesTypeNode"
+                }
+              },
+              "defaultValue": {
+                "kind": "bytesValueNode",
+                "data": "ee54395bde0ae5a7",
+                "encoding": "base16"
+              }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "slot",
+              "type": {
+                "kind": "numberTypeNode",
+                "format": "u64",
+                "endian": "le"
+              }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "quorum",
+              "type": {
+                "kind": "publicKeyTypeNode"
+              }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "messageHash",
+              "docs": [
+                "sha256 of the quorum message."
+              ],
+              "type": {
+                "kind": "fixedSizeTypeNode",
+                "size": 32,
+                "type": {
+                  "kind": "bytesTypeNode"
+                }
+              }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "bump",
+              "type": {
+                "kind": "numberTypeNode",
+                "format": "u8",
+                "endian": "le"
+              }
+            }
+          ]
+        },
+        "pda": {
+          "kind": "pdaLinkNode",
+          "name": "latest"
+        },
+        "discriminators": [
+          {
+            "kind": "constantDiscriminatorNode",
+            "offset": 0,
+            "constant": {
+              "kind": "constantValueNode",
+              "type": {
+                "kind": "fixedSizeTypeNode",
+                "size": 8,
+                "type": {
+                  "kind": "bytesTypeNode"
+                }
+              },
+              "value": {
+                "kind": "bytesValueNode",
+                "data": "ee54395bde0ae5a7",
+                "encoding": "base16"
+              }
+            }
+          }
+        ]
+      }
+    ],
+    "instructions": [
+      {
+        "kind": "instructionNode",
+        "name": "register",
+        "docs": [
+          "Bind a Falcon-512 key to a vote account, authorized by a BLS signature from the vote account's BLS key.",
+          "Anyone can submit it. Signs \"pq-quorum-register-v1\" || program || vote || sha256(falconPubkey) || 0."
+        ],
+        "optionalAccountStrategy": "programId",
+        "accounts": [
+          {
+            "kind": "instructionAccountNode",
+            "name": "payer",
+            "isWritable": true,
+            "isSigner": true,
+            "isOptional": false,
+            "docs": [
+              "Pays for the account."
+            ]
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "vote",
+            "isWritable": false,
+            "isSigner": false,
+            "isOptional": false,
+            "docs": [
+              "The vote account (VoteStateV4 with a BLS key)."
+            ]
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "falconKey",
+            "isWritable": true,
+            "isSigner": false,
+            "isOptional": false,
+            "defaultValue": {
+              "kind": "pdaValueNode",
+              "pda": {
+                "kind": "pdaLinkNode",
+                "name": "falconKey"
+              },
+              "seeds": [
+                {
+                  "kind": "pdaSeedValueNode",
+                  "name": "vote",
+                  "value": {
+                    "kind": "accountValueNode",
+                    "name": "vote"
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "systemProgram",
+            "isWritable": false,
+            "isSigner": false,
+            "isOptional": false,
+            "defaultValue": {
+              "kind": "publicKeyValueNode",
+              "publicKey": "11111111111111111111111111111111",
+              "identifier": "systemProgram"
+            }
+          }
+        ],
+        "arguments": [
+          {
+            "kind": "instructionArgumentNode",
+            "name": "discriminator",
+            "defaultValueStrategy": "omitted",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u8",
+              "endian": "le"
+            },
+            "defaultValue": {
+              "kind": "numberValueNode",
+              "number": 0
+            }
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "falconPubkey",
+            "docs": [
+              "Raw Falcon-512 public key."
+            ],
+            "type": {
+              "kind": "fixedSizeTypeNode",
+              "size": 897,
+              "type": {
+                "kind": "bytesTypeNode"
+              }
+            }
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "blsSignature",
+            "docs": [
+              "Compressed G2 signature."
+            ],
+            "type": {
+              "kind": "fixedSizeTypeNode",
+              "size": 96,
+              "type": {
+                "kind": "bytesTypeNode"
+              }
+            }
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "hints",
+            "docs": [
+              "Hash-to-G2 hints."
+            ],
+            "type": {
+              "kind": "fixedSizeTypeNode",
+              "size": 576,
+              "type": {
+                "kind": "bytesTypeNode"
+              }
+            }
+          }
+        ],
+        "discriminators": [
+          {
+            "kind": "fieldDiscriminatorNode",
+            "name": "discriminator",
+            "offset": 0
+          }
+        ]
+      },
+      {
+        "kind": "instructionNode",
+        "name": "rotate",
+        "docs": [
+          "Replace the Falcon key immediately. Signed by the current Falcon key over",
+          "\"pq-quorum-rotate-v1\" || program || vote || sha256(newFalconPubkey) || counter. Clears any pending re-registration."
+        ],
+        "optionalAccountStrategy": "programId",
+        "accounts": [
+          {
+            "kind": "instructionAccountNode",
+            "name": "falconKey",
+            "isWritable": true,
+            "isSigner": false,
+            "isOptional": false
+          }
+        ],
+        "arguments": [
+          {
+            "kind": "instructionArgumentNode",
+            "name": "discriminator",
+            "defaultValueStrategy": "omitted",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u8",
+              "endian": "le"
+            },
+            "defaultValue": {
+              "kind": "numberValueNode",
+              "number": 1
+            }
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "newFalconPubkey",
+            "type": {
+              "kind": "fixedSizeTypeNode",
+              "size": 897,
+              "type": {
+                "kind": "bytesTypeNode"
+              }
+            }
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "signature",
+            "docs": [
+              "Falcon-512 signature, zero padded."
+            ],
+            "type": {
+              "kind": "fixedSizeTypeNode",
+              "size": 666,
+              "type": {
+                "kind": "bytesTypeNode"
+              }
+            }
+          }
+        ],
+        "discriminators": [
+          {
+            "kind": "fieldDiscriminatorNode",
+            "name": "discriminator",
+            "offset": 0
+          }
+        ]
+      },
+      {
+        "kind": "instructionNode",
+        "name": "requestReregister",
+        "docs": [
+          "Start a delayed re-registration, authorized by the vote account's current BLS key (fails while blsRecovery is 0).",
+          "Signs \"pq-quorum-reregister-v1\" || program || vote || newKeyHash || counter. Finishable two epochs later."
+        ],
+        "optionalAccountStrategy": "programId",
+        "accounts": [
+          {
+            "kind": "instructionAccountNode",
+            "name": "falconKey",
+            "isWritable": true,
+            "isSigner": false,
+            "isOptional": false,
+            "defaultValue": {
+              "kind": "pdaValueNode",
+              "pda": {
+                "kind": "pdaLinkNode",
+                "name": "falconKey"
+              },
+              "seeds": [
+                {
+                  "kind": "pdaSeedValueNode",
+                  "name": "vote",
+                  "value": {
+                    "kind": "accountValueNode",
+                    "name": "vote"
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "vote",
+            "isWritable": false,
+            "isSigner": false,
+            "isOptional": false
+          }
+        ],
+        "arguments": [
+          {
+            "kind": "instructionArgumentNode",
+            "name": "discriminator",
+            "defaultValueStrategy": "omitted",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u8",
+              "endian": "le"
+            },
+            "defaultValue": {
+              "kind": "numberValueNode",
+              "number": 2
+            }
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "newKeyHash",
+            "docs": [
+              "sha256 of the new raw Falcon public key."
+            ],
+            "type": {
+              "kind": "fixedSizeTypeNode",
+              "size": 32,
+              "type": {
+                "kind": "bytesTypeNode"
+              }
+            }
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "blsSignature",
+            "type": {
+              "kind": "fixedSizeTypeNode",
+              "size": 96,
+              "type": {
+                "kind": "bytesTypeNode"
+              }
+            }
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "hints",
+            "type": {
+              "kind": "fixedSizeTypeNode",
+              "size": 576,
+              "type": {
+                "kind": "bytesTypeNode"
+              }
+            }
+          }
+        ],
+        "discriminators": [
+          {
+            "kind": "fieldDiscriminatorNode",
+            "name": "discriminator",
+            "offset": 0
+          }
+        ]
+      },
+      {
+        "kind": "instructionNode",
+        "name": "cancelReregister",
+        "docs": [
+          "Clear a pending re-registration. Signed by the current Falcon key over",
+          "\"pq-quorum-cancel-v1\" || program || vote || pendingKeyHash || counter."
+        ],
+        "optionalAccountStrategy": "programId",
+        "accounts": [
+          {
+            "kind": "instructionAccountNode",
+            "name": "falconKey",
+            "isWritable": true,
+            "isSigner": false,
+            "isOptional": false
+          }
+        ],
+        "arguments": [
+          {
+            "kind": "instructionArgumentNode",
+            "name": "discriminator",
+            "defaultValueStrategy": "omitted",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u8",
+              "endian": "le"
+            },
+            "defaultValue": {
+              "kind": "numberValueNode",
+              "number": 3
+            }
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "signature",
+            "type": {
+              "kind": "fixedSizeTypeNode",
+              "size": 666,
+              "type": {
+                "kind": "bytesTypeNode"
+              }
+            }
+          }
+        ],
+        "discriminators": [
+          {
+            "kind": "fieldDiscriminatorNode",
+            "name": "discriminator",
+            "offset": 0
+          }
+        ]
+      },
+      {
+        "kind": "instructionNode",
+        "name": "finishReregister",
+        "docs": [
+          "Permissionless once current epoch >= pendingEpoch + 2: installs the key whose sha256 is pendingKeyHash."
+        ],
+        "optionalAccountStrategy": "programId",
+        "accounts": [
+          {
+            "kind": "instructionAccountNode",
+            "name": "falconKey",
+            "isWritable": true,
+            "isSigner": false,
+            "isOptional": false
+          }
+        ],
+        "arguments": [
+          {
+            "kind": "instructionArgumentNode",
+            "name": "discriminator",
+            "defaultValueStrategy": "omitted",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u8",
+              "endian": "le"
+            },
+            "defaultValue": {
+              "kind": "numberValueNode",
+              "number": 4
+            }
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "newFalconPubkey",
+            "type": {
+              "kind": "fixedSizeTypeNode",
+              "size": 897,
+              "type": {
+                "kind": "bytesTypeNode"
+              }
+            }
+          }
+        ],
+        "discriminators": [
+          {
+            "kind": "fieldDiscriminatorNode",
+            "name": "discriminator",
+            "offset": 0
+          }
+        ]
+      },
+      {
+        "kind": "instructionNode",
+        "name": "setBlsRecovery",
+        "docs": [
+          "Enable or disable BLS re-registration. Signed by the current Falcon key over",
+          "\"pq-quorum-recovery-v1\" || program || vote || enabled || counter. Disabling clears any pending re-registration."
+        ],
+        "optionalAccountStrategy": "programId",
+        "accounts": [
+          {
+            "kind": "instructionAccountNode",
+            "name": "falconKey",
+            "isWritable": true,
+            "isSigner": false,
+            "isOptional": false
+          }
+        ],
+        "arguments": [
+          {
+            "kind": "instructionArgumentNode",
+            "name": "discriminator",
+            "defaultValueStrategy": "omitted",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u8",
+              "endian": "le"
+            },
+            "defaultValue": {
+              "kind": "numberValueNode",
+              "number": 5
+            }
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "enabled",
+            "type": {
+              "kind": "booleanTypeNode",
+              "size": {
+                "kind": "numberTypeNode",
+                "format": "u8",
+                "endian": "le"
+              }
+            }
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "signature",
+            "type": {
+              "kind": "fixedSizeTypeNode",
+              "size": 666,
+              "type": {
+                "kind": "bytesTypeNode"
+              }
+            }
+          }
+        ],
+        "discriminators": [
+          {
+            "kind": "fieldDiscriminatorNode",
+            "name": "discriminator",
+            "offset": 0
+          }
+        ]
+      },
+      {
+        "kind": "instructionNode",
+        "name": "open",
+        "docs": [
+          "Open a quorum for a checkpoint message against a final epoch-stakes table for its epoch.",
+          "The quorum PDA is [\"quorum\", slot LE, sha256(message)]."
+        ],
+        "optionalAccountStrategy": "programId",
+        "accounts": [
+          {
+            "kind": "instructionAccountNode",
+            "name": "payer",
+            "isWritable": true,
+            "isSigner": true,
+            "isOptional": false,
+            "docs": [
+              "Pays rent and receives it back on close."
+            ]
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "quorum",
+            "isWritable": true,
+            "isSigner": false,
+            "isOptional": false
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "table",
+            "isWritable": false,
+            "isSigner": false,
+            "isOptional": false,
+            "docs": [
+              "Final epoch-stakes table for the message epoch."
+            ]
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "systemProgram",
+            "isWritable": false,
+            "isSigner": false,
+            "isOptional": false,
+            "defaultValue": {
+              "kind": "publicKeyValueNode",
+              "publicKey": "11111111111111111111111111111111",
+              "identifier": "systemProgram"
+            }
+          }
+        ],
+        "arguments": [
+          {
+            "kind": "instructionArgumentNode",
+            "name": "discriminator",
+            "defaultValueStrategy": "omitted",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u8",
+              "endian": "le"
+            },
+            "defaultValue": {
+              "kind": "numberValueNode",
+              "number": 6
+            }
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "message",
+            "docs": [
+              "Afterglow attestation message."
+            ],
+            "type": {
+              "kind": "fixedSizeTypeNode",
+              "size": 126,
+              "type": {
+                "kind": "bytesTypeNode"
+              }
+            }
+          }
+        ],
+        "discriminators": [
+          {
+            "kind": "fieldDiscriminatorNode",
+            "name": "discriminator",
+            "offset": 0
+          }
+        ]
+      },
+      {
+        "kind": "instructionNode",
+        "name": "verify",
+        "docs": [
+          "Verify up to 5 Falcon signatures over the quorum message. Accounts after `latest` are the signers' FalconKey",
+          "accounts in item order (remaining accounts). A batch that reaches 60% finalizes the quorum and advances Latest if newer."
+        ],
+        "optionalAccountStrategy": "programId",
+        "accounts": [
+          {
+            "kind": "instructionAccountNode",
+            "name": "quorum",
+            "isWritable": true,
+            "isSigner": false,
+            "isOptional": false
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "table",
+            "isWritable": false,
+            "isSigner": false,
+            "isOptional": false
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "latest",
+            "isWritable": true,
+            "isSigner": false,
+            "isOptional": false,
+            "defaultValue": {
+              "kind": "pdaValueNode",
+              "pda": {
+                "kind": "pdaLinkNode",
+                "name": "latest"
+              }
+            }
+          }
+        ],
+        "arguments": [
+          {
+            "kind": "instructionArgumentNode",
+            "name": "discriminator",
+            "defaultValueStrategy": "omitted",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u8",
+              "endian": "le"
+            },
+            "defaultValue": {
+              "kind": "numberValueNode",
+              "number": 7
+            }
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "items",
+            "docs": [
+              "At most 5; no count prefix."
+            ],
+            "type": {
+              "kind": "arrayTypeNode",
+              "item": {
+                "kind": "structTypeNode",
+                "fields": [
+                  {
+                    "kind": "structFieldTypeNode",
+                    "name": "rank",
+                    "docs": [
+                      "Rank in the epoch-stakes table."
+                    ],
+                    "type": {
+                      "kind": "numberTypeNode",
+                      "format": "u16",
+                      "endian": "le"
+                    }
+                  },
+                  {
+                    "kind": "structFieldTypeNode",
+                    "name": "signature",
+                    "type": {
+                      "kind": "fixedSizeTypeNode",
+                      "size": 666,
+                      "type": {
+                        "kind": "bytesTypeNode"
+                      }
+                    }
+                  }
+                ]
+              },
+              "count": {
+                "kind": "remainderCountNode"
+              }
+            }
+          }
+        ],
+        "discriminators": [
+          {
+            "kind": "fieldDiscriminatorNode",
+            "name": "discriminator",
+            "offset": 0
+          }
+        ]
+      },
+      {
+        "kind": "instructionNode",
+        "name": "close",
+        "docs": [
+          "Close a superseded quorum (latest.slot > quorum.slot); rent goes to its opener. Permissionless."
+        ],
+        "optionalAccountStrategy": "programId",
+        "accounts": [
+          {
+            "kind": "instructionAccountNode",
+            "name": "quorum",
+            "isWritable": true,
+            "isSigner": false,
+            "isOptional": false
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "opener",
+            "isWritable": true,
+            "isSigner": false,
+            "isOptional": false
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "latest",
+            "isWritable": false,
+            "isSigner": false,
+            "isOptional": false,
+            "defaultValue": {
+              "kind": "pdaValueNode",
+              "pda": {
+                "kind": "pdaLinkNode",
+                "name": "latest"
+              }
+            }
+          }
+        ],
+        "arguments": [
+          {
+            "kind": "instructionArgumentNode",
+            "name": "discriminator",
+            "defaultValueStrategy": "omitted",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u8",
+              "endian": "le"
+            },
+            "defaultValue": {
+              "kind": "numberValueNode",
+              "number": 8
+            }
+          }
+        ],
+        "discriminators": [
+          {
+            "kind": "fieldDiscriminatorNode",
+            "name": "discriminator",
+            "offset": 0
+          }
+        ]
+      },
+      {
+        "kind": "instructionNode",
+        "name": "initLatest",
+        "docs": [
+          "Create the Latest account. Permissionless, once."
+        ],
+        "optionalAccountStrategy": "programId",
+        "accounts": [
+          {
+            "kind": "instructionAccountNode",
+            "name": "payer",
+            "isWritable": true,
+            "isSigner": true,
+            "isOptional": false
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "latest",
+            "isWritable": true,
+            "isSigner": false,
+            "isOptional": false,
+            "defaultValue": {
+              "kind": "pdaValueNode",
+              "pda": {
+                "kind": "pdaLinkNode",
+                "name": "latest"
+              }
+            }
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "systemProgram",
+            "isWritable": false,
+            "isSigner": false,
+            "isOptional": false,
+            "defaultValue": {
+              "kind": "publicKeyValueNode",
+              "publicKey": "11111111111111111111111111111111",
+              "identifier": "systemProgram"
+            }
+          }
+        ],
+        "arguments": [
+          {
+            "kind": "instructionArgumentNode",
+            "name": "discriminator",
+            "defaultValueStrategy": "omitted",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u8",
+              "endian": "le"
+            },
+            "defaultValue": {
+              "kind": "numberValueNode",
+              "number": 9
+            }
+          }
+        ],
+        "discriminators": [
+          {
+            "kind": "fieldDiscriminatorNode",
+            "name": "discriminator",
+            "offset": 0
+          }
+        ]
+      }
+    ],
+    "pdas": [
+      {
+        "kind": "pdaNode",
+        "name": "falconKey",
+        "docs": [
+          "A vote account's registered Falcon-512 key."
+        ],
+        "seeds": [
+          {
+            "kind": "constantPdaSeedNode",
+            "type": {
+              "kind": "stringTypeNode",
+              "encoding": "utf8"
+            },
+            "value": {
+              "kind": "stringValueNode",
+              "string": "falcon"
+            }
+          },
+          {
+            "kind": "variablePdaSeedNode",
+            "name": "vote",
+            "type": {
+              "kind": "publicKeyTypeNode"
+            }
+          }
+        ]
+      },
+      {
+        "kind": "pdaNode",
+        "name": "quorum",
+        "docs": [
+          "A quorum over one checkpoint message."
+        ],
+        "seeds": [
+          {
+            "kind": "constantPdaSeedNode",
+            "type": {
+              "kind": "stringTypeNode",
+              "encoding": "utf8"
+            },
+            "value": {
+              "kind": "stringValueNode",
+              "string": "quorum"
+            }
+          },
+          {
+            "kind": "variablePdaSeedNode",
+            "name": "slot",
+            "docs": [
+              "Slot in the message, u64 LE."
+            ],
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u64",
+              "endian": "le"
+            }
+          },
+          {
+            "kind": "variablePdaSeedNode",
+            "name": "messageHash",
+            "docs": [
+              "sha256 of the 126-byte message."
+            ],
+            "type": {
+              "kind": "fixedSizeTypeNode",
+              "size": 32,
+              "type": {
+                "kind": "bytesTypeNode"
+              }
+            }
+          }
+        ]
+      },
+      {
+        "kind": "pdaNode",
+        "name": "latest",
+        "docs": [
+          "The newest finalized quorum."
+        ],
+        "seeds": [
+          {
+            "kind": "constantPdaSeedNode",
+            "type": {
+              "kind": "stringTypeNode",
+              "encoding": "utf8"
+            },
+            "value": {
+              "kind": "stringValueNode",
+              "string": "latest"
+            }
+          }
+        ]
+      }
+    ],
+    "errors": [
+      {
+        "kind": "errorNode",
+        "name": "badInstruction",
+        "code": 0,
+        "message": "Instruction data is malformed"
+      },
+      {
+        "kind": "errorNode",
+        "name": "notVoteAccount",
+        "code": 1,
+        "message": "The account is not a VoteStateV4 vote account"
+      },
+      {
+        "kind": "errorNode",
+        "name": "noBlsKey",
+        "code": 2,
+        "message": "The vote account has no BLS key"
+      },
+      {
+        "kind": "errorNode",
+        "name": "badBlsSignature",
+        "code": 3,
+        "message": "The BLS signature or hints do not verify"
+      },
+      {
+        "kind": "errorNode",
+        "name": "badHints",
+        "code": 4,
+        "message": "The hash-to-curve hints are invalid"
+      },
+      {
+        "kind": "errorNode",
+        "name": "badFalconKey",
+        "code": 5,
+        "message": "The Falcon public key is malformed"
+      },
+      {
+        "kind": "errorNode",
+        "name": "alreadyRegistered",
+        "code": 6,
+        "message": "The vote account already has a Falcon key"
+      },
+      {
+        "kind": "errorNode",
+        "name": "notRegistered",
+        "code": 7,
+        "message": "The vote account has no Falcon key"
+      },
+      {
+        "kind": "errorNode",
+        "name": "wrongPda",
+        "code": 8,
+        "message": "The account is not the canonical PDA"
+      },
+      {
+        "kind": "errorNode",
+        "name": "badFalconSignature",
+        "code": 9,
+        "message": "The Falcon signature does not verify"
+      },
+      {
+        "kind": "errorNode",
+        "name": "recoveryDisabled",
+        "code": 10,
+        "message": "BLS re-registration is disabled for this key"
+      },
+      {
+        "kind": "errorNode",
+        "name": "noPending",
+        "code": 11,
+        "message": "There is no pending re-registration"
+      },
+      {
+        "kind": "errorNode",
+        "name": "tooEarly",
+        "code": 12,
+        "message": "Too early for this action"
+      },
+      {
+        "kind": "errorNode",
+        "name": "pendingMismatch",
+        "code": 13,
+        "message": "The key does not match the pending hash"
+      },
+      {
+        "kind": "errorNode",
+        "name": "wrongTable",
+        "code": 14,
+        "message": "The epoch-stakes table is wrong for this quorum"
+      },
+      {
+        "kind": "errorNode",
+        "name": "tableNotFinal",
+        "code": 15,
+        "message": "The epoch-stakes table is not final"
+      },
+      {
+        "kind": "errorNode",
+        "name": "wrongEpoch",
+        "code": 16,
+        "message": "The table is not for the epoch of the slot"
+      },
+      {
+        "kind": "errorNode",
+        "name": "badRank",
+        "code": 17,
+        "message": "The rank is out of range"
+      },
+      {
+        "kind": "errorNode",
+        "name": "voteMismatch",
+        "code": 18,
+        "message": "The Falcon key is not the vote account at that rank"
+      },
+      {
+        "kind": "errorNode",
+        "name": "tooManySignatures",
+        "code": 19,
+        "message": "At most 5 signatures per verify"
+      },
+      {
+        "kind": "errorNode",
+        "name": "wrongSlot",
+        "code": 20,
+        "message": "The message slot does not match the quorum"
+      },
+      {
+        "kind": "errorNode",
+        "name": "wrongOpener",
+        "code": 21,
+        "message": "The receiving account is not the quorum opener"
+      },
+      {
+        "kind": "errorNode",
+        "name": "notOwned",
+        "code": 22,
+        "message": "The account is not owned by this program"
+      },
+      {
+        "kind": "errorNode",
+        "name": "alreadyInitialized",
+        "code": 23,
+        "message": "The account is already initialized"
+      }
+    ]
+  }
+}
