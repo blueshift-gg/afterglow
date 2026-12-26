@@ -1,0 +1,184 @@
+//! `afterglow-sidecar`: signs each 64-slot window's finalized checkpoint with
+//! the validator's Falcon-512 key and posts it to the Afterglow server. Also
+//! the one-shot key commands (keygen, register, rotate, BLS recovery).
+
+mod commands;
+mod config;
+mod poster;
+mod run;
+mod signer;
+mod source;
+#[cfg(test)]
+mod testutil;
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use anyhow::{Context, Result};
+use clap::{Args, Parser, Subcommand};
+use solana_pubkey::Pubkey;
+use tokio::sync::watch;
+
+use crate::config::{parse_hash, Config, SourceSpec};
+use crate::poster::Poster;
+use crate::run::{run_loop, serve_http, Metrics};
+use crate::signer::{FalconKeypair, Signer};
+use crate::source::{RpcSource, SocketSource};
+
+const DEFAULT_CONFIG: &str = "/etc/afterglow/sidecar.toml";
+
+#[derive(Parser)]
+#[command(name = "afterglow-sidecar", version, about)]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Option<Cmd>,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Sign and post checkpoints (default).
+    Run {
+        #[arg(long, default_value = DEFAULT_CONFIG)]
+        config: PathBuf,
+    },
+    /// Generate a Falcon-512 keypair: secret at <out>, public at <out>.pub.
+    Keygen {
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Register the Falcon key, authorized by the voter's Alpenglow BLS key.
+    Register {
+        /// Authorized-voter keypair file (JSON).
+        #[arg(long)]
+        voter: PathBuf,
+        #[arg(long)]
+        vote: Pubkey,
+        #[arg(long)]
+        falcon: PathBuf,
+        #[arg(long)]
+        server: String,
+        /// Write the signed registration here instead of posting it.
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Replace the registered Falcon key, signed by the current one.
+    Rotate {
+        #[command(flatten)]
+        key: KeyCmd,
+        #[arg(long)]
+        new_falcon: PathBuf,
+    },
+    /// Allow BLS-authorized (delayed) re-registration.
+    EnableBlsRecovery {
+        #[command(flatten)]
+        key: KeyCmd,
+    },
+    /// Forbid BLS-authorized re-registration (clears any pending request).
+    DisableBlsRecovery {
+        #[command(flatten)]
+        key: KeyCmd,
+    },
+}
+
+#[derive(Args)]
+struct KeyCmd {
+    /// Current (registered) Falcon secret key file.
+    #[arg(long)]
+    falcon: PathBuf,
+    #[arg(long)]
+    vote: Pubkey,
+    #[arg(long)]
+    server: String,
+    /// JSON-RPC URL, to read the FalconKey counter.
+    #[arg(long)]
+    rpc: String,
+}
+
+impl From<KeyCmd> for commands::KeyArgs {
+    fn from(k: KeyCmd) -> Self {
+        commands::KeyArgs {
+            falcon: k.falcon,
+            vote: k.vote,
+            server: k.server,
+            rpc: k.rpc,
+        }
+    }
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
+        )
+        .init();
+    let cmd = Cli::parse().cmd.unwrap_or(Cmd::Run {
+        config: DEFAULT_CONFIG.into(),
+    });
+    match cmd {
+        Cmd::Run { config } => run(Config::load(&config)?).await,
+        Cmd::Keygen { out } => commands::keygen(&out),
+        Cmd::Register {
+            voter,
+            vote,
+            falcon,
+            server,
+            out,
+        } => {
+            commands::register(&commands::RegisterArgs {
+                voter,
+                vote,
+                falcon,
+                server,
+                out,
+            })
+            .await
+        }
+        Cmd::Rotate { key, new_falcon } => commands::rotate(&key.into(), &new_falcon).await,
+        Cmd::EnableBlsRecovery { key } => commands::set_bls_recovery(&key.into(), true).await,
+        Cmd::DisableBlsRecovery { key } => commands::set_bls_recovery(&key.into(), false).await,
+    }
+}
+
+async fn run(cfg: Config) -> Result<()> {
+    let vote = cfg.vote_pubkey()?;
+    let falcon = FalconKeypair::load(&cfg.falcon_key)?;
+    let genesis = match (&cfg.genesis_hash, &cfg.rpc) {
+        (Some(g), _) => parse_hash(g)?,
+        (None, Some(rpc)) => commands::fetch_genesis_hash(rpc)
+            .await
+            .context("fetching genesis hash")?,
+        (None, None) => unreachable!("checked by Config::load"),
+    };
+    // Fail on an unusable source before starting anything else.
+    let spec = cfg.source_spec()?;
+    let rpc_source = match &spec {
+        SourceSpec::Rpc(url) => Some(RpcSource::connect(url)?),
+        SourceSpec::Socket(_) => None,
+    };
+    let signer = Signer {
+        falcon_sk: falcon.secret,
+        vote,
+        genesis,
+    };
+    let metrics = Arc::new(Metrics::default());
+    serve_http(cfg.metrics_bind, metrics.clone()).await?;
+    let (tip_tx, tip_rx) = watch::channel(0u64);
+    let mut poster = Poster::new(&cfg.server, tip_rx, metrics.clone());
+    tracing::info!(%vote, server = %cfg.server, source = %cfg.source, "afterglow-sidecar running");
+
+    let result = match (spec, rpc_source) {
+        (_, Some(src)) => run_loop(src, &signer, &mut poster, &tip_tx, &metrics).await,
+        (SourceSpec::Socket(path), None) => {
+            let src = SocketSource::bind(&path)?;
+            tracing::info!(path = %path.display(), "waiting for afterglow-plugin");
+            tokio::select! {
+                r = run_loop(src, &signer, &mut poster, &tip_tx, &metrics) => r,
+                _ = tokio::signal::ctrl_c() => Ok(()),
+            }
+        }
+        (SourceSpec::Rpc(_), None) => unreachable!("connected above"),
+    };
+    tracing::info!("shutting down");
+    result
+}

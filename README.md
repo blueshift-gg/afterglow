@@ -6,11 +6,11 @@ an epoch's stake signed an Afterglow checkpoint with post-quantum
 
 Afterglow is four parts. **Program** (`program/`): this onchain verifier of
 stake-weighted Falcon-512 quorums over 64-slot checkpoints, with Falcon keys
-authorized by each vote account's Alpenglow BLS key. **Geyser plugin**: runs in
-the validator and extracts checkpoint data (planned). **Validator sidecar**:
-signs checkpoints with the validator's Falcon key and submits them via
-`afterglow-client` (planned). **Server**: aggregates signatures and serves
-quorum status (planned).
+authorized by each vote account's Alpenglow BLS key. **Geyser plugin**
+(`plugin/`): runs in the validator and forwards finalized block footers to the
+sidecar. **Validator sidecar** (`sidecar/`): signs each window's checkpoint
+with the validator's Falcon key and posts it to the server. **Server**:
+aggregates signatures and serves quorum status (planned).
 
 Program id: `9N2YhE1G6m2ZVUj7VTeG1NTEsnQZdgq1zp2pa72xggRc`
 
@@ -117,6 +117,49 @@ Cost: a verify transaction carries 5 signatures, about 878k-917k CU and 3,787 B
 a quorum is 12 verify transactions, about 10.7M CU, plus about 0.003 SOL rent
 until the next quorum supersedes it. At one checkpoint per 64 slots that is
 about 170k CU per block on average.
+
+## Sidecar (`sidecar/`, `afterglow-sidecar`)
+
+Each validator runs it next to the geyser plugin. It reads finalized footers,
+picks each 64-slot window's checkpoint with
+`afterglow_core::CheckpointTracker`, signs the 126-byte attestation with its
+Falcon-512 key once, and POSTs it to `<server>/v1/attestations`. Failed posts
+are retried with backoff until the checkpoint is 640 slots old.
+
+```sh
+afterglow-sidecar keygen --out falcon.key        # secret falcon.key, public falcon.key.pub (raw PQClean bytes)
+afterglow-sidecar register --voter voter.json --vote <VOTE> --falcon falcon.key --server <URL> [--out reg.json]
+afterglow-sidecar disable-bls-recovery --falcon falcon.key --vote <VOTE> --server <URL> --rpc <RPC>
+afterglow-sidecar enable-bls-recovery  --falcon falcon.key --vote <VOTE> --server <URL> --rpc <RPC>
+afterglow-sidecar rotate --falcon falcon.key --new-falcon new.key --vote <VOTE> --server <URL> --rpc <RPC>
+afterglow-sidecar run --config /etc/afterglow/sidecar.toml   # default command
+```
+
+`register` signs with the BLS key derived from the authorized voter
+(`derive_from_signer(voter, b"alpenglow")`). The key commands read the
+`FalconKey` counter over RPC and refuse to sign if `--falcon` is not the
+registered key.
+
+Config (TOML):
+
+```toml
+server = "https://afterglow.example.com"
+vote = "<vote account>"
+falcon_key = "/etc/afterglow/falcon.key"
+source = "socket:/run/afterglow/footers.sock"  # same path as the plugin's `socket`
+genesis_hash = "<base58>"                      # or `rpc = "<url>"` to fetch it
+metrics_bind = "127.0.0.1:9464"                # /health and /metrics
+```
+
+Footer sources: `socket:<path>` reads the plugin's 89-byte frames. A partial
+frame at disconnect is discarded. `rpc:<url>` exits at startup because Agave
+JSON-RPC does not expose a block's bank hash or block-final certificate
+(`getBlock` has only `parentSlot`). There is no Geyser-stream source because
+no stream exposing footers is available.
+
+Metrics (`afterglow_sidecar_*`): `footers_seen`, `windows_signed`, `posts_ok`,
+`posts_failed` (each failed attempt), `posts_expired`, `windows_skipped`,
+`last_footer_slot`. `/health` returns 503 if no footer arrived in 30 s.
 
 ## Client crate (`crates/afterglow-client/`, `afterglow-client`)
 

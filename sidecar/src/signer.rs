@@ -1,0 +1,164 @@
+//! Falcon-512 key files and attestation signing.
+//!
+//! Key file format (same raw PQClean bytes as the client's e2e helpers): the
+//! secret key (1281 B) at `<path>` and the public key (897 B) at
+//! `<path>.pub`.
+
+use std::path::{Path, PathBuf};
+
+use afterglow_core::api::AttestationPost;
+use afterglow_core::Attestation;
+use anyhow::{bail, Context, Result};
+use pqcrypto_falcon::falcon512::{self, PublicKey, SecretKey};
+use pqcrypto_traits::sign::{PublicKey as _, SecretKey as _};
+use solana_pubkey::Pubkey;
+
+/// A Falcon-512 keypair loaded from disk.
+pub struct FalconKeypair {
+    pub secret: SecretKey,
+    /// Raw 897-byte public key.
+    pub public: Vec<u8>,
+}
+
+/// Path of the public key belonging to secret key file `path`.
+pub fn public_path(path: &Path) -> PathBuf {
+    let mut p = path.as_os_str().to_owned();
+    p.push(".pub");
+    PathBuf::from(p)
+}
+
+impl FalconKeypair {
+    pub fn generate() -> Self {
+        let (pk, sk) = falcon512::keypair();
+        FalconKeypair {
+            secret: sk,
+            public: pk.as_bytes().to_vec(),
+        }
+    }
+
+    /// Write `<path>` (secret, mode 0600) and `<path>.pub`. Refuses to
+    /// overwrite an existing secret key.
+    pub fn save(&self, path: &Path) -> Result<()> {
+        use std::io::Write;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts
+            .open(path)
+            .with_context(|| format!("creating {} (refusing to overwrite)", path.display()))?;
+        f.write_all(self.secret.as_bytes())?;
+        f.sync_all()?;
+        std::fs::write(public_path(path), &self.public)
+            .with_context(|| format!("writing {}", public_path(path).display()))?;
+        Ok(())
+    }
+
+    pub fn load(path: &Path) -> Result<Self> {
+        let sk = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+        let secret = SecretKey::from_bytes(&sk)
+            .map_err(|e| anyhow::anyhow!("{}: not a Falcon-512 secret key: {e}", path.display()))?;
+        let pp = public_path(path);
+        let public = std::fs::read(&pp).with_context(|| format!("reading {}", pp.display()))?;
+        if PublicKey::from_bytes(&public).is_err() {
+            bail!("{}: not a Falcon-512 public key", pp.display());
+        }
+        // Catch a mismatched pair before it signs anything.
+        let probe = [0xA5u8; afterglow::MESSAGE_LEN];
+        let sig = afterglow_client::registration::falcon_sign(&secret, &probe);
+        if !afterglow_client::quorum::signature_valid(&prepared_key(&public)?, &probe, &sig) {
+            bail!(
+                "{} and {} are not a matching Falcon-512 keypair",
+                path.display(),
+                pp.display()
+            );
+        }
+        Ok(FalconKeypair { secret, public })
+    }
+
+    /// The program's 1024-byte prepared form of the public key, as stored in
+    /// `FalconKey::prepared_key`.
+    pub fn prepared(&self) -> Result<[u8; afterglow::PREPARED_LEN]> {
+        prepared_key(&self.public)
+    }
+}
+
+/// Prepared form of a raw Falcon-512 public key.
+pub fn prepared_key(public: &[u8]) -> Result<[u8; afterglow::PREPARED_LEN]> {
+    let p = solana_falcon512::Falcon512Pubkey::<false>::try_from_slice(public)
+        .map_err(|e| anyhow::anyhow!("bad Falcon public key: {e:?}"))?
+        .try_prepare_pubkey()
+        .map_err(|e| anyhow::anyhow!("bad Falcon public key: {e:?}"))?;
+    let mut out = [0u8; afterglow::PREPARED_LEN];
+    out.copy_from_slice(p.as_bytes());
+    Ok(out)
+}
+
+/// Signs attestations for one vote account on one cluster.
+pub struct Signer {
+    pub falcon_sk: SecretKey,
+    pub vote: Pubkey,
+    pub genesis: [u8; 32],
+}
+
+impl Signer {
+    /// Standard (randomized) Falcon-512 over the 126-byte message, in the
+    /// 666-byte padded format.
+    pub fn sign(&self, a: &Attestation) -> AttestationPost {
+        let message = a.message_bytes(&self.genesis);
+        let sig = afterglow_client::registration::falcon_sign(&self.falcon_sk, &message);
+        AttestationPost {
+            vote: self.vote.to_string(),
+            slot: a.slot,
+            message: hex::encode(message),
+            signature: hex::encode(sig),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use afterglow_client::quorum::signature_valid;
+
+    #[test]
+    fn signed_post_verifies_against_prepared_key() {
+        let kp = FalconKeypair::generate();
+        let s = Signer {
+            falcon_sk: kp.secret,
+            vote: Pubkey::new_unique(),
+            genesis: [7; 32],
+        };
+        let a = Attestation {
+            slot: 63,
+            block_id: [1; 32],
+            bank_hash: [2; 32],
+        };
+        let p = s.sign(&a);
+        assert_eq!(p.slot, 63);
+        assert_eq!(p.vote, s.vote.to_string());
+        let msg: [u8; 126] = hex::decode(&p.message).unwrap().try_into().unwrap();
+        assert_eq!(msg, a.message_bytes(&[7; 32]));
+        let sig: [u8; 666] = hex::decode(&p.signature).unwrap().try_into().unwrap();
+        assert!(signature_valid(&kp.prepared().unwrap(), &msg, &sig));
+    }
+
+    #[test]
+    fn key_files_roundtrip_and_refuse_overwrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("falcon.key");
+        let kp = FalconKeypair::generate();
+        kp.save(&path).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap().len(), 1281);
+        assert_eq!(std::fs::read(public_path(&path)).unwrap().len(), 897);
+        let back = FalconKeypair::load(&path).unwrap();
+        assert_eq!(back.public, kp.public);
+        assert!(kp.save(&path).is_err());
+        // A mismatched public key is rejected.
+        std::fs::write(public_path(&path), FalconKeypair::generate().public).unwrap();
+        assert!(FalconKeypair::load(&path).is_err());
+    }
+}
