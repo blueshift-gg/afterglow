@@ -1,0 +1,40 @@
+[package]
+name = "afterglow-server"
+description = "Afterglow server: collects validators' Falcon-signed checkpoint attestations and finalizes them onchain."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "afterglow-server"
+path = "src/main.rs"
+
+[dependencies]
+afterglow = { path = "../crates/afterglow" }
+afterglow-client = { path = "../crates/afterglow-client" }
+afterglow-core = { path = "../crates/afterglow-core" }
+anyhow = "1"
+axum = "0.8"
+base64 = "0.22"
+bs58 = "0.5"
+clap = { version = "4", features = ["derive"] }
+hex = "0.4"
+reqwest = { version = "0.13", features = ["json"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+solana-epoch-schedule = "3"
+solana-pubkey = "4.1"
+solana-signature = "3"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal"] }
+toml = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[dev-dependencies]
+http-body-util = "0.1"
+pqcrypto-falcon = "0.4"
+pqcrypto-traits = "0.3"
+solana-falcon512 = "0.2.1"
+tower = { version = "0.5", features = ["util"] }

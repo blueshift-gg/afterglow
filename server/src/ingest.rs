@@ -1,0 +1,254 @@
+//! `POST /v1/attestations`: checks one attestation and adds it to its
+//! candidate.
+
+use std::collections::BTreeMap;
+use std::str::FromStr;
+use std::sync::atomic::Ordering::Relaxed;
+use std::time::Instant;
+
+use afterglow::{FALCON_SIG_LEN, MESSAGE_LEN};
+use afterglow_client::quorum::signature_valid;
+use afterglow_core::api::{AttestationPost, CheckpointState};
+use afterglow_core::{Attestation, ATTESTATION_DOMAIN, ATTESTATION_VERSION, WINDOW};
+use sha2::{Digest, Sha256};
+use solana_pubkey::Pubkey;
+
+use crate::chain::Chain;
+use crate::state::{
+    Candidate, CandidateKey, Inner, State, MAX_AGE, MAX_CANDIDATES_PER_VOTE_WINDOW,
+};
+
+/// Why an attestation was not stored. `code()` is the wire code.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reject {
+    /// Not a 126-byte Afterglow v1 message, a 666-byte signature or a
+    /// base58 vote account.
+    BadEncoding,
+    /// The message is for another cluster.
+    WrongGenesis,
+    /// The message's slot is not the posted `slot`.
+    SlotMismatch,
+    /// More than `MAX_AGE` slots behind the tip.
+    TooOld,
+    /// More than `MAX_AGE` slots ahead of the tip.
+    TooNew,
+    /// Not after the onchain `Latest` slot.
+    NotNewerThanLatest,
+    /// No stake set published for the slot's epoch yet (retry later).
+    NoStakeSet,
+    /// The vote account is not in the epoch's stake set.
+    NotStaked,
+    /// The vote account has no registered Falcon key.
+    NotRegistered,
+    BadSignature,
+    /// This vote already signed `MAX_CANDIDATES_PER_VOTE_WINDOW` other
+    /// candidates in this 64-slot window.
+    TooManyCandidates,
+    RateLimited,
+    /// RPC failed (retry later).
+    ChainUnavailable,
+}
+
+impl Reject {
+    pub const ALL: [Reject; 13] = [
+        Reject::BadEncoding,
+        Reject::WrongGenesis,
+        Reject::SlotMismatch,
+        Reject::TooOld,
+        Reject::TooNew,
+        Reject::NotNewerThanLatest,
+        Reject::NoStakeSet,
+        Reject::NotStaked,
+        Reject::NotRegistered,
+        Reject::BadSignature,
+        Reject::TooManyCandidates,
+        Reject::RateLimited,
+        Reject::ChainUnavailable,
+    ];
+
+    pub fn code(self) -> &'static str {
+        match self {
+            Reject::BadEncoding => "BadEncoding",
+            Reject::WrongGenesis => "WrongGenesis",
+            Reject::SlotMismatch => "SlotMismatch",
+            Reject::TooOld => "TooOld",
+            Reject::TooNew => "TooNew",
+            Reject::NotNewerThanLatest => "NotNewerThanLatest",
+            Reject::NoStakeSet => "NoStakeSet",
+            Reject::NotStaked => "NotStaked",
+            Reject::NotRegistered => "NotRegistered",
+            Reject::BadSignature => "BadSignature",
+            Reject::TooManyCandidates => "TooManyCandidates",
+            Reject::RateLimited => "RateLimited",
+            Reject::ChainUnavailable => "ChainUnavailable",
+        }
+    }
+}
+
+/// A stored (or already stored) attestation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Accepted {
+    /// The vote had already signed this `(slot, message)`; nothing changed.
+    pub duplicate: bool,
+    pub signed_stake: u64,
+    pub total_stake: u64,
+}
+
+/// Checks `post` and adds it to its `(slot, sha256(message))` candidate.
+pub async fn accept(
+    state: &State,
+    chain: &impl Chain,
+    post: AttestationPost,
+) -> Result<Accepted, Reject> {
+    let r = check_and_store(state, chain, post).await;
+    match r {
+        Ok(a) if !a.duplicate => {
+            state.metrics.attestations_accepted.fetch_add(1, Relaxed);
+        }
+        Ok(_) => {}
+        Err(e) => state.metrics.reject(e),
+    }
+    r
+}
+
+fn unavailable(e: anyhow::Error) -> Reject {
+    tracing::warn!("rpc: {e:#}");
+    Reject::ChainUnavailable
+}
+
+async fn check_and_store(
+    state: &State,
+    chain: &impl Chain,
+    post: AttestationPost,
+) -> Result<Accepted, Reject> {
+    // 1. Encoding and the message itself.
+    let vote = Pubkey::from_str(&post.vote).map_err(|_| Reject::BadEncoding)?;
+    let message: [u8; MESSAGE_LEN] = decode_hex(&post.message)?;
+    let sig: [u8; FALCON_SIG_LEN] = decode_hex(&post.signature)?;
+    if &message[..ATTESTATION_DOMAIN.len()] != ATTESTATION_DOMAIN
+        || message[ATTESTATION_DOMAIN.len()] != ATTESTATION_VERSION
+    {
+        return Err(Reject::BadEncoding);
+    }
+    let genesis = chain.genesis().await.map_err(unavailable)?;
+    let att = Attestation::parse(&message, &genesis).ok_or(Reject::WrongGenesis)?;
+    if att.slot != post.slot {
+        return Err(Reject::SlotMismatch);
+    }
+    let slot = att.slot;
+
+    // 2. Freshness against the tip and the onchain Latest.
+    let tip = state.tip(chain).await.map_err(unavailable)?;
+    if slot.saturating_add(MAX_AGE) < tip.slot {
+        return Err(Reject::TooOld);
+    }
+    if slot > tip.slot.saturating_add(MAX_AGE) {
+        return Err(Reject::TooNew);
+    }
+    if tip.latest.is_some_and(|l| slot <= l.slot) {
+        return Err(Reject::NotNewerThanLatest);
+    }
+
+    // 3. Stake.
+    let epoch = chain.epoch_of(slot).await.map_err(unavailable)?;
+    let set = state
+        .stake_set(chain, epoch)
+        .await
+        .map_err(unavailable)?
+        .ok_or(Reject::NoStakeSet)?;
+    let (rank, stake) = set.rank_of(&vote).ok_or(Reject::NotStaked)?;
+
+    // Cheap checks before verifying: a repeat, or one candidate too many.
+    let key: CandidateKey = (slot, Sha256::digest(message).into());
+    let window = slot / WINDOW;
+    if let Some(done) = state.lock().admit(&key, rank, vote, window) {
+        return done;
+    }
+
+    // 4. Signature against the registered key; refetch once on failure in
+    // case the key was just rotated.
+    let cached = state.cached_falcon_key(&vote);
+    let valid = match cached {
+        Some(k) if signature_valid(&k, &message, &sig) => true,
+        _ => {
+            if !state.vote_limiter.try_take(&vote, Instant::now()) {
+                return Err(Reject::RateLimited);
+            }
+            if cached.is_some() {
+                state.metrics.falcon_key_refetches.fetch_add(1, Relaxed);
+            }
+            let fresh = state
+                .fetch_falcon_key(chain, &vote)
+                .await
+                .map_err(unavailable)?
+                .ok_or(Reject::NotRegistered)?;
+            Some(fresh) != cached && signature_valid(&fresh, &message, &sig)
+        }
+    };
+    if !valid {
+        return Err(Reject::BadSignature);
+    }
+
+    // 5. Store (re-checking under the lock: another post may have raced us).
+    let mut g = state.lock();
+    if let Some(done) = g.admit(&key, rank, vote, window) {
+        return done;
+    }
+    g.vote_windows.entry((vote, window)).or_default().push(key);
+    let c = g.candidates.entry(key).or_insert_with(|| Candidate {
+        message,
+        epoch,
+        total_stake: set.total_stake(),
+        signers: BTreeMap::new(),
+        signed_stake: 0,
+        status: CheckpointState::Pending,
+    });
+    c.signers.insert(rank, (vote, sig));
+    c.signed_stake = c.signed_stake.saturating_add(stake);
+    let accepted = Accepted {
+        duplicate: false,
+        signed_stake: c.signed_stake,
+        total_stake: c.total_stake,
+    };
+    let n = g.candidates.len();
+    state.metrics.candidates.store(n as u64, Relaxed);
+    Ok(accepted)
+}
+
+fn decode_hex<const N: usize>(s: &str) -> Result<[u8; N], Reject> {
+    if s.len() != 2 * N {
+        return Err(Reject::BadEncoding);
+    }
+    let mut out = [0u8; N];
+    hex::decode_to_slice(s, &mut out).map_err(|_| Reject::BadEncoding)?;
+    Ok(out)
+}
+
+impl Inner {
+    /// `Some(outcome)` when the post is settled without verifying it:
+    /// `vote` (at `rank`) already signed `key` (a duplicate), or it already
+    /// has `MAX_CANDIDATES_PER_VOTE_WINDOW` other candidates in `window`.
+    fn admit(
+        &self,
+        key: &CandidateKey,
+        rank: u16,
+        vote: Pubkey,
+        window: u64,
+    ) -> Option<Result<Accepted, Reject>> {
+        if let Some(c) = self.candidates.get(key) {
+            if c.signers.contains_key(&rank) {
+                return Some(Ok(Accepted {
+                    duplicate: true,
+                    signed_stake: c.signed_stake,
+                    total_stake: c.total_stake,
+                }));
+            }
+        }
+        let signed = self.vote_windows.get(&(vote, window));
+        if signed.is_some_and(|ks| !ks.contains(key) && ks.len() >= MAX_CANDIDATES_PER_VOTE_WINDOW)
+        {
+            return Some(Err(Reject::TooManyCandidates));
+        }
+        None
+    }
+}

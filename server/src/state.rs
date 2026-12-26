@@ -1,0 +1,258 @@
+//! The server's in-memory state: checkpoint candidates and the caches in
+//! front of RPC. Nothing is persisted; a restart starts empty and the
+//! sidecars' retries refill it.
+
+use std::collections::{BTreeMap, HashMap};
+use std::net::IpAddr;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+use afterglow::{FALCON_SIG_LEN, MESSAGE_LEN, PREPARED_LEN};
+use afterglow_core::api::{CheckpointState, CheckpointStatus};
+use afterglow_core::WINDOW;
+use anyhow::Result;
+use solana_pubkey::Pubkey;
+
+use crate::chain::{Chain, LatestInfo, OwnedStakeSet};
+use crate::metrics::Metrics;
+use crate::ratelimit::RateLimiter;
+
+/// Attestations (and candidates) older than this many slots are dropped.
+pub const MAX_AGE: u64 = 640;
+/// At most this many distinct `(slot, message)` candidates per vote per
+/// 64-slot window (`slot / 64`).
+pub const MAX_CANDIDATES_PER_VOTE_WINDOW: usize = 2;
+/// Stake sets kept (highest epochs).
+const STAKE_SETS_KEPT: usize = 4;
+
+pub type CandidateKey = (u64, [u8; 32]);
+
+/// A checkpoint message validators are signing.
+#[derive(Clone, Debug)]
+#[allow(dead_code)] // `message` / `epoch` are read by the finalizer
+pub struct Candidate {
+    pub message: [u8; MESSAGE_LEN],
+    pub epoch: u64,
+    pub total_stake: u64,
+    /// Rank in the epoch's stake set → (vote, signature).
+    pub signers: BTreeMap<u16, (Pubkey, [u8; FALCON_SIG_LEN])>,
+    pub signed_stake: u64,
+    pub status: CheckpointState,
+}
+
+/// The cluster tip as last seen.
+#[derive(Clone, Copy, Debug)]
+pub struct Tip {
+    pub slot: u64,
+    pub latest: Option<LatestInfo>,
+    at: Instant,
+}
+
+#[derive(Default)]
+pub struct Inner {
+    pub candidates: HashMap<CandidateKey, Candidate>,
+    /// (vote, window) → the candidates it has signed in that window.
+    pub vote_windows: HashMap<(Pubkey, u64), Vec<CandidateKey>>,
+    falcon_keys: HashMap<Pubkey, [u8; PREPARED_LEN]>,
+    stake_sets: BTreeMap<u64, Arc<OwnedStakeSet>>,
+    /// Epochs whose stake set was absent, and when we last looked.
+    missing_stake_sets: HashMap<u64, Instant>,
+    tip: Option<Tip>,
+}
+
+#[derive(Clone, Debug)]
+pub struct StateConfig {
+    /// How long a fetched slot / `Latest` is reused.
+    pub tip_ttl: Duration,
+    /// How long an absent stake set is remembered before asking again.
+    pub missing_stake_set_ttl: Duration,
+    /// FalconKey RPC fetches per vote: (per second, burst).
+    pub vote_fetch_rate: (u32, u32),
+    /// Attestation posts per client IP: (per second, burst).
+    pub ip_rate: (u32, u32),
+}
+
+impl Default for StateConfig {
+    fn default() -> Self {
+        Self {
+            tip_ttl: Duration::from_millis(400),
+            missing_stake_set_ttl: Duration::from_secs(2),
+            vote_fetch_rate: (1, 5),
+            ip_rate: (50, 200),
+        }
+    }
+}
+
+pub struct State {
+    inner: Mutex<Inner>,
+    cfg: StateConfig,
+    /// Gates FalconKey RPC fetches (first sight and refetch after a failed
+    /// check) per vote. Accepting with a cached key is never limited, so
+    /// posts spoofing a vote cannot lock its honest posts out.
+    pub vote_limiter: RateLimiter<Pubkey>,
+    pub ip_limiter: RateLimiter<IpAddr>,
+    pub metrics: Metrics,
+}
+
+impl State {
+    pub fn new(cfg: StateConfig) -> Self {
+        Self {
+            inner: Mutex::new(Inner::default()),
+            vote_limiter: RateLimiter::new(cfg.vote_fetch_rate.0, cfg.vote_fetch_rate.1),
+            ip_limiter: RateLimiter::new(cfg.ip_rate.0, cfg.ip_rate.1),
+            cfg,
+            metrics: Metrics::default(),
+        }
+    }
+
+    pub fn lock(&self) -> MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap()
+    }
+
+    /// Current slot and `Latest`, refetched when older than `tip_ttl`. A
+    /// slot advance purges expired candidates.
+    pub async fn tip(&self, chain: &impl Chain) -> Result<Tip> {
+        if let Some(t) = self.lock().tip {
+            if t.at.elapsed() < self.cfg.tip_ttl {
+                return Ok(t);
+            }
+        }
+        let slot = chain.slot().await?;
+        let latest = chain.latest().await?;
+        let mut g = self.lock();
+        // Never move the slot backwards (load-balanced RPC may lag).
+        let slot = g.tip.map_or(slot, |t| t.slot.max(slot));
+        let latest = match (g.tip.and_then(|t| t.latest), latest) {
+            (Some(old), Some(new)) if old.slot > new.slot => Some(old),
+            (old, None) => old,
+            (_, new) => new,
+        };
+        let t = Tip {
+            slot,
+            latest,
+            at: Instant::now(),
+        };
+        g.tip = Some(t);
+        g.purge(slot);
+        Ok(t)
+    }
+
+    /// The stake set for `epoch`, cached; `None` if not published.
+    pub async fn stake_set(
+        &self,
+        chain: &impl Chain,
+        epoch: u64,
+    ) -> Result<Option<Arc<OwnedStakeSet>>> {
+        {
+            let g = self.lock();
+            if let Some(s) = g.stake_sets.get(&epoch) {
+                return Ok(Some(s.clone()));
+            }
+            if let Some(at) = g.missing_stake_sets.get(&epoch) {
+                if at.elapsed() < self.cfg.missing_stake_set_ttl {
+                    return Ok(None);
+                }
+            }
+        }
+        let fetched = chain.stake_set(epoch).await?.map(Arc::new);
+        let mut g = self.lock();
+        match &fetched {
+            Some(s) => {
+                g.missing_stake_sets.remove(&epoch);
+                g.stake_sets.insert(epoch, s.clone());
+                while g.stake_sets.len() > STAKE_SETS_KEPT {
+                    g.stake_sets.pop_first();
+                }
+            }
+            None => {
+                g.missing_stake_sets.retain(|e, _| e.abs_diff(epoch) <= 2);
+                g.missing_stake_sets.insert(epoch, Instant::now());
+            }
+        }
+        Ok(fetched)
+    }
+
+    /// The cached prepared key of `vote`, if any.
+    pub fn cached_falcon_key(&self, vote: &Pubkey) -> Option<[u8; PREPARED_LEN]> {
+        self.lock().falcon_keys.get(vote).copied()
+    }
+
+    /// Fetches `vote`'s FalconKey and updates the cache (removing the entry
+    /// if the account is gone).
+    pub async fn fetch_falcon_key(
+        &self,
+        chain: &impl Chain,
+        vote: &Pubkey,
+    ) -> Result<Option<[u8; PREPARED_LEN]>> {
+        let key = chain.falcon_key(vote).await?.map(|(k, _counter)| k);
+        let mut g = self.lock();
+        match key {
+            Some(k) => g.falcon_keys.insert(*vote, k),
+            None => g.falcon_keys.remove(vote),
+        };
+        Ok(key)
+    }
+
+    /// Status of the candidate at `slot` with the most signed stake.
+    pub fn checkpoint(&self, slot: u64) -> Option<CheckpointStatus> {
+        let g = self.lock();
+        let latest = g.tip.and_then(|t| t.latest);
+        g.candidates
+            .iter()
+            .filter(|((s, _), _)| *s == slot)
+            .max_by_key(|(_, c)| c.signed_stake)
+            .map(|((s, hash), c)| {
+                let finalized = latest.is_some_and(|l| l.slot == *s && l.message_hash == *hash);
+                CheckpointStatus {
+                    slot: *s,
+                    message_hash: hex::encode(hash),
+                    signed_stake: c.signed_stake,
+                    total_stake: c.total_stake,
+                    state: if finalized {
+                        CheckpointState::Finalized
+                    } else {
+                        c.status
+                    },
+                }
+            })
+    }
+}
+
+impl Inner {
+    /// Drops candidates (and per-vote window counts) older than `MAX_AGE`.
+    pub fn purge(&mut self, current_slot: u64) {
+        let oldest = current_slot.saturating_sub(MAX_AGE);
+        self.candidates.retain(|(slot, _), _| *slot >= oldest);
+        self.vote_windows
+            .retain(|(_, window), _| (window + 1) * WINDOW > oldest);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn purge_drops_old_candidates_and_windows() {
+        let mut g = Inner::default();
+        let c = Candidate {
+            message: [0; MESSAGE_LEN],
+            epoch: 0,
+            total_stake: 1,
+            signers: BTreeMap::new(),
+            signed_stake: 0,
+            status: CheckpointState::Pending,
+        };
+        let v = Pubkey::new_unique();
+        for slot in [63, 127, 1000] {
+            g.candidates.insert((slot, [0; 32]), c.clone());
+            g.vote_windows.insert((v, slot / 64), vec![(slot, [0; 32])]);
+        }
+        g.purge(127 + MAX_AGE);
+        let mut left: Vec<_> = g.candidates.keys().map(|k| k.0).collect();
+        left.sort();
+        assert_eq!(left, vec![127, 1000]);
+        assert!(!g.vote_windows.contains_key(&(v, 0)));
+        assert!(g.vote_windows.contains_key(&(v, 1)));
+    }
+}

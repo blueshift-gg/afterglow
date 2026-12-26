@@ -104,6 +104,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "afterglow-server"
+version = "0.1.0"
+dependencies = [
+ "afterglow",
+ "afterglow-client",
+ "afterglow-core",
+ "anyhow",
+ "axum",
+ "base64 0.22.1",
+ "bs58",
+ "clap",
+ "hex",
+ "http-body-util",
+ "pqcrypto-falcon",
+ "pqcrypto-traits",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "solana-epoch-schedule",
+ "solana-falcon512",
+ "solana-pubkey 4.4.0",
+ "solana-signature",
+ "tokio",
+ "toml",
+ "tower",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "afterglow-sidecar"
 version = "0.1.0"
 dependencies = [
