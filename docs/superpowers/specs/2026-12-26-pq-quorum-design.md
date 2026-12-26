@@ -110,11 +110,12 @@ Decided in conversation:
 | registered_slot | u64 | slot of the last key change |
 | pending_key_hash | [u8; 32] | sha256 of a pending re-registration's raw key; zero if none |
 | pending_epoch | u64 | epoch the pending re-registration was requested |
+| bls_recovery | u8 | 1 = BLS re-registration allowed (default), 0 = disabled by the validator |
 | bump | u8 | |
 | prepared_key | [u16; 512] (1024 B) | Falcon-512 public key in prepared (NTT) form |
 
 `counter` increases on every successful `register`, `rotate`,
-`request_reregister` and `cancel_reregister`, and every signed message includes
+`request_reregister`, `cancel_reregister` and `set_bls_recovery`, and every signed message includes
 it, so no signed message can be replayed.
 
 ### `register` (first registration)
@@ -133,7 +134,9 @@ The program:
    mainnet data.
 2. Requires the PDA to be uninitialized (rotation is a separate instruction).
 3. Builds the registration message:
-   `"pq-quorum-register-v1" || program_id || vote || sha256(falcon_pubkey) || counter (u64 LE, 0 here)`.
+   `"pq-quorum-register-v1" || program_id || vote || sha256(falcon_pubkey) || bls_recovery (u8) || counter (u64 LE, 0 here)`.
+   `bls_recovery` sets the initial recovery setting, so a validator can
+   register with BLS recovery already disabled.
    `program_id` separates clusters/deployments.
 4. Verifies the BLS signature exactly as Alpenglow's `solana-bls-signatures`
    does for `sign(message)`: public key in G1 (48 B compressed), signature in
@@ -206,9 +209,22 @@ For a lost Falcon key or a vote account changing hands.
   Data: the raw 897-byte key; must hash to `pending_key_hash`. Prepares and
   installs it, clears pending, updates `registered_slot`.
 
+`request_reregister` fails while `bls_recovery == 0`.
+
 The current key keeps working for quorums while a request is pending.
 Accepted limitation: if a thief registered first, it holds the current Falcon
 key and can cancel every request.
+
+### `set_bls_recovery` (user request)
+
+Lets the validator turn BLS re-registration off (or back on). Authorized only by
+a Falcon signature from the **current registered key** over
+`"pq-quorum-recovery-v1" || program_id || vote || enabled (u8) || counter`.
+Disabling also clears any pending re-registration. Never settable by BLS after
+registration: a BLS (or future quantum) attacker must not be able to lock the
+operator out or re-open recovery. With recovery disabled, only `rotate` can
+change the key, and a lost Falcon key is unrecoverable; that is the validator's
+choice.
 
 ## Quorum
 
@@ -303,7 +319,8 @@ care about the exact block check `message()` themselves.
   `--sign-only` prints the signed registration so another party can submit.
 - `rotate --falcon-secret <file> --new-falcon-pubkey <file>`.
 - `reregister --voter <keypair> --falcon-pubkey <file>`, `cancel --falcon-secret <file>`,
-  `finish --vote <pubkey> --falcon-pubkey <file>`.
+  `finish --vote <pubkey> --falcon-pubkey <file>`,
+  `bls-recovery --falcon-secret <file> --enable|--disable`; `register --no-bls-recovery`.
 - `quorum --message <hex> --signatures <file>`: opens the quorum if needed,
   sorts signers by stake, packs 5 per transaction, submits until final.
   Signatures file: JSON list of `{vote, signature_hex}`.
