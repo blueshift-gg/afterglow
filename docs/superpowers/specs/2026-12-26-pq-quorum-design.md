@@ -31,8 +31,9 @@ repo `../epoch-stakes`), which publishes a verified, canonical
 - Quorum proofs in about 12 transactions per slot on mainnet (5 signatures per
   4 KiB TXv1 transaction, highest stake first).
 - A `no_std` reader crate so other programs can check a quorum in a few lines.
-- A CLI that registers a validator and cranks a quorum from a set of signatures.
-- Accounts readable on Solana Explorer (see Constraints).
+- A Rust client crate the Afterglow sidecar uses to register validators and
+  crank quorums (no standalone CLI; user decided).
+- A Codama IDL published via the Program Metadata program (user decided).
 
 ## Non-goals
 
@@ -104,7 +105,7 @@ Decided in conversation:
 
 | Field | Type | Notes |
 |---|---|---|
-| discriminator | [u8; 8] | Anchor-style, see Constraints/Explorer |
+| discriminator | [u8; 8] | `sha256("account:FalconKey")[..8]` |
 | vote | Pubkey | the vote account |
 | counter | u64 | registrations/rotations so far; replay protection |
 | registered_slot | u64 | slot of the last key change |
@@ -147,7 +148,7 @@ The program:
    matches what the BLS signature committed to.
 
 The validator signs with its BLS keypair, derived from its authorized voter
-keypair the way Alpenglow does (`BlsKeypair::derive_from_signer`). The CLI
+keypair the way Alpenglow does (`BlsKeypair::derive_from_signer`). The client crate
 does this.
 
 ### Hash-to-G2 onchain (the hard part)
@@ -314,31 +315,30 @@ table without warning). Registry PDAs are never closed by this program.
 `total_stake()`, `has_signed(rank)`, and `FalconKey::parse`. Consumers that
 care about the exact block check `message()` themselves.
 
-## CLI `pq-quorum`
+## Client crate `pq-quorum-client` (for the sidecar)
 
-- `register --voter <keypair> --falcon-pubkey <file> [--payer <keypair>]`:
-  derives the BLS keypair from the voter keypair (Alpenglow's derivation), signs
-  the registration message, computes the hash-to-curve hints, submits.
-  `--sign-only` prints the signed registration so another party can submit.
-- `rotate --falcon-secret <file> --new-falcon-pubkey <file>`.
-- `reregister --voter <keypair> --falcon-pubkey <file>`, `cancel --falcon-secret <file>`,
-  `finish --vote <pubkey> --falcon-pubkey <file>`,
-  `bls-recovery --falcon-secret <file> --enable|--disable`.
-- `quorum --message <hex> --signatures <file>`: opens the quorum if needed,
-  sorts signers by stake, packs 5 per transaction, submits until final.
-  Signatures file: JSON list of `{vote, signature_hex}`.
-- `status --slot <slot>`.
+No standalone CLI: the Afterglow sidecar submits transactions. This crate gives
+it everything program-specific:
 
-Builds TXv1 transactions directly (as epoch-stakes' CLI builds legacy ones by
-hand), retries with backoff on HTTP 429.
+- instruction builders for every instruction;
+- `registration`: derive the BLS keypair from the authorized voter keypair
+  (`derive_from_signer(voter, b"alpenglow")`), sign the registration or
+  re-registration message, compute the hash-to-curve hints; serializable so a
+  validator can sign offline and anyone can submit;
+- Falcon-signed payloads for rotate, cancel and set_bls_recovery;
+- quorum packing: given an epoch-stakes table and `(vote, signature)` pairs,
+  drop unregistered signers, order by rank, batch 5 per verify instruction;
+- TXv1 transaction building (`solana-message` 6 v1 messages) with the
+  compute-unit and loaded-data limits set, and a size check (<= 4096 B).
 
-## Explorer
+The end-to-end runs use this crate from an example binary.
 
-Explorer decodes account data only from Anchor IDLs. Use Anchor-compatible
-Borsh layouts (8-byte discriminators = `sha256("account:<Name>")[..8]`, fixed
-fields, the bitmap as a Borsh `Vec<u8>` with a u32 length prefix) and publish
-an Anchor IDL via the Program Metadata program. **Builder's call** on exact
-encoding, as long as Explorer renders both account types.
+## IDL (user decided: Codama)
+
+A Codama IDL built like epoch-stakes' (`idl/build.mjs` writes
+`idl/pq_quorum.json`; `idl/check.mjs` decodes real accounts and cross-checks the
+raw bytes), published via the Program Metadata program. Solana Explorer does
+not render Codama account data today; that is accepted.
 
 ## Cost (for the user's cadence decision)
 
@@ -355,17 +355,14 @@ every block's compute; checkpoints are the realistic cadence.
   4.1.0 (sign with a derived keypair, verify onchain).
 - Use real mainnet-shaped data in tests: a 690-entry epoch-stakes table built
   with the epoch-stakes program in Mollusk, Falcon keys from PQClean.
-- **TXv1 only (user decided, 2026-12-26).** TXv1 (feature
-  `txv1hPU76QFBVeq3942jJ65e9Em2xbdbCJrzX8sM4U4`) is not active on devnet or
-  mainnet, and `solana-test-validator` 4.4.1 does not enable it. The program
-  and CLI target TXv1 only; no 1232-byte fallback. Until a cluster enables
-  TXv1, everything is proven in Mollusk (which has no transaction size limit,
-  so the CLI's tests must assert every transaction it builds is <= 4096 bytes).
-- Deferred until TXv1 is available somewhere: a full quorum on a local
+- TXv1 (feature `txv1aq4pp281K9um3tnPgkfX8UqtFT6wcVW3hNezGLL`) is active on
+  devnet and mainnet. Mollusk has no transaction size limit, so client tests
+  must assert every transaction built is <= 4096 bytes.
+- End-to-end run (user decided): a full quorum on a local
   `solana-test-validator`
   where we create the vote accounts (with BLS keys) and stake, so we control
   100% of stake: registration, an epoch-stakes table, a quorum reaching 60%.
   On devnet: deploy and register a vote account we create (BLS key, no stake),
-  proving BLS verification and registration on a real cluster. The CLI or a
+  proving BLS verification and registration on a real cluster. The client crate's example or a
   test script needs helpers to create such vote accounts and to sign Falcon
   attestations with test keys.
