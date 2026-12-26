@@ -82,6 +82,442 @@ impl Env {
     }
 }
 
+impl Env {
+    fn register(&mut self, pk: &[u8]) {
+        let ix = self.register_ix(pk);
+        let r = self.run(&ix);
+        assert!(r.program_result.is_ok(), "{:?}", r.program_result);
+    }
+
+    fn pda(&self) -> Pubkey {
+        falcon_pda(&self.vote).0
+    }
+
+    fn fk<T>(&self, f: impl FnOnce(FalconKey) -> T) -> T {
+        let acc = &self.accounts[&self.pda()];
+        f(FalconKey::parse(&acc.owner.to_bytes(), &acc.data).unwrap())
+    }
+
+    fn counter(&self) -> u64 {
+        self.fk(|k| k.counter())
+    }
+
+    fn set_epoch(&mut self, epoch: u64) {
+        let slot = self
+            .m
+            .sysvars()
+            .epoch_schedule
+            .get_first_slot_in_epoch(epoch);
+        self.m.warp_to_slot(slot);
+        assert_eq!(self.m.sysvars().clock.epoch, epoch);
+    }
+
+    fn ix(&self, data: Vec<u8>, with_vote: bool) -> Instruction {
+        let mut metas = vec![solana_instruction::AccountMeta::new(self.pda(), false)];
+        if with_vote {
+            metas.push(solana_instruction::AccountMeta::new_readonly(
+                self.vote, false,
+            ));
+        }
+        Instruction::new_with_bytes(PROGRAM, &data, metas)
+    }
+
+    fn rotate_ix_with(&self, sk: &Sk, new_pk: &[u8], counter: u64) -> Instruction {
+        let msg = pq_quorum::rotate_message(
+            &pq_quorum::ID,
+            &self.vote.to_bytes(),
+            &sha256(new_pk),
+            counter,
+        );
+        let mut d = vec![pq_quorum::ROTATE];
+        d.extend_from_slice(new_pk);
+        d.extend_from_slice(&falcon_sign(sk, &msg));
+        self.ix(d, false)
+    }
+
+    fn rotate_ix(&self, sk: &Sk, new_pk: &[u8]) -> Instruction {
+        self.rotate_ix_with(sk, new_pk, self.counter())
+    }
+
+    fn request_ix(&self, bls: &BlsKeypair, new_pk: &[u8]) -> Instruction {
+        let hash = sha256(new_pk);
+        let msg = pq_quorum::reregister_message(
+            &pq_quorum::ID,
+            &self.vote.to_bytes(),
+            &hash,
+            self.counter(),
+        );
+        let hints = pq_quorum_bls::compute::compute_hints(&msg, pq_quorum::BLS_DST).to_bytes();
+        let mut d = vec![pq_quorum::REQUEST_REREGISTER];
+        d.extend_from_slice(&hash);
+        d.extend_from_slice(&bls_sign(bls, &msg));
+        d.extend_from_slice(&hints);
+        self.ix(d, true)
+    }
+
+    fn cancel_ix(&self, sk: &Sk) -> Instruction {
+        let pending = self.fk(|k| *k.pending_key_hash().unwrap());
+        let msg = pq_quorum::cancel_message(
+            &pq_quorum::ID,
+            &self.vote.to_bytes(),
+            &pending,
+            self.counter(),
+        );
+        let mut d = vec![pq_quorum::CANCEL_REREGISTER];
+        d.extend_from_slice(&falcon_sign(sk, &msg));
+        self.ix(d, false)
+    }
+
+    fn finish_ix(&self, new_pk: &[u8]) -> Instruction {
+        let mut d = vec![pq_quorum::FINISH_REREGISTER];
+        d.extend_from_slice(new_pk);
+        self.ix(d, false)
+    }
+
+    fn recovery_ix(&self, sk: &Sk, enabled: bool) -> Instruction {
+        let msg = pq_quorum::recovery_message(
+            &pq_quorum::ID,
+            &self.vote.to_bytes(),
+            enabled,
+            self.counter(),
+        );
+        let mut d = vec![pq_quorum::SET_BLS_RECOVERY, enabled as u8];
+        d.extend_from_slice(&falcon_sign(sk, &msg));
+        self.ix(d, false)
+    }
+
+    fn prepared(pk: &[u8]) -> Vec<u8> {
+        Falcon512Pubkey::<false>::try_from_slice(pk)
+            .unwrap()
+            .try_prepare_pubkey()
+            .unwrap()
+            .as_bytes()
+            .to_vec()
+    }
+}
+
+type Sk = pqcrypto_falcon::falcon512::SecretKey;
+
+#[test]
+fn rotate_replaces_key_and_bumps_counter() {
+    let mut env = Env::new();
+    let (pk, sk) = falcon_keypair();
+    let (pk2, sk2) = falcon_keypair();
+    env.register(&pk);
+    let r = env.run(&env.rotate_ix(&sk, &pk2));
+    assert!(r.program_result.is_ok(), "{:?}", r.program_result);
+    println!("rotate: {} CU", r.compute_units_consumed);
+    env.fk(|k| {
+        assert_eq!(k.counter(), 2);
+        assert_eq!(k.prepared_key().to_vec(), Env::prepared(&pk2));
+        assert_eq!(k.pending_key_hash(), None);
+    });
+    // The new key is now the one that authorizes.
+    let (pk3, _) = falcon_keypair();
+    assert!(env.run(&env.rotate_ix(&sk2, &pk3)).program_result.is_ok());
+    assert_eq!(env.counter(), 3);
+}
+
+#[test]
+fn rotate_signature_replay_fails() {
+    let mut env = Env::new();
+    let (pk, sk) = falcon_keypair();
+    let (pk2, _) = falcon_keypair();
+    env.register(&pk);
+    let ix = env.rotate_ix(&sk, &pk2);
+    assert!(env.run(&ix).program_result.is_ok());
+    assert_err(&env.run(&ix), Error::BadFalconSignature);
+}
+
+#[test]
+fn rotate_rejects_bls_only() {
+    let mut env = Env::new();
+    let (pk, _sk) = falcon_keypair();
+    let (pk2, _) = falcon_keypair();
+    let (_, other_sk) = falcon_keypair();
+    env.register(&pk);
+    // Signed by a different Falcon key.
+    assert_err(
+        &env.run(&env.rotate_ix(&other_sk, &pk2)),
+        Error::BadFalconSignature,
+    );
+    // Garbage signature.
+    let mut ix = env.rotate_ix(&other_sk, &pk2);
+    let n = ix.data.len();
+    ix.data[n - 666..].fill(0);
+    assert_err(&env.run(&ix), Error::BadFalconSignature);
+}
+
+#[test]
+fn rotate_rejects_wrong_counter_and_bad_new_key() {
+    let mut env = Env::new();
+    let (pk, sk) = falcon_keypair();
+    let (pk2, _) = falcon_keypair();
+    env.register(&pk);
+    assert_err(
+        &env.run(&env.rotate_ix_with(&sk, &pk2, 7)),
+        Error::BadFalconSignature,
+    );
+    let bad = [0xffu8; 897];
+    assert_err(&env.run(&env.rotate_ix(&sk, &bad)), Error::BadFalconKey);
+}
+
+#[test]
+fn rejects_foreign_falcon_key_account() {
+    let mut env = Env::new();
+    let (pk, sk) = falcon_keypair();
+    let (pk2, _) = falcon_keypair();
+    env.register(&pk);
+    let mut ix = env.rotate_ix(&sk, &pk2);
+    // A copy of the account at a non-canonical address.
+    let fake = Pubkey::new_unique();
+    let acc = env.accounts[&env.pda()].clone();
+    env.accounts.insert(fake, acc);
+    ix.accounts[0].pubkey = fake;
+    assert_err(&env.run(&ix), Error::WrongPda);
+    // Wrong owner.
+    let ix = env.rotate_ix(&sk, &pk2);
+    let pda = env.pda();
+    env.accounts.get_mut(&pda).unwrap().owner = SYSTEM;
+    assert_err(&env.run(&ix), Error::NotRegistered);
+}
+
+#[test]
+fn request_rejects_other_vote_account() {
+    let mut env = Env::new();
+    let (pk, _sk) = falcon_keypair();
+    let (pk2, _) = falcon_keypair();
+    env.register(&pk);
+    let mut ix = env.request_ix(&env.bls, &pk2);
+    let other = Pubkey::new_unique();
+    env.accounts
+        .insert(other, vote_account_v4(Some(bls_pubkey(&env.bls))));
+    ix.accounts[1].pubkey = other;
+    assert_err(&env.run(&ix), Error::VoteMismatch);
+}
+
+#[test]
+fn reregister_flow_after_two_epochs() {
+    let mut env = Env::new();
+    env.set_epoch(5);
+    let (pk, _sk) = falcon_keypair();
+    let (pk2, _) = falcon_keypair();
+    env.register(&pk);
+    let ix = env.request_ix(&env.bls, &pk2);
+    let r = env.run(&ix);
+    assert!(r.program_result.is_ok(), "{:?}", r.program_result);
+    println!("request_reregister: {} CU", r.compute_units_consumed);
+    env.fk(|k| {
+        assert_eq!(k.counter(), 2);
+        assert_eq!(k.pending_key_hash(), Some(&sha256(&pk2)));
+        assert_eq!(k.pending_epoch(), 5);
+    });
+    env.set_epoch(6);
+    assert_err(&env.run(&env.finish_ix(&pk2)), Error::TooEarly);
+    env.set_epoch(7);
+    let r = env.run(&env.finish_ix(&pk2));
+    assert!(r.program_result.is_ok(), "{:?}", r.program_result);
+    env.fk(|k| {
+        assert_eq!(k.counter(), 2);
+        assert_eq!(k.pending_key_hash(), None);
+        assert_eq!(k.prepared_key().to_vec(), Env::prepared(&pk2));
+        assert_eq!(k.registered_slot(), env.m.sysvars().clock.slot);
+    });
+    assert_err(&env.run(&env.finish_ix(&pk2)), Error::NoPending);
+}
+
+#[test]
+fn request_rejects_wrong_bls_key() {
+    let mut env = Env::new();
+    let (pk, _) = falcon_keypair();
+    let (pk2, _) = falcon_keypair();
+    env.register(&pk);
+    let other = bls_keypair(&Keypair::new());
+    assert_err(
+        &env.run(&env.request_ix(&other, &pk2)),
+        Error::BadBlsSignature,
+    );
+}
+
+#[test]
+fn finish_rejects_wrong_key() {
+    let mut env = Env::new();
+    let (pk, _sk) = falcon_keypair();
+    let (pk2, _) = falcon_keypair();
+    let (pk3, _) = falcon_keypair();
+    env.register(&pk);
+    assert!(env
+        .run(&env.request_ix(&env.bls, &pk2))
+        .program_result
+        .is_ok());
+    env.set_epoch(2);
+    assert_err(&env.run(&env.finish_ix(&pk3)), Error::PendingMismatch);
+}
+
+#[test]
+fn cancel_clears_pending() {
+    let mut env = Env::new();
+    let (pk, sk) = falcon_keypair();
+    let (pk2, _) = falcon_keypair();
+    env.register(&pk);
+    assert!(env
+        .run(&env.request_ix(&env.bls, &pk2))
+        .program_result
+        .is_ok());
+    let r = env.run(&env.cancel_ix(&sk));
+    assert!(r.program_result.is_ok(), "{:?}", r.program_result);
+    env.fk(|k| {
+        assert_eq!(k.pending_key_hash(), None);
+        assert_eq!(k.counter(), 3);
+    });
+    env.set_epoch(5);
+    assert_err(&env.run(&env.finish_ix(&pk2)), Error::NoPending);
+}
+
+#[test]
+fn cancel_requires_pending_and_falcon_signature() {
+    let mut env = Env::new();
+    let (pk, sk) = falcon_keypair();
+    let (pk2, _) = falcon_keypair();
+    let (_, other_sk) = falcon_keypair();
+    env.register(&pk);
+    // No pending: send a cancel with a zeroed pending hash.
+    let mut d = vec![pq_quorum::CANCEL_REREGISTER];
+    d.extend_from_slice(&[0u8; 666]);
+    assert_err(&env.run(&env.ix(d, false)), Error::NoPending);
+    assert!(env
+        .run(&env.request_ix(&env.bls, &pk2))
+        .program_result
+        .is_ok());
+    assert_err(
+        &env.run(&env.cancel_ix(&other_sk)),
+        Error::BadFalconSignature,
+    );
+    assert!(env.run(&env.cancel_ix(&sk)).program_result.is_ok());
+}
+
+#[test]
+fn cancel_signature_replay_fails() {
+    let mut env = Env::new();
+    let (pk, sk) = falcon_keypair();
+    let (pk2, _) = falcon_keypair();
+    env.register(&pk);
+    assert!(env
+        .run(&env.request_ix(&env.bls, &pk2))
+        .program_result
+        .is_ok());
+    let cancel = env.cancel_ix(&sk);
+    assert!(env.run(&cancel).program_result.is_ok());
+    // Re-request the same key (new counter), then replay the old cancel.
+    assert!(env
+        .run(&env.request_ix(&env.bls, &pk2))
+        .program_result
+        .is_ok());
+    assert_err(&env.run(&cancel), Error::BadFalconSignature);
+}
+
+#[test]
+fn request_rejected_when_recovery_disabled() {
+    let mut env = Env::new();
+    let (pk, sk) = falcon_keypair();
+    let (pk2, _) = falcon_keypair();
+    env.register(&pk);
+    assert!(env.run(&env.recovery_ix(&sk, false)).program_result.is_ok());
+    env.fk(|k| assert!(!k.bls_recovery()));
+    assert_err(
+        &env.run(&env.request_ix(&env.bls, &pk2)),
+        Error::RecoveryDisabled,
+    );
+    // Re-enabling restores it.
+    assert!(env.run(&env.recovery_ix(&sk, true)).program_result.is_ok());
+    assert!(env
+        .run(&env.request_ix(&env.bls, &pk2))
+        .program_result
+        .is_ok());
+}
+
+#[test]
+fn disabling_recovery_clears_pending() {
+    let mut env = Env::new();
+    let (pk, sk) = falcon_keypair();
+    let (pk2, _) = falcon_keypair();
+    env.register(&pk);
+    assert!(env
+        .run(&env.request_ix(&env.bls, &pk2))
+        .program_result
+        .is_ok());
+    assert!(env.run(&env.recovery_ix(&sk, false)).program_result.is_ok());
+    env.fk(|k| {
+        assert_eq!(k.pending_key_hash(), None);
+        assert_eq!(k.counter(), 3);
+    });
+    env.set_epoch(5);
+    assert_err(&env.run(&env.finish_ix(&pk2)), Error::NoPending);
+}
+
+#[test]
+fn recovery_signature_replay_fails() {
+    let mut env = Env::new();
+    let (pk, sk) = falcon_keypair();
+    env.register(&pk);
+    let ix = env.recovery_ix(&sk, false);
+    assert!(env.run(&ix).program_result.is_ok());
+    assert_err(&env.run(&ix), Error::BadFalconSignature);
+}
+
+#[test]
+fn recovery_rejects_bad_flag() {
+    let mut env = Env::new();
+    let (pk, sk) = falcon_keypair();
+    env.register(&pk);
+    let mut ix = env.recovery_ix(&sk, false);
+    ix.data[1] = 2;
+    assert_err(&env.run(&ix), Error::BadInstruction);
+}
+
+#[test]
+fn request_replaces_older_pending() {
+    let mut env = Env::new();
+    env.set_epoch(1);
+    let (pk, _sk) = falcon_keypair();
+    let (pk2, _) = falcon_keypair();
+    let (pk3, _) = falcon_keypair();
+    env.register(&pk);
+    assert!(env
+        .run(&env.request_ix(&env.bls, &pk2))
+        .program_result
+        .is_ok());
+    env.set_epoch(2);
+    assert!(env
+        .run(&env.request_ix(&env.bls, &pk3))
+        .program_result
+        .is_ok());
+    env.fk(|k| {
+        assert_eq!(k.pending_key_hash(), Some(&sha256(&pk3)));
+        assert_eq!(k.pending_epoch(), 2);
+    });
+    env.set_epoch(3);
+    assert_err(&env.run(&env.finish_ix(&pk3)), Error::TooEarly);
+    env.set_epoch(4);
+    assert_err(&env.run(&env.finish_ix(&pk2)), Error::PendingMismatch);
+    assert!(env.run(&env.finish_ix(&pk3)).program_result.is_ok());
+}
+
+#[test]
+fn rotate_clears_pending() {
+    let mut env = Env::new();
+    let (pk, sk) = falcon_keypair();
+    let (pk2, _) = falcon_keypair();
+    let (pk3, _) = falcon_keypair();
+    env.register(&pk);
+    assert!(env
+        .run(&env.request_ix(&env.bls, &pk2))
+        .program_result
+        .is_ok());
+    assert!(env.run(&env.rotate_ix(&sk, &pk3)).program_result.is_ok());
+    env.fk(|k| assert_eq!(k.pending_key_hash(), None));
+}
+
 #[test]
 fn vote_program_id_matches() {
     assert_eq!(

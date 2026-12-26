@@ -4,17 +4,18 @@ use pinocchio::{
     account_info::AccountInfo,
     instruction::{Seed, Signer},
     program_error::ProgramError,
-    pubkey::{find_program_address, Pubkey},
+    pubkey::{create_program_address, find_program_address, Pubkey},
     sysvars::{clock::Clock, rent::Rent, Sysvar},
     ProgramResult,
 };
 use pinocchio_system::instructions::{Allocate, Assign, CreateAccount, Transfer};
 use pq_quorum::{
-    register_message, BLS_SIG_LEN, FALCON_KEY_DISC, FALCON_KEY_LEN, FALCON_PK_LEN, FALCON_SEED,
-    FK_BLS_RECOVERY, FK_BUMP, FK_COUNTER, FK_PREPARED, FK_REGISTERED_SLOT, FK_VOTE, HINTS_LEN,
-    PREPARED_LEN,
+    cancel_message, recovery_message, register_message, reregister_message, rotate_message,
+    BLS_SIG_LEN, FALCON_KEY_DISC, FALCON_KEY_LEN, FALCON_PK_LEN, FALCON_SEED, FALCON_SIG_LEN,
+    FK_BLS_RECOVERY, FK_BUMP, FK_COUNTER, FK_PENDING_EPOCH, FK_PENDING_HASH, FK_PREPARED,
+    FK_REGISTERED_SLOT, FK_VOTE, HINTS_LEN, PREPARED_LEN, REREGISTER_DELAY_EPOCHS,
 };
-use solana_falcon512::Falcon512Pubkey;
+use solana_falcon512::{Falcon512PreparedPubkey, Falcon512Pubkey, Falcon512Signature};
 
 use crate::{bls, Error, VOTE_PROGRAM_ID};
 
@@ -146,5 +147,214 @@ pub fn register(program_id: &Pubkey, accounts: &[AccountInfo], data: &[u8]) -> P
     d[FK_BLS_RECOVERY] = 1;
     d[FK_BUMP] = bump;
     d[FK_PREPARED..FK_PREPARED + PREPARED_LEN].copy_from_slice(&prepared);
+    Ok(())
+}
+
+/// Checks `falcon_key` is a registered key owned by this program at its
+/// canonical PDA, and returns `(vote, counter)` from it.
+fn load_key(program_id: &Pubkey, falcon_key: &AccountInfo) -> Result<(Pubkey, u64), Error> {
+    if falcon_key.owner() != program_id {
+        return Err(Error::NotRegistered);
+    }
+    let d = falcon_key
+        .try_borrow_data()
+        .map_err(|_| Error::NotRegistered)?;
+    if d.len() != FALCON_KEY_LEN || d[..8] != FALCON_KEY_DISC {
+        return Err(Error::NotRegistered);
+    }
+    let vote: Pubkey = d[FK_VOTE..FK_VOTE + 32].try_into().unwrap();
+    let counter = u64::from_le_bytes(d[FK_COUNTER..FK_COUNTER + 8].try_into().unwrap());
+    let bump = [d[FK_BUMP]];
+    let expected = create_program_address(&[FALCON_SEED, &vote, &bump], program_id)
+        .map_err(|_| Error::WrongPda)?;
+    if falcon_key.key() != &expected {
+        return Err(Error::WrongPda);
+    }
+    Ok((vote, counter))
+}
+
+fn le_u64(d: &[u8], off: usize) -> u64 {
+    u64::from_le_bytes(d[off..off + 8].try_into().unwrap())
+}
+
+/// Verifies `sig` over `msg` against the stored prepared Falcon key.
+#[inline(never)]
+fn verify_falcon(falcon_key: &AccountInfo, msg: &[u8], sig: &[u8]) -> Result<(), Error> {
+    let sig = Falcon512Signature::try_from_slice(sig).map_err(|_| Error::BadFalconSignature)?;
+    let d = falcon_key
+        .try_borrow_data()
+        .map_err(|_| Error::NotRegistered)?;
+    let prepared = Falcon512PreparedPubkey::<false>::try_from_slice(
+        &d[FK_PREPARED..FK_PREPARED + PREPARED_LEN],
+    )
+    .map_err(|_| Error::BadFalconKey)?;
+    if sig.verify_with_prepared(msg, prepared) {
+        Ok(())
+    } else {
+        Err(Error::BadFalconSignature)
+    }
+}
+
+/// Installs `prepared` as the key, clears pending, stamps the slot.
+fn install_key(d: &mut [u8], prepared: &[u8; PREPARED_LEN]) -> ProgramResult {
+    let slot = Clock::get()?.slot;
+    d[FK_REGISTERED_SLOT..FK_REGISTERED_SLOT + 8].copy_from_slice(&slot.to_le_bytes());
+    d[FK_PENDING_HASH..FK_PENDING_HASH + 40].fill(0);
+    d[FK_PREPARED..FK_PREPARED + PREPARED_LEN].copy_from_slice(prepared);
+    Ok(())
+}
+
+fn bump_counter(d: &mut [u8], counter: u64) {
+    d[FK_COUNTER..FK_COUNTER + 8].copy_from_slice(&(counter + 1).to_le_bytes());
+}
+
+/// Accounts: falcon_key (writable). Data: `new_pk[897] ‖ falcon_sig[666]`,
+/// signed by the current Falcon key.
+pub fn rotate(program_id: &Pubkey, accounts: &[AccountInfo], data: &[u8]) -> ProgramResult {
+    let [falcon_key, ..] = accounts else {
+        return Err(ProgramError::NotEnoughAccountKeys);
+    };
+    if data.len() != FALCON_PK_LEN + FALCON_SIG_LEN {
+        return Err(Error::BadInstruction.into());
+    }
+    let (new_pk, sig) = data.split_at(FALCON_PK_LEN);
+    let (vote, counter) = load_key(program_id, falcon_key)?;
+    let prepared = prepare_falcon(new_pk)?;
+    let msg = rotate_message(program_id, &vote, &bls::sha256(&[new_pk]), counter);
+    verify_falcon(falcon_key, &msg, sig)?;
+
+    let mut d = falcon_key.try_borrow_mut_data()?;
+    install_key(&mut d, &prepared)?;
+    bump_counter(&mut d, counter);
+    Ok(())
+}
+
+/// Accounts: falcon_key (writable), vote. Data:
+/// `new_key_hash[32] ‖ bls_sig[96] ‖ hints[576]`, authorized by the vote
+/// account's current BLS key.
+pub fn request_reregister(
+    program_id: &Pubkey,
+    accounts: &[AccountInfo],
+    data: &[u8],
+) -> ProgramResult {
+    let [falcon_key, vote, ..] = accounts else {
+        return Err(ProgramError::NotEnoughAccountKeys);
+    };
+    if data.len() != 32 + BLS_SIG_LEN + HINTS_LEN {
+        return Err(Error::BadInstruction.into());
+    }
+    let (hash, rest) = data.split_at(32);
+    let (sig, hints) = rest.split_at(BLS_SIG_LEN);
+    let hash: &[u8; 32] = hash.try_into().unwrap();
+    let sig: &[u8; BLS_SIG_LEN] = sig.try_into().unwrap();
+    let hints: &[u8; HINTS_LEN] = hints.try_into().unwrap();
+    if hash == &[0u8; 32] {
+        return Err(Error::BadInstruction.into());
+    }
+
+    let (stored_vote, counter) = load_key(program_id, falcon_key)?;
+    if vote.key() != &stored_vote {
+        return Err(Error::VoteMismatch.into());
+    }
+    if falcon_key.try_borrow_data()?[FK_BLS_RECOVERY] == 0 {
+        return Err(Error::RecoveryDisabled.into());
+    }
+    let bls_pk = vote_bls_key(vote)?;
+    let msg = reregister_message(program_id, &stored_vote, hash, counter);
+    bls::verify_bls(&bls_pk, &msg, sig, hints)?;
+
+    let epoch = Clock::get()?.epoch;
+    let mut d = falcon_key.try_borrow_mut_data()?;
+    d[FK_PENDING_HASH..FK_PENDING_HASH + 32].copy_from_slice(hash);
+    d[FK_PENDING_EPOCH..FK_PENDING_EPOCH + 8].copy_from_slice(&epoch.to_le_bytes());
+    bump_counter(&mut d, counter);
+    Ok(())
+}
+
+fn pending_hash(falcon_key: &AccountInfo) -> Result<[u8; 32], Error> {
+    let d = falcon_key
+        .try_borrow_data()
+        .map_err(|_| Error::NotRegistered)?;
+    let h: [u8; 32] = d[FK_PENDING_HASH..FK_PENDING_HASH + 32].try_into().unwrap();
+    if h == [0u8; 32] {
+        return Err(Error::NoPending);
+    }
+    Ok(h)
+}
+
+/// Accounts: falcon_key (writable). Data: `falcon_sig[666]` over the pending
+/// hash, by the current Falcon key.
+pub fn cancel_reregister(
+    program_id: &Pubkey,
+    accounts: &[AccountInfo],
+    data: &[u8],
+) -> ProgramResult {
+    let [falcon_key, ..] = accounts else {
+        return Err(ProgramError::NotEnoughAccountKeys);
+    };
+    if data.len() != FALCON_SIG_LEN {
+        return Err(Error::BadInstruction.into());
+    }
+    let (vote, counter) = load_key(program_id, falcon_key)?;
+    let pending = pending_hash(falcon_key)?;
+    let msg = cancel_message(program_id, &vote, &pending, counter);
+    verify_falcon(falcon_key, &msg, data)?;
+
+    let mut d = falcon_key.try_borrow_mut_data()?;
+    d[FK_PENDING_HASH..FK_PENDING_HASH + 40].fill(0);
+    bump_counter(&mut d, counter);
+    Ok(())
+}
+
+/// Accounts: falcon_key (writable). Data: `new_pk[897]`. Permissionless once
+/// the delay has passed; the key must match the pending hash.
+pub fn finish_reregister(
+    program_id: &Pubkey,
+    accounts: &[AccountInfo],
+    data: &[u8],
+) -> ProgramResult {
+    let [falcon_key, ..] = accounts else {
+        return Err(ProgramError::NotEnoughAccountKeys);
+    };
+    if data.len() != FALCON_PK_LEN {
+        return Err(Error::BadInstruction.into());
+    }
+    load_key(program_id, falcon_key)?;
+    let pending = pending_hash(falcon_key)?;
+    let pending_epoch = le_u64(&falcon_key.try_borrow_data()?, FK_PENDING_EPOCH);
+    if Clock::get()?.epoch < pending_epoch.saturating_add(REREGISTER_DELAY_EPOCHS) {
+        return Err(Error::TooEarly.into());
+    }
+    if bls::sha256(&[data]) != pending {
+        return Err(Error::PendingMismatch.into());
+    }
+    let prepared = prepare_falcon(data)?;
+    let mut d = falcon_key.try_borrow_mut_data()?;
+    install_key(&mut d, &prepared)
+}
+
+/// Accounts: falcon_key (writable). Data: `enabled u8 ‖ falcon_sig[666]`.
+pub fn set_bls_recovery(
+    program_id: &Pubkey,
+    accounts: &[AccountInfo],
+    data: &[u8],
+) -> ProgramResult {
+    let [falcon_key, ..] = accounts else {
+        return Err(ProgramError::NotEnoughAccountKeys);
+    };
+    if data.len() != 1 + FALCON_SIG_LEN || data[0] > 1 {
+        return Err(Error::BadInstruction.into());
+    }
+    let enabled = data[0] == 1;
+    let (vote, counter) = load_key(program_id, falcon_key)?;
+    let msg = recovery_message(program_id, &vote, enabled, counter);
+    verify_falcon(falcon_key, &msg, &data[1..])?;
+
+    let mut d = falcon_key.try_borrow_mut_data()?;
+    d[FK_BLS_RECOVERY] = enabled as u8;
+    if !enabled {
+        d[FK_PENDING_HASH..FK_PENDING_HASH + 40].fill(0);
+    }
+    bump_counter(&mut d, counter);
     Ok(())
 }

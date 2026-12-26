@@ -67,6 +67,18 @@ pub fn falcon_keypair() -> ([u8; 897], pqcrypto_falcon::falcon512::SecretKey) {
     (pk.as_bytes().try_into().unwrap(), sk)
 }
 
+/// Detached Falcon-512 signature in the 666-byte zero-padded wire format
+/// (PQClean emits header 0x39 and a variable-length compressed body).
+pub fn falcon_sign(sk: &pqcrypto_falcon::falcon512::SecretKey, msg: &[u8]) -> [u8; 666] {
+    use pqcrypto_traits::sign::DetachedSignature as _;
+    let sig = pqcrypto_falcon::falcon512::detached_sign(msg, sk);
+    let b = sig.as_bytes();
+    assert_eq!(b[0], 0x39);
+    let mut out = [0u8; 666];
+    out[..b.len()].copy_from_slice(b);
+    out
+}
+
 pub fn sha256(data: &[u8]) -> [u8; 32] {
     use sha2::Digest;
     sha2::Sha256::digest(data).into()

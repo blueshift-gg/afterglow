@@ -14,7 +14,9 @@ use pinocchio::{
     account_info::AccountInfo, entrypoint, program_error::ProgramError, pubkey::Pubkey,
     ProgramResult,
 };
-use pq_quorum::REGISTER;
+use pq_quorum::{
+    CANCEL_REREGISTER, FINISH_REREGISTER, REGISTER, REQUEST_REREGISTER, ROTATE, SET_BLS_RECOVERY,
+};
 
 entrypoint!(process);
 
@@ -62,6 +64,13 @@ impl From<Error> for ProgramError {
 pub fn process(program_id: &Pubkey, accounts: &[AccountInfo], data: &[u8]) -> ProgramResult {
     match data.split_first() {
         Some((&REGISTER, rest)) => registry::register(program_id, accounts, rest),
+        Some((&ROTATE, rest)) => registry::rotate(program_id, accounts, rest),
+        Some((&REQUEST_REREGISTER, rest)) => {
+            registry::request_reregister(program_id, accounts, rest)
+        }
+        Some((&CANCEL_REREGISTER, rest)) => registry::cancel_reregister(program_id, accounts, rest),
+        Some((&FINISH_REREGISTER, rest)) => registry::finish_reregister(program_id, accounts, rest),
+        Some((&SET_BLS_RECOVERY, rest)) => registry::set_bls_recovery(program_id, accounts, rest),
         _ => Err(Error::BadInstruction.into()),
     }
 }
