@@ -1,7 +1,8 @@
 //! Finalizer: once a candidate newer than `Latest` holds 60% of its epoch's
 //! stake, submits the onchain quorum with the fewest signers (highest stake
-//! first): `open` if the quorum account is missing, then `verify` batches of
-//! up to five.
+//! first): `open` if the quorum account is missing, then every `verify`
+//! batch of up to five at once (the program skips ranks already set, so
+//! their order does not matter).
 //!
 //! One finalization runs at a time, always for the newest eligible
 //! candidate; older ones are abandoned once a newer one finalizes. A failed
@@ -11,7 +12,8 @@
 //! without them (without the whole batch, for this run, if none can be
 //! blamed). Attempts that fail without blame back off exponentially and the
 //! candidate is given up after `finalize_max_failures` of them. `Latest` is
-//! re-read before each batch: a candidate it has reached is abandoned.
+//! re-read before each round of batches: a candidate it has reached is
+//! abandoned.
 
 use std::collections::HashSet;
 use std::sync::atomic::Ordering::Relaxed;
@@ -20,9 +22,10 @@ use std::time::Instant;
 use afterglow::{Quorum, FALCON_SIG_LEN, ID, MAX_VERIFY, MESSAGE_LEN, THRESHOLD_BPS};
 use afterglow_client::ix;
 use afterglow_client::quorum::signature_valid;
-use afterglow_client::tx::{LIGHT_CU, VERIFY_CU};
+use afterglow_client::tx::{verify_cu, LIGHT_CU};
 use afterglow_core::api::CheckpointState;
 use anyhow::{anyhow, bail, Result};
+use futures_util::future::join_all;
 use solana_pubkey::Pubkey;
 
 use crate::chain::{Chain, OwnedStakeSet};
@@ -288,6 +291,8 @@ async fn finalize(
                     state.lock().opened.insert(quorum, Opened::new(slot));
                     return Ok(Outcome::Retry);
                 }
+                // Someone else may have opened it first: then it is there.
+                Sent::Failed(_) if chain.quorum_account(&quorum).await?.is_some() => {}
                 Sent::Failed(_) => return Ok(Outcome::Failed),
             }
         }
@@ -317,20 +322,29 @@ async fn finalize(
         if superseded(chain, slot, &quorum).await? {
             return Ok(Outcome::Superseded);
         }
-        let batch = &todo[..todo.len().min(MAX_VERIFY)];
-        let verify = ix::verify(&quorum, &set.table, batch);
-        match send(state, chain, payer, &[verify], VERIFY_CU).await? {
-            Sent::Ok(_) => {
-                onchain.extend(batch.iter().map(|b| b.0));
-                verify_txs += 1;
-            }
-            Sent::Failed(_) => {
-                if drop_offenders(state, chain, &key, message, batch).await == 0 {
-                    excluded.extend(batch.iter().map(|b| b.0));
-                    unblamed = true;
+        let sends = todo.chunks(MAX_VERIFY).map(|batch| async move {
+            let verify = ix::verify(&quorum, &set.table, batch);
+            let cu = verify_cu(batch.len());
+            (batch, send(state, chain, payer, &[verify], cu).await)
+        });
+        let mut pending = false;
+        for (batch, sent) in join_all(sends).await {
+            match sent? {
+                Sent::Ok(_) => {
+                    onchain.extend(batch.iter().map(|b| b.0));
+                    verify_txs += 1;
                 }
+                Sent::Failed(_) => {
+                    if drop_offenders(state, chain, &key, message, batch).await == 0 {
+                        excluded.extend(batch.iter().map(|b| b.0));
+                        unblamed = true;
+                    }
+                }
+                Sent::Unconfirmed(_) => pending = true,
             }
-            Sent::Unconfirmed(_) => return Ok(Outcome::Retry),
+        }
+        if pending {
+            return Ok(Outcome::Retry);
         }
     }
 

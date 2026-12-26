@@ -110,7 +110,7 @@ fn verify_tx_with_five_signatures_fits() {
         &Pubkey::new_unique(),
         &items,
     );
-    let bytes = build(&[i], tx::VERIFY_CU);
+    let bytes = build(&[i], tx::verify_cu(5));
     println!("verify tx: {} bytes", bytes.len());
     assert!(bytes.len() <= tx::MAX_TX_LEN);
 }
@@ -206,7 +206,7 @@ fn build_v1_rejects_oversize_transaction() {
         &Pubkey::new_unique(),
         &items,
     );
-    let r = tx::build_v1(&payer, &[i], unique_hash(), tx::VERIFY_CU, 128 * 1024, 0);
+    let r = tx::build_v1(&payer, &[i], unique_hash(), tx::verify_cu(6), 128 * 1024, 0);
     assert!(matches!(r, Err(tx::TxError::TooLarge { .. })), "{r:?}");
 }
 

@@ -115,6 +115,10 @@ pub struct FakeState {
     pub statuses: HashMap<Signature, TxStatus>,
     /// Instructions with these tags fail.
     pub fail_tags: HashSet<u8>,
+    /// `confirm` answers pending until this many transactions were processed.
+    pub confirm_after_sent: usize,
+    /// The next this many `quorum_account` reads find nothing.
+    pub miss_quorum_reads: usize,
     pub balance: u64,
     pub block_height: u64,
     /// Number of `latest_blockhash` calls (each returns a new hash).
@@ -146,6 +150,8 @@ impl FakeChain {
                 sent: Vec::new(),
                 sends: 0,
                 drop_sends: 0,
+                confirm_after_sent: 0,
+                miss_quorum_reads: 0,
                 accounts: HashMap::new(),
                 statuses: HashMap::new(),
                 fail_tags: HashSet::new(),
@@ -594,11 +600,20 @@ impl Chain for FakeChain {
     }
 
     async fn confirm(&self, sig: &Signature) -> Result<TxStatus> {
-        Ok(self.with(|s| s.statuses.get(sig).copied().unwrap_or(TxStatus::Pending)))
+        Ok(self.with(|s| match s.statuses.get(sig) {
+            Some(st) if s.sent.len() >= s.confirm_after_sent => *st,
+            _ => TxStatus::Pending,
+        }))
     }
 
     async fn quorum_account(&self, addr: &Pubkey) -> Result<Option<Vec<u8>>> {
-        Ok(self.with(|s| s.accounts.get(addr).cloned()))
+        Ok(self.with(|s| {
+            if s.miss_quorum_reads > 0 {
+                s.miss_quorum_reads -= 1;
+                return None;
+            }
+            s.accounts.get(addr).cloned()
+        }))
     }
 
     async fn latest_blockhash(&self) -> Result<([u8; 32], u64)> {

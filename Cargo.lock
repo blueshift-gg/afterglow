@@ -143,6 +143,7 @@ dependencies = [
  "base64 0.22.1",
  "bs58",
  "clap",
+ "futures-util",
  "hex",
  "http-body-util",
  "pqcrypto-falcon",

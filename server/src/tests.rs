@@ -837,7 +837,7 @@ async fn http_ignores_xff_from_an_untrusted_peer() {
 // ---------------------------------------------------------------- finalizer
 
 use afterglow::{CLOSE, OPEN, REGISTER, ROTATE, SET_BLS_RECOVERY, VERIFY};
-use afterglow_client::tx::{LIGHT_CU, REGISTER_CU, VERIFY_CU};
+use afterglow_client::tx::{verify_cu, LIGHT_CU, REGISTER_CU};
 use afterglow_core::api::{KeyAction, KeyActionPost, SignedRegistration};
 
 use std::sync::atomic::Ordering::Relaxed;
@@ -899,7 +899,8 @@ async fn finalizes_with_fewest_signers() {
         .iter()
         .all(|t| t.ok && t.payer == p.pubkey() && t.priority_fee == Some(7)));
     assert_eq!(sent[0].cu_limit, Some(LIGHT_CU));
-    assert_eq!(sent[1].cu_limit, Some(VERIFY_CU));
+    assert_eq!(sent[1].cu_limit, Some(verify_cu(5)));
+    assert_eq!(sent[2].cu_limit, Some(verify_cu(1)));
     assert_eq!(sent[1].ixs[0].verify_ranks(), vec![0, 1, 2, 3, 4]);
     assert_eq!(sent[2].ixs[0].verify_ranks(), vec![5]);
 
@@ -967,7 +968,8 @@ async fn bad_signature_batch_is_replanned_without_offender() {
     init_latest(&e);
     e.sign(0..10, TIP, 1).await;
     // Rank 2 rotates onchain after signing: its stored signature now fails
-    // the program, and with it the whole first batch.
+    // the program, and with it the whole first batch. The second batch,
+    // sent with it, lands; the rest is re-planned without rank 2.
     let new = val();
     e.chain
         .with(|c| c.falcon_keys.insert(e.vals[2].vote, (new.prepared, 1)));
@@ -981,8 +983,8 @@ async fn bad_signature_batch_is_replanned_without_offender() {
     );
     assert!(!sent[1].ok);
     assert_eq!(sent[1].ixs[0].verify_ranks(), vec![0, 1, 2, 3, 4]);
-    assert_eq!(sent[2].ixs[0].verify_ranks(), vec![0, 1, 3, 4, 5]);
-    assert_eq!(sent[3].ixs[0].verify_ranks(), vec![6]);
+    assert_eq!(sent[2].ixs[0].verify_ranks(), vec![5]);
+    assert_eq!(sent[3].ixs[0].verify_ranks(), vec![0, 1, 3, 4, 6]);
     assert_eq!(e.state.metrics.tx_failures.load(Relaxed), 1);
     let g = e.state.lock();
     let c = &g.candidates[&(TIP, r_key(&attestation(TIP, 1)))];
@@ -1012,10 +1014,13 @@ async fn unblamed_verify_failures_keep_signers_and_retry_later() {
         c.fail_tags.insert(VERIFY);
     });
     let p = payer();
-    // The batch fails with every key still valid: it is left out for this
-    // run, and the other half is short of 60%.
+    // Both batches fail with every key still valid: they are left out for
+    // this run, and the other signers are short of 60%.
     assert_eq!(finalizer::tick(&e.state, &e.chain, &p).await, None);
-    assert_eq!(tags(&e.sent()), vec![vec![OPEN], vec![VERIFY]]);
+    assert_eq!(
+        tags(&e.sent()),
+        vec![vec![OPEN], vec![VERIFY], vec![VERIFY]]
+    );
     assert_eq!(
         e.state.checkpoint(TIP).unwrap(),
         CheckpointStatus {
@@ -1046,8 +1051,8 @@ async fn persistent_unblamed_failure_gives_up_after_bounded_sends() {
     for _ in 0..50 {
         assert_eq!(finalizer::tick(&e.state, &e.chain, &p).await, None);
     }
-    // One open, then one failed verify per attempt, five attempts.
-    assert_eq!(e.sent().len(), 1 + 5);
+    // One open, then both batches failing per attempt, five attempts.
+    assert_eq!(e.sent().len(), 1 + 2 * 5);
     assert_eq!(e.state.metrics.finalize_giveups.load(Relaxed), 1);
     assert_eq!(
         e.state.checkpoint(TIP).unwrap().state,
@@ -1161,7 +1166,7 @@ async fn plan_credits_stake_already_onchain() {
         afterglow_client::ix::open(&other.pubkey(), &table, &msg),
         afterglow_client::ix::verify(&quorum, &table, &items),
     ] {
-        let r = crate::tx::send(&e.state, &e.chain, &other, &[ix], VERIFY_CU).await;
+        let r = crate::tx::send(&e.state, &e.chain, &other, &[ix], verify_cu(5)).await;
         assert!(matches!(r, Ok(crate::tx::Sent::Ok(_))), "{r:?}");
     }
     let p = payer();
@@ -1169,6 +1174,52 @@ async fn plan_credits_stake_already_onchain() {
     // Only the 20% still missing: ranks 0 and 1, one transaction.
     assert_eq!((f.verify_txs, f.signers), (1, 6));
     assert_eq!(e.sent().last().unwrap().ixs[0].verify_ranks(), vec![0, 1]);
+}
+
+/// Opens the quorum for `(TIP, block)` from another payer.
+async fn open_as_someone_else(e: &Env, block: u8) {
+    let msg = attestation(TIP, block).message_bytes(&GENESIS);
+    let table = Pubkey::new_from_array(afterglow::stakes::STAKES_CURRENT);
+    let other = payer();
+    let ix = afterglow_client::ix::open(&other.pubkey(), &table, &msg);
+    let r = crate::tx::send(&e.state, &e.chain, &other, &[ix], LIGHT_CU).await;
+    assert!(matches!(r, Ok(crate::tx::Sent::Ok(_))), "{r:?}");
+}
+
+#[tokio::test]
+async fn verify_batches_are_in_flight_together() {
+    let e = Env::new(&[10; 10]);
+    init_latest(&e);
+    e.sign(0..10, TIP, 1).await;
+    open_as_someone_else(&e, 1).await;
+    // Nothing confirms until both verify transactions have been sent.
+    e.chain.with(|c| c.confirm_after_sent = c.sent.len() + 2);
+    let p = Payer {
+        confirm_timeout: Duration::from_millis(200),
+        ..payer()
+    };
+    let f = finalizer::tick(&e.state, &e.chain, &p).await.unwrap();
+    assert_eq!((f.verify_txs, f.signers), (2, 6));
+}
+
+#[tokio::test]
+async fn open_that_loses_a_race_is_not_a_failure() {
+    let e = Env::new(&[10; 10]);
+    init_latest(&e);
+    e.sign(0..10, TIP, 1).await;
+    open_as_someone_else(&e, 1).await;
+    // The finalizer looks before the other open is visible, and sends its own.
+    e.chain.with(|c| c.miss_quorum_reads = 1);
+    let f = finalizer::tick(&e.state, &e.chain, &payer()).await.unwrap();
+    assert_eq!(f.signers, 6);
+    let opens: Vec<bool> = e
+        .sent()
+        .iter()
+        .filter(|t| t.tags() == [OPEN])
+        .map(|t| t.ok)
+        .collect();
+    assert_eq!(opens, vec![true, false]);
+    assert!(e.state.lock().finalize_failures.is_empty());
 }
 
 #[tokio::test]
@@ -1257,6 +1308,10 @@ async fn purger_expires_and_closes_superseded() {
     assert_eq!(state_of(TIP - 100), CheckpointState::Finalized);
     assert_eq!(state_of(TIP), CheckpointState::Finalized);
 
+    // A superseded quorum stays readable for MAX_AGE slots, then is closed.
+    assert_eq!(purger::tick(&e.state, &e.chain, Some(&p)).await.unwrap(), 0);
+    e.chain
+        .with(|c| c.latest.as_mut().unwrap().slot = TIP - 100 + MAX_AGE + 1);
     assert_eq!(purger::tick(&e.state, &e.chain, Some(&p)).await.unwrap(), 1);
     let last = e.sent().pop().unwrap();
     assert_eq!(last.tags(), vec![CLOSE]);
@@ -1299,7 +1354,7 @@ async fn purger_keeps_quorum_newer_than_latest_and_backs_off_failed_closes() {
 
     // Latest moves past it, but closes fail: one attempt, then back-off.
     e.chain.with(|c| {
-        c.latest.as_mut().unwrap().slot = TIP + 1;
+        c.latest.as_mut().unwrap().slot = TIP + MAX_AGE + 1;
         c.fail_tags.insert(CLOSE);
     });
     for _ in 0..3 {
@@ -1342,7 +1397,8 @@ async fn restart_recovers_quorums_the_payer_opened() {
         restarted.lock().opened.get(&a.quorum).map(|o| o.slot),
         Some(TIP - 100)
     );
-    e.chain.with(|c| c.latest.as_mut().unwrap().slot = TIP + 1);
+    e.chain
+        .with(|c| c.latest.as_mut().unwrap().slot = TIP + MAX_AGE);
     assert_eq!(
         purger::tick(&restarted, &e.chain, Some(&p)).await.unwrap(),
         1

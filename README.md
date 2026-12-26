@@ -122,7 +122,8 @@ Cost: a verify transaction carries 5 signatures, about 878k-918k CU and 3,787 B
 (TXv1, no lookup tables); one signature is about 175k-185k CU and 983 B. On
 mainnet (690 validators) 58 signers reach 60%, so a quorum is about 12 verify
 transactions (plus `open`, 409 B, 3.5k CU), about 10.7M CU, plus about 0.003
-SOL rent until the next quorum supersedes it and the server closes it. At one
+SOL rent until the server closes it, 640 slots after a newer quorum is
+`Latest` (about ten quorums, 0.03 SOL, held at a time). At one
 checkpoint per 64 slots that is about 170k CU per block on average.
 
 **Epoch-boundary gap.** A checkpoint in epoch E can only finalize once the
@@ -291,9 +292,10 @@ arrived in 30 s.
 `afterglow-server` collects the sidecars' attestations, checks each against
 the signer's registered Falcon key and the epoch's stake set, keeps
 candidates for 640 slots and, with a payer configured, finalizes them
-onchain: `open`, then `verify` batches of up to five signatures, highest
-stake first, for the newest candidate holding 60% of stake. It closes the
-quorums it opened once a newer one is `Latest` (rent back to the payer), and
+onchain: `open`, then every `verify` batch of up to five signatures at once,
+highest stake first, for the newest candidate holding 60% of stake. It
+closes the quorums it opened once `Latest` is 640 slots past them (rent back
+to the payer; until then a superseded quorum stays readable), and
 submits registrations and key actions for validators after checking
 everything the program would check. State is in memory: a restart loses
 pending candidates (sidecars keep retrying), and quorums the payer opened are
@@ -352,7 +354,7 @@ Metrics (`afterglow_server_*`): `attestations_accepted_total`,
 **Funding the payer.** The payer signs every transaction the server sends.
 Per checkpoint: `open` plus about 12 `verify` transactions on mainnet
 (5,000 lamports each plus `priority_fee`), and the quorum's rent (about
-0.003 SOL) until `close` returns it. Per registration: the `FalconKey` rent
+0.003 SOL) until `close` returns it about 640 slots later. Per registration: the `FalconKey` rent
 (1,122 bytes, about 0.0087 SOL at mainnet rent, never returned) plus the fee. Alert on
 `afterglow_server_payer_balance_lamports` and on `tx_failures_total`. The
 first start also sends `init_latest` if `Latest` does not exist.

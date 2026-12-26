@@ -1,6 +1,8 @@
 //! Purger: drops candidates older than `MAX_AGE` slots and closes the quorum
-//! accounts this server opened once a newer checkpoint is `Latest` (the
-//! program's condition for `close`), returning their rent to the payer.
+//! accounts this server opened once `Latest` is `MAX_AGE` slots past them,
+//! returning their rent to the payer. (The program allows `close` as soon
+//! as `Latest` is newer; waiting keeps a quorum readable for anyone who
+//! read `Latest` just before it moved on.)
 //! Failed closes back off exponentially. At startup, [`recover_opened`]
 //! finds the quorums the payer opened before a restart.
 
@@ -13,7 +15,7 @@ use afterglow_client::tx::LIGHT_CU;
 use anyhow::Result;
 
 use crate::chain::Chain;
-use crate::state::{Opened, State};
+use crate::state::{Opened, State, MAX_AGE};
 use crate::tx::{send, Payer, Sent};
 
 /// Rebuilds the list of quorums the payer opened from the chain; returns
@@ -55,7 +57,7 @@ pub async fn tick(state: &State, chain: &impl Chain, payer: Option<&Payer>) -> R
         .lock()
         .opened
         .iter()
-        .filter(|(_, o)| o.slot < latest.slot && o.failures.ready(now))
+        .filter(|(_, o)| o.slot.saturating_add(MAX_AGE) < latest.slot && o.failures.ready(now))
         .map(|(a, o)| (*a, o.slot))
         .collect();
     let me = payer.pubkey();

@@ -938,7 +938,7 @@ fn local(rpc: &Rpc, ledger: &Path, dir: &Path, epoch_stakes_bin: &Path) -> Res<(
                 &payer,
                 &[ix::verify(&quorum, &table_addr, items)],
                 rpc.blockhash()?,
-                tx::VERIFY_CU,
+                tx::verify_cu(items.len()),
                 tx::DEFAULT_LOADED_DATA_LIMIT,
                 0,
             )?;
