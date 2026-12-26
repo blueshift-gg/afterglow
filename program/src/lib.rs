@@ -1,1 +1,67 @@
+//! pq-quorum: Falcon-512 keys bound to vote accounts, authorized by the vote
+//! account's BLS key (Alpenglow, SIMD-0387).
+//!
+//! - `register` binds a Falcon-512 key to a vote account at the PDA
+//!   `["falcon", vote]`, authorized by a BLS signature from the BLS key stored
+//!   in the vote account. The program checks RFC 9380 hash-to-G2 from client
+//!   hints and the pairing equation with the BLS12-381 syscalls, then stores
+//!   the key in prepared (NTT) form.
 
+pub mod bls;
+pub mod registry;
+
+use pinocchio::{
+    account_info::AccountInfo, entrypoint, program_error::ProgramError, pubkey::Pubkey,
+    ProgramResult,
+};
+use pq_quorum::REGISTER;
+
+entrypoint!(process);
+
+/// `Vote111111111111111111111111111111111111111`
+pub const VOTE_PROGRAM_ID: Pubkey = [
+    7, 97, 72, 29, 53, 116, 116, 187, 124, 77, 118, 36, 235, 211, 189, 179, 216, 53, 94, 115, 209,
+    16, 67, 252, 13, 163, 83, 128, 0, 0, 0, 0,
+];
+
+/// Custom error codes. Append only: never reorder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+pub enum Error {
+    BadInstruction = 0,
+    NotVoteAccount,
+    NoBlsKey,
+    BadBlsSignature,
+    BadHints,
+    BadFalconKey,
+    AlreadyRegistered,
+    NotRegistered,
+    WrongPda,
+    BadFalconSignature,
+    RecoveryDisabled,
+    NoPending,
+    TooEarly,
+    PendingMismatch,
+    WrongTable,
+    TableNotFinal,
+    WrongEpoch,
+    BadRank,
+    VoteMismatch,
+    TooManySignatures,
+    WrongSlot,
+    WrongOpener,
+    NotOwned,
+}
+
+impl From<Error> for ProgramError {
+    fn from(e: Error) -> Self {
+        ProgramError::Custom(e as u32)
+    }
+}
+
+pub fn process(program_id: &Pubkey, accounts: &[AccountInfo], data: &[u8]) -> ProgramResult {
+    match data.split_first() {
+        Some((&REGISTER, rest)) => registry::register(program_id, accounts, rest),
+        _ => Err(Error::BadInstruction.into()),
+    }
+}
