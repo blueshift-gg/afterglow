@@ -108,19 +108,33 @@ impl IntoResponse for Reject {
     }
 }
 
-/// The peer IP, if the server was started with connect info.
+/// The client IP, if the server was started with connect info: the TCP
+/// peer, or, when the peer is a trusted proxy, the right-most untrusted
+/// `X-Forwarded-For` address (see [`crate::proxy`]).
 pub struct ClientIp(Option<IpAddr>);
 
-impl<S: Send + Sync> FromRequestParts<S> for ClientIp {
+impl<C: Send + Sync> FromRequestParts<Arc<App<C>>> for ClientIp {
     type Rejection = std::convert::Infallible;
 
-    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Self::Rejection> {
-        Ok(ClientIp(
-            parts
-                .extensions
-                .get::<ConnectInfo<SocketAddr>>()
-                .map(|c| c.0.ip()),
-        ))
+    async fn from_request_parts(
+        parts: &mut Parts,
+        app: &Arc<App<C>>,
+    ) -> Result<Self, Self::Rejection> {
+        let Some(peer) = parts
+            .extensions
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|c| c.0.ip())
+        else {
+            return Ok(ClientIp(None));
+        };
+        let xff = parts
+            .headers
+            .get_all("x-forwarded-for")
+            .iter()
+            .filter_map(|v| v.to_str().ok());
+        Ok(ClientIp(Some(
+            app.state.trusted_proxies().client_ip(peer, xff),
+        )))
     }
 }
 

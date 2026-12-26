@@ -11,6 +11,7 @@
 //! priority_fee = 0             # lamports per transaction (optional)
 //! paid_ip_rate = [1, 5]        # registrations / key actions per client IP (optional)
 //! paid_rate = [1, 10]          # registrations / key actions in total (optional)
+//! trusted_proxies = ["10.0.0.0/8"]  # believe X-Forwarded-For from these peers (optional)
 //! ```
 
 use std::net::SocketAddr;
@@ -19,6 +20,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde::Deserialize;
 
+use crate::proxy::TrustedProxies;
 use crate::state::StateConfig;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -48,6 +50,10 @@ pub struct Config {
     pub paid_ip_rate: Option<(u32, u32)>,
     #[serde(default)]
     pub paid_rate: Option<(u32, u32)>,
+    /// Reverse proxies (IPs or CIDRs) whose `X-Forwarded-For` header picks
+    /// the client IP for rate limiting; empty: the header is ignored.
+    #[serde(default)]
+    pub trusted_proxies: TrustedProxies,
 }
 
 fn default_bind() -> SocketAddr {
@@ -77,6 +83,7 @@ impl Config {
             refetch_rate: self.refetch_rate.unwrap_or(d.refetch_rate),
             paid_ip_rate: self.paid_ip_rate.unwrap_or(d.paid_ip_rate),
             paid_rate: self.paid_rate.unwrap_or(d.paid_rate),
+            trusted_proxies: self.trusted_proxies.clone(),
             ..d
         }
     }
@@ -134,6 +141,13 @@ paid_rate = [2, 3]
         assert_eq!(c.state_config().paid_ip_rate, (1, 5));
         assert!(Config::parse("rpc = \"x\"\ngenesis_hash = \"nope\"").is_err());
         assert!(Config::parse("rpc = \"x\"\nunknown = 1").is_err());
+        assert!(c.state_config().trusted_proxies.is_empty());
+        let c = Config::parse("rpc = \"x\"\ntrusted_proxies = [\"10.0.0.0/8\", \"::1\"]").unwrap();
+        assert!(c
+            .state_config()
+            .trusted_proxies
+            .contains("10.2.3.4".parse().unwrap()));
+        assert!(Config::parse("rpc = \"x\"\ntrusted_proxies = [\"10.0.0.0/40\"]").is_err());
     }
 
     #[test]

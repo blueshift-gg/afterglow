@@ -313,7 +313,19 @@ vote_fetch_rate = [1, 5]                 # FalconKey fetches per vote
 refetch_rate = [100, 200]                # FalconKey fetches in total
 paid_ip_rate = [1, 5]                    # registrations / key actions per client IP
 paid_rate = [1, 10]                      # registrations / key actions in total
+trusted_proxies = []                     # e.g. ["10.0.0.0/8", "fd00::/8"]; see below
 ```
+
+**Behind a reverse proxy.** The per-IP limits (`ip_rate`, `paid_ip_rate`)
+key on the TCP peer, and `X-Forwarded-For` is ignored by default because any
+client can send it. Behind a load balancer or reverse proxy, list its
+addresses (IPs or CIDRs) in `trusted_proxies`: only for connections from one
+of them, the client IP is the right-most `X-Forwarded-For` address that is
+not itself a trusted proxy (left-most entries are client-supplied and are not
+believed). If the proxy does not send `X-Forwarded-For`, or you leave
+`trusted_proxies` empty, every client shares the proxy's IP and its bucket:
+raise `ip_rate` (and `paid_ip_rate`) to cover all sidecars together, or
+attestation posts will be answered 429.
 
 Endpoints (errors are `{"code": "<Code>", "message": "..."}`):
 

@@ -16,6 +16,7 @@ use solana_pubkey::Pubkey;
 
 use crate::chain::{Chain, LatestInfo, OwnedStakeSet};
 use crate::metrics::Metrics;
+use crate::proxy::TrustedProxies;
 use crate::ratelimit::RateLimiter;
 
 /// Attestations (and candidates) older than this many slots are dropped.
@@ -163,6 +164,9 @@ pub struct StateConfig {
     /// A candidate is given up after this many consecutive failed
     /// finalization attempts.
     pub finalize_max_failures: u32,
+    /// Reverse proxies whose `X-Forwarded-For` is believed (see
+    /// [`crate::proxy`]); empty: the TCP peer is the client.
+    pub trusted_proxies: TrustedProxies,
 }
 
 impl Default for StateConfig {
@@ -179,6 +183,7 @@ impl Default for StateConfig {
             paid_rate: (1, 10),
             retry_backoff: (Duration::from_secs(2), Duration::from_secs(60)),
             finalize_max_failures: 5,
+            trusted_proxies: TrustedProxies::default(),
         }
     }
 }
@@ -204,6 +209,10 @@ pub struct State {
 }
 
 impl State {
+    pub fn trusted_proxies(&self) -> &TrustedProxies {
+        &self.cfg.trusted_proxies
+    }
+
     pub fn new(cfg: StateConfig) -> Self {
         Self {
             inner: Mutex::new(Inner::default()),

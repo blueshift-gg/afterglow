@@ -765,6 +765,70 @@ async fn http_rate_limits_per_ip_and_caps_body() {
     assert_eq!(s, StatusCode::PAYLOAD_TOO_LARGE);
 }
 
+fn xff_req(p: &AttestationPost, xff: &str) -> Request<Body> {
+    let mut req = json_req(p);
+    req.headers_mut()
+        .insert("x-forwarded-for", xff.parse().unwrap());
+    req
+}
+
+/// The test peer is 10.0.0.1 (see `call`). With one post per IP allowed, a
+/// fresh client IP is a fresh bucket.
+fn one_post_per_ip(chain: FakeChain, trusted_proxies: &str) -> axum::Router {
+    let state = State::new(StateConfig {
+        ip_rate: (0, 1),
+        trusted_proxies: trusted_proxies.parse().unwrap(),
+        ..test_config()
+    });
+    router(Arc::new(App {
+        state,
+        chain,
+        payer: None,
+    }))
+}
+
+#[tokio::test]
+async fn http_takes_client_ip_from_xff_only_behind_a_trusted_proxy() {
+    let Env { chain, vals, .. } = Env::new(&[1]);
+    let r = one_post_per_ip(chain, "10.0.0.0/8, 192.168.1.1");
+    let p = post(&vals[0], TIP, 1);
+    // Client 1.2.3.4 behind two trusted hops: its own bucket.
+    assert_eq!(
+        call(&r, xff_req(&p, "1.2.3.4, 192.168.1.1")).await.0,
+        StatusCode::ACCEPTED
+    );
+    assert_eq!(
+        call(&r, xff_req(&p, "1.2.3.4")).await.0,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    // A spoofed left-most entry does not pick the bucket: 5.6.7.8 is the
+    // right-most untrusted address.
+    assert_eq!(
+        call(&r, xff_req(&p, "1.2.3.4, 5.6.7.8")).await.0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        call(&r, xff_req(&p, "1.2.3.4, 5.6.7.8")).await.0,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+}
+
+#[tokio::test]
+async fn http_ignores_xff_from_an_untrusted_peer() {
+    let Env { chain, vals, .. } = Env::new(&[1]);
+    // The peer 10.0.0.1 is not trusted: the header is ignored.
+    let r = one_post_per_ip(chain, "192.168.0.0/16");
+    let p = post(&vals[0], TIP, 1);
+    assert_eq!(
+        call(&r, xff_req(&p, "1.2.3.4")).await.0,
+        StatusCode::ACCEPTED
+    );
+    assert_eq!(
+        call(&r, xff_req(&p, "5.6.7.8")).await.0,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+}
+
 // ---------------------------------------------------------------- finalizer
 
 use afterglow::{CLOSE, OPEN, REGISTER, ROTATE, SET_BLS_RECOVERY, VERIFY};

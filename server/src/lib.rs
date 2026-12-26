@@ -12,6 +12,7 @@ pub mod finalizer;
 pub mod http;
 pub mod ingest;
 pub mod metrics;
+pub mod proxy;
 pub mod purger;
 pub mod ratelimit;
 pub mod state;
