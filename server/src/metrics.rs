@@ -13,8 +13,18 @@ pub struct Metrics {
     /// Signature checks that failed with the cached key and triggered a
     /// FalconKey refetch.
     pub falcon_key_refetches: AtomicU64,
+    /// Quorums the finalizer made final.
+    pub finalized: AtomicU64,
+    /// Transactions that landed with an error.
+    pub tx_failures: AtomicU64,
+    /// Epochs whose stake set was found missing (each counted once).
+    pub epochs_without_stake_set: AtomicU64,
     /// Gauges, set on render from the state.
     pub candidates: AtomicU64,
+    /// Slots from the last finalized checkpoint to the tip when it finalized.
+    pub finalize_latency_slots: AtomicU64,
+    /// The payer's balance in lamports, as last read.
+    pub payer_balance: AtomicU64,
 }
 
 impl Metrics {
@@ -54,12 +64,25 @@ impl Metrics {
             "afterglow_server_falcon_key_refetches_total {}",
             self.falcon_key_refetches.load(Relaxed)
         );
-        let _ = writeln!(s, "# TYPE afterglow_server_candidates gauge");
-        let _ = writeln!(
-            s,
-            "afterglow_server_candidates {}",
-            self.candidates.load(Relaxed)
-        );
+        for (name, kind, v) in [
+            ("finalized_total", "counter", &self.finalized),
+            ("tx_failures_total", "counter", &self.tx_failures),
+            (
+                "epochs_without_stake_set_total",
+                "counter",
+                &self.epochs_without_stake_set,
+            ),
+            ("candidates", "gauge", &self.candidates),
+            (
+                "finalize_latency_slots",
+                "gauge",
+                &self.finalize_latency_slots,
+            ),
+            ("payer_balance_lamports", "gauge", &self.payer_balance),
+        ] {
+            let _ = writeln!(s, "# TYPE afterglow_server_{name} {kind}");
+            let _ = writeln!(s, "afterglow_server_{name} {}", v.load(Relaxed));
+        }
         s
     }
 }

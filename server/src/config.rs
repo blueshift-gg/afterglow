@@ -7,10 +7,14 @@
 //! ip_rate = [50, 200]          # posts per client IP: per second, burst (optional)
 //! vote_fetch_rate = [1, 5]     # FalconKey RPC fetches per vote: per second, burst (optional)
 //! refetch_rate = [100, 200]    # FalconKey RPC fetches in total: per second, burst (optional)
+//! payer = "/etc/afterglow/payer.json"  # optional; without it the server only ingests
+//! priority_fee = 0             # lamports per transaction (optional)
+//! paid_ip_rate = [1, 5]        # registrations / key actions per client IP (optional)
+//! paid_rate = [1, 10]          # registrations / key actions in total (optional)
 //! ```
 
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use serde::Deserialize;
@@ -33,6 +37,17 @@ pub struct Config {
     pub vote_fetch_rate: Option<(u32, u32)>,
     #[serde(default)]
     pub refetch_rate: Option<(u32, u32)>,
+    /// Solana keypair file (JSON array of 64 bytes) paying for finalization,
+    /// closes and paid submissions. Without it, none of those run.
+    #[serde(default)]
+    pub payer: Option<PathBuf>,
+    /// Total priority fee per transaction, lamports.
+    #[serde(default)]
+    pub priority_fee: u64,
+    #[serde(default)]
+    pub paid_ip_rate: Option<(u32, u32)>,
+    #[serde(default)]
+    pub paid_rate: Option<(u32, u32)>,
 }
 
 fn default_bind() -> SocketAddr {
@@ -60,9 +75,21 @@ impl Config {
             ip_rate: self.ip_rate.unwrap_or(d.ip_rate),
             vote_fetch_rate: self.vote_fetch_rate.unwrap_or(d.vote_fetch_rate),
             refetch_rate: self.refetch_rate.unwrap_or(d.refetch_rate),
+            paid_ip_rate: self.paid_ip_rate.unwrap_or(d.paid_ip_rate),
+            paid_rate: self.paid_rate.unwrap_or(d.paid_rate),
             ..d
         }
     }
+}
+
+/// Reads a Solana keypair file (JSON array of 64 bytes).
+pub fn read_keypair(path: &Path) -> Result<solana_keypair::Keypair> {
+    let text =
+        std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    let bytes: Vec<u8> = serde_json::from_str(&text)
+        .with_context(|| format!("{}: not a keypair file", path.display()))?;
+    solana_keypair::Keypair::try_from(bytes.as_slice())
+        .map_err(|e| anyhow::anyhow!("{}: not a keypair file: {e}", path.display()))
 }
 
 /// A base58 32-byte hash.
@@ -83,6 +110,7 @@ mod tests {
         let c = Config::parse(r#"rpc = "http://r""#).unwrap();
         assert_eq!(c.bind, default_bind());
         assert_eq!(c.state_config().ip_rate, StateConfig::default().ip_rate);
+        assert_eq!((c.payer.as_ref(), c.priority_fee), (None, 0));
 
         let c = Config::parse(
             r#"
@@ -91,13 +119,38 @@ bind = "127.0.0.1:9000"
 genesis_hash = "11111111111111111111111111111111"
 ip_rate = [5, 10]
 refetch_rate = [7, 8]
+payer = "/k.json"
+priority_fee = 5000
+paid_rate = [2, 3]
 "#,
         )
         .unwrap();
         assert_eq!(c.bind, "127.0.0.1:9000".parse().unwrap());
         assert_eq!(c.state_config().ip_rate, (5, 10));
         assert_eq!(c.state_config().refetch_rate, (7, 8));
+        assert_eq!(c.payer, Some(PathBuf::from("/k.json")));
+        assert_eq!(c.priority_fee, 5000);
+        assert_eq!(c.state_config().paid_rate, (2, 3));
+        assert_eq!(c.state_config().paid_ip_rate, (1, 5));
         assert!(Config::parse("rpc = \"x\"\ngenesis_hash = \"nope\"").is_err());
         assert!(Config::parse("rpc = \"x\"\nunknown = 1").is_err());
+    }
+
+    #[test]
+    fn reads_keypair_file() {
+        let kp = solana_keypair::Keypair::new();
+        let dir = std::env::temp_dir().join(format!("afterglow-kp-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("k.json");
+        std::fs::write(
+            &path,
+            serde_json::to_string(&kp.to_bytes().to_vec()).unwrap(),
+        )
+        .unwrap();
+        let back = read_keypair(&path).unwrap();
+        assert_eq!(back.to_bytes(), kp.to_bytes());
+        std::fs::write(&path, "[1,2]").unwrap();
+        assert!(read_keypair(&path).is_err());
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

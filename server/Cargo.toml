@@ -25,8 +25,13 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 solana-epoch-schedule = "3"
+solana-falcon512 = "0.2.1"
+solana-hash = "4"
+solana-instruction = "4"
+solana-keypair = "4"
 solana-pubkey = "4.1"
 solana-signature = "3"
+solana-signer = "4"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal"] }
 toml = "1"
 tracing = "0.1"
@@ -36,5 +41,5 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 http-body-util = "0.1"
 pqcrypto-falcon = "0.4"
 pqcrypto-traits = "0.3"
-solana-falcon512 = "0.2.1"
+solana-message = { version = "6", features = ["wincode"] }
 tower = { version = "0.5", features = ["util"] }

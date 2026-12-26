@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::net::IpAddr;
+use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -32,7 +33,6 @@ pub type BeforeStore = Box<dyn FnOnce(&State) + Send>;
 
 /// A checkpoint message validators are signing.
 #[derive(Clone, Debug)]
-#[allow(dead_code)] // `message` / `epoch` are read by the finalizer
 pub struct Candidate {
     pub message: [u8; MESSAGE_LEN],
     pub epoch: u64,
@@ -45,12 +45,9 @@ pub struct Candidate {
 
 /// A stored, verified attestation signature.
 #[derive(Clone, Copy, Debug)]
-#[allow(dead_code)] // `signature` is read by the finalizer
 pub struct Signer {
     pub vote: Pubkey,
     pub signature: [u8; FALCON_SIG_LEN],
-    /// The FalconKey counter of the key it verified under.
-    pub counter: u64,
     /// The cache generation of the key it verified under (see
     /// [`KeyEntry::generation`]); the signer is valid while it is current.
     pub generation: u64,
@@ -99,6 +96,10 @@ pub struct Inner {
     /// Epochs whose stake set was absent, and when we last looked.
     missing_stake_sets: HashMap<u64, Instant>,
     tip: Option<Tip>,
+    /// Quorum accounts this server opened → their slot, until closed.
+    pub opened: BTreeMap<Pubkey, u64>,
+    /// Paid submissions: vote → the epoch of its latest one.
+    pub paid: HashMap<Pubkey, u64>,
 }
 
 #[derive(Clone, Debug)]
@@ -119,6 +120,10 @@ pub struct StateConfig {
     pub refetch_rate: (u32, u32),
     /// Attestation posts per client IP: (per second, burst).
     pub ip_rate: (u32, u32),
+    /// Paid submissions (registrations, key actions) per client IP.
+    pub paid_ip_rate: (u32, u32),
+    /// Paid submissions in total (bounds fees spent on failing ones).
+    pub paid_rate: (u32, u32),
 }
 
 impl Default for StateConfig {
@@ -131,6 +136,8 @@ impl Default for StateConfig {
             vote_fetch_rate: (1, 5),
             refetch_rate: (100, 200),
             ip_rate: (50, 200),
+            paid_ip_rate: (1, 5),
+            paid_rate: (1, 10),
         }
     }
 }
@@ -145,6 +152,10 @@ pub struct State {
     /// Caps all FalconKey RPC fetches.
     pub refetch_limiter: RateLimiter<()>,
     pub ip_limiter: RateLimiter<IpAddr>,
+    pub paid_ip_limiter: RateLimiter<IpAddr>,
+    pub paid_limiter: RateLimiter<()>,
+    /// Held by the finalization in flight (there is at most one).
+    pub finalizing: tokio::sync::Mutex<()>,
     pub metrics: Metrics,
     /// Test hook run just before an accepted post is stored.
     #[cfg(test)]
@@ -158,6 +169,9 @@ impl State {
             vote_limiter: RateLimiter::new(cfg.vote_fetch_rate.0, cfg.vote_fetch_rate.1),
             refetch_limiter: RateLimiter::new(cfg.refetch_rate.0, cfg.refetch_rate.1),
             ip_limiter: RateLimiter::new(cfg.ip_rate.0, cfg.ip_rate.1),
+            paid_ip_limiter: RateLimiter::new(cfg.paid_ip_rate.0, cfg.paid_ip_rate.1),
+            paid_limiter: RateLimiter::new(cfg.paid_rate.0, cfg.paid_rate.1),
+            finalizing: tokio::sync::Mutex::new(()),
             cfg,
             metrics: Metrics::default(),
             #[cfg(test)]
@@ -226,7 +240,9 @@ impl State {
             }
             None => {
                 g.missing_stake_sets.retain(|e, _| e.abs_diff(epoch) <= 2);
-                g.missing_stake_sets.insert(epoch, Instant::now());
+                if g.missing_stake_sets.insert(epoch, Instant::now()).is_none() {
+                    self.metrics.epochs_without_stake_set.fetch_add(1, Relaxed);
+                }
             }
         }
         Ok(fetched)
@@ -367,6 +383,36 @@ impl Inner {
         self.candidates = self.candidates.split_off(&(oldest, [0; 32]));
         self.vote_windows
             .retain(|(_, window), _| (window + 1) * WINDOW > oldest);
+    }
+
+    /// Removes the signer at `rank` of candidate `key` if it still holds
+    /// `signature` (which fails onchain), with its stake and window allowance.
+    pub fn remove_signer(
+        &mut self,
+        key: &CandidateKey,
+        rank: u16,
+        signature: &[u8; FALCON_SIG_LEN],
+    ) {
+        let Some(c) = self.candidates.get_mut(key) else {
+            return;
+        };
+        if c.signers
+            .get(&rank)
+            .is_none_or(|s| s.signature != *signature)
+        {
+            return;
+        }
+        let Some(s) = c.signers.remove(&rank) else {
+            return;
+        };
+        c.signed_stake = c.signed_stake.saturating_sub(s.stake);
+        let w = (s.vote, key.0 / WINDOW);
+        if let Some(ks) = self.vote_windows.get_mut(&w) {
+            ks.retain(|k| k != key);
+            if ks.is_empty() {
+                self.vote_windows.remove(&w);
+            }
+        }
     }
 
     /// Removes `vote`'s stored signatures not made under key `generation`

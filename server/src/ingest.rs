@@ -236,7 +236,6 @@ async fn check_and_store(
         Signer {
             vote,
             signature: sig,
-            counter: key_used.counter,
             generation: key_used.generation,
             stake,
         },

@@ -4,13 +4,21 @@
 //! (malformed), 422 (invalid), 404 (vote not staked / not registered), 503
 //! (no stake set for the epoch yet, or RPC down: retry), 429 (rate limited).
 //! Errors are `{"code": "<Reject>", "message": "..."}`.
+//!
+//! `POST /v1/registrations` (`SignedRegistration`) and `POST /v1/key-actions`
+//! (`KeyActionPost`) submit the transaction on the validator's behalf and
+//! answer 202 `{"signature", "confirmed"}`, 400 (malformed), 404 (not in the
+//! current stake set / not registered), 409 (already registered), 422 (bad
+//! Falcon signature, or the program rejected the transaction), 429 (rate
+//! limited, or this vote already had a submission this epoch), 503 (RPC
+//! down, no stake set yet, or no payer configured).
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::Arc;
 use std::time::Instant;
 
-use afterglow_core::api::{AttestationPost, LatestResponse};
+use afterglow_core::api::{AttestationPost, KeyActionPost, LatestResponse, SignedRegistration};
 use axum::body::Bytes;
 use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRequestParts, Path, State as AxState};
 use axum::http::request::Parts;
@@ -24,6 +32,7 @@ use crate::chain::Chain;
 use crate::ingest::{self, Reject};
 use crate::ratelimit::ip_key;
 use crate::state::State;
+use crate::submit::{self, PaidReject, Payer, Submitted};
 
 /// Attestation bodies are ~1.7 KB of JSON.
 pub const BODY_LIMIT: usize = 16 * 1024;
@@ -31,6 +40,8 @@ pub const BODY_LIMIT: usize = 16 * 1024;
 pub struct App<C> {
     pub state: State,
     pub chain: C,
+    /// Pays for finalization and paid submissions; `None` serves ingest only.
+    pub payer: Option<Payer>,
 }
 
 #[derive(Serialize)]
@@ -150,6 +161,111 @@ async fn post_attestation<C: Chain>(
     }
 }
 
+impl PaidReject {
+    pub fn status(self) -> StatusCode {
+        match self {
+            PaidReject::BadEncoding => StatusCode::BAD_REQUEST,
+            PaidReject::NotStaked | PaidReject::NotRegistered => StatusCode::NOT_FOUND,
+            PaidReject::AlreadyRegistered => StatusCode::CONFLICT,
+            PaidReject::BadSignature | PaidReject::TransactionFailed => {
+                StatusCode::UNPROCESSABLE_ENTITY
+            }
+            PaidReject::RateLimited | PaidReject::EpochLimit => StatusCode::TOO_MANY_REQUESTS,
+            PaidReject::NoStakeSet | PaidReject::ChainUnavailable | PaidReject::NoPayer => {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
+        }
+    }
+
+    fn message(self) -> &'static str {
+        match self {
+            PaidReject::BadEncoding => "malformed body",
+            PaidReject::NotStaked => "vote account is not in the current stake set",
+            PaidReject::NotRegistered => "vote account has no registered Falcon key",
+            PaidReject::AlreadyRegistered => "vote account already has a Falcon key",
+            PaidReject::BadSignature => {
+                "signature does not verify against the registered Falcon key"
+            }
+            PaidReject::TransactionFailed => "the program rejected the transaction",
+            PaidReject::RateLimited => "rate limited; retry later",
+            PaidReject::EpochLimit => {
+                "this vote already had a registration or key action this epoch"
+            }
+            PaidReject::NoStakeSet => "no stake set for the current epoch yet; retry later",
+            PaidReject::ChainUnavailable => "RPC unavailable; retry later",
+            PaidReject::NoPayer => "this server does not submit transactions",
+        }
+    }
+}
+
+impl IntoResponse for PaidReject {
+    fn into_response(self) -> Response {
+        error(self.status(), self.code(), self.message())
+    }
+}
+
+#[derive(Serialize)]
+struct SubmittedBody {
+    signature: String,
+    confirmed: bool,
+}
+
+fn submitted(r: Result<Submitted, PaidReject>) -> Response {
+    match r {
+        Ok(s) => (
+            StatusCode::ACCEPTED,
+            Json(SubmittedBody {
+                signature: s.signature.to_string(),
+                confirmed: s.confirmed,
+            }),
+        )
+            .into_response(),
+        Err(e) => e.into_response(),
+    }
+}
+
+/// The per-IP gate and JSON body of a paid endpoint.
+fn paid_body<C, T: serde::de::DeserializeOwned>(
+    app: &App<C>,
+    ip: Option<IpAddr>,
+    body: &[u8],
+) -> Result<T, PaidReject> {
+    if let Some(ip) = ip {
+        if !app
+            .state
+            .paid_ip_limiter
+            .try_take(&ip_key(ip), Instant::now())
+        {
+            return Err(PaidReject::RateLimited);
+        }
+    }
+    serde_json::from_slice(body).map_err(|_| PaidReject::BadEncoding)
+}
+
+async fn post_registration<C: Chain>(
+    AxState(app): AxState<Arc<App<C>>>,
+    ClientIp(ip): ClientIp,
+    body: Bytes,
+) -> Response {
+    let reg: SignedRegistration = match paid_body(&app, ip, &body) {
+        Ok(r) => r,
+        Err(e) => return e.into_response(),
+    };
+    submitted(submit::register(&app.state, &app.chain, app.payer.as_ref(), reg).await)
+}
+
+async fn post_key_action<C: Chain>(
+    AxState(app): AxState<Arc<App<C>>>,
+    ClientIp(ip): ClientIp,
+    body: Bytes,
+) -> Response {
+    let post: KeyActionPost = match paid_body(&app, ip, &body) {
+        Ok(p) => p,
+        Err(e) => return e.into_response(),
+    };
+    submitted(submit::key_action(&app.state, &app.chain, app.payer.as_ref(), post).await)
+}
+
 async fn get_latest<C: Chain>(AxState(app): AxState<Arc<App<C>>>) -> Response {
     match app.state.tip(&app.chain).await {
         Ok(t) => match t.latest {
@@ -201,6 +317,8 @@ pub fn router<C: Chain>(app: Arc<App<C>>) -> Router {
         .route("/health", get(|| async { "ok" }))
         .route("/metrics", get(metrics::<C>))
         .route("/v1/attestations", post(post_attestation::<C>))
+        .route("/v1/registrations", post(post_registration::<C>))
+        .route("/v1/key-actions", post(post_key_action::<C>))
         .route("/v1/latest", get(get_latest::<C>))
         .route("/v1/checkpoints/{slot}", get(get_checkpoint::<C>))
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
