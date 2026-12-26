@@ -116,7 +116,9 @@ pub fn set_bls_recovery(vote: &Pubkey, enabled: bool, sig: &[u8; FALCON_SIG_LEN]
 }
 
 /// `[payer s,w; quorum w; table; system]`, `OPEN ‖ message`. `table` is the
-/// epoch-stakes table for the epoch of the message's slot.
+/// epoch-stakes `current` or `previous` account
+/// ([`pq_quorum::stakes::STAKES_CURRENT`] / [`pq_quorum::stakes::STAKES_PREVIOUS`]),
+/// whichever holds the epoch of the message's slot.
 pub fn open(payer: &Pubkey, table: &Pubkey, message: &[u8; MESSAGE_LEN]) -> Instruction {
     ix(
         vec![
@@ -130,7 +132,9 @@ pub fn open(payer: &Pubkey, table: &Pubkey, message: &[u8; MESSAGE_LEN]) -> Inst
 }
 
 /// `[quorum w; table; latest w; falcon_key × n]`,
-/// `VERIFY ‖ n × (rank u16 LE ‖ sig)`. At most `MAX_VERIFY` items.
+/// `VERIFY ‖ n × (rank u16 LE ‖ sig)`. At most `MAX_VERIFY` items. `table`
+/// is whichever of `current` / `previous` now holds the quorum's epoch (after
+/// the stakes program rotates, that is `previous`).
 pub fn verify(
     quorum: &Pubkey,
     table: &Pubkey,

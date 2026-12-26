@@ -12,9 +12,10 @@
 //!
 //! `local` creates 4 vote accounts with BLS keys (vote program
 //! `InitializeAccountV2`, proof of possession), delegates stake to them,
-//! registers them and the test validator's own vote account, builds the
-//! epoch-stakes table with the epoch-stakes CLI, opens a quorum on an
-//! Afterglow message and cranks it to final.
+//! registers them and the test validator's own vote account, cranks the
+//! epoch-stakes program (deployed on the validator at its live address) with
+//! `epoch-stakes-crank`, opens a quorum on an Afterglow message against
+//! `current` and cranks it to final.
 //!
 //! `devnet` creates one vote account with a BLS key (falling back to
 //! `InitializeAccount` + `Authorize(VoterWithBLS)` while SIMD-0464 is
@@ -27,7 +28,7 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
-use epoch_stakes::Table;
+use pq_quorum::stakes::{StakeSet, STAKES_CURRENT, STAKES_PREVIOUS};
 use pq_quorum::{
     FalconKey, Latest, Quorum, FALCON_SIG_LEN, MESSAGE_LEN, PREPARED_LEN, THRESHOLD_BPS,
 };
@@ -646,43 +647,38 @@ fn local(rpc: &Rpc, ledger: &Path, dir: &Path, epoch_stakes_bin: &Path) -> Res<(
         std::thread::sleep(Duration::from_secs(2));
     }
 
-    // Build this epoch's table with the epoch-stakes CLI (payer is the builder).
-    let es_program = Pubkey::new_from_array(epoch_stakes::ID);
+    // Bring the epoch-stakes program's `current` up to this epoch.
     let epoch_before = rpc.epoch_info()?["epoch"].as_u64().ok_or("epoch")?;
-    println!("cranking epoch-stakes table (epoch {epoch_before})");
+    println!("cranking epoch-stakes (epoch {epoch_before})");
     let status = Command::new(epoch_stakes_bin)
-        .args(["--rpc", &rpc.url, "crank", "--keypair"])
+        .args(["--url", &rpc.url, "--keypair"])
         .arg(dir.join("local-payer.json"))
         .status()?;
     if !status.success() {
         return Err("epoch-stakes crank failed".into());
     }
+    // `current` holds the newest set; a crank racing an epoch boundary may
+    // leave the one we want in `previous`.
     let epoch_after = rpc.epoch_info()?["epoch"].as_u64().ok_or("epoch")?;
     let mut found = None;
-    for epoch in [epoch_after, epoch_before] {
-        let addr = Pubkey::find_program_address(
-            &[
-                epoch_stakes::SEED,
-                &epoch.to_le_bytes(),
-                payer.pubkey().as_ref(),
-            ],
-            &es_program,
-        )
-        .0;
-        if let Some((owner, data)) = rpc.account(&addr)? {
-            if Table::parse_for_epoch(&owner.to_bytes(), &data, epoch).is_ok() {
-                found = Some((epoch, addr, owner, data));
-                break;
+    'search: for epoch in [epoch_after, epoch_before] {
+        for addr in [STAKES_CURRENT, STAKES_PREVIOUS].map(Pubkey::new_from_array) {
+            if let Some((owner, data)) = rpc.account(&addr)? {
+                let ok = StakeSet::parse(&addr.to_bytes(), &owner.to_bytes(), &data)
+                    .is_ok_and(|s| !s.is_empty() && s.epoch() == epoch);
+                if ok {
+                    found = Some((epoch, addr, data));
+                    break 'search;
+                }
             }
         }
     }
-    let (epoch, table_addr, table_owner, table_data) = found.ok_or("no final table")?;
-    let table = Table::parse_for_epoch(&table_owner.to_bytes(), &table_data, epoch)
-        .map_err(|e| format!("{e:?}"))?;
+    let (epoch, table_addr, table_data) = found.ok_or("no stake set for this epoch")?;
+    let table = StakeSet::parse_data(&table_data).map_err(|e| format!("{e:?}"))?;
     println!(
-        "table {table_addr} (epoch {epoch}): {} entries, total {} SOL",
+        "stakes {table_addr} (epoch {epoch}): {} entries, total {} SOL",
         table.len(),
-        table.total() / LAMPORTS_PER_SOL
+        table.total_stake() / LAMPORTS_PER_SOL
     );
     for r in 0..table.len() {
         let (vote, stake) = table.entry(r).unwrap();
@@ -694,7 +690,7 @@ fn local(rpc: &Rpc, ledger: &Path, dir: &Path, epoch_stakes_bin: &Path) -> Res<(
         println!(
             "  rank {r}: {vote} {name} {} SOL ({:.2}%)",
             stake / LAMPORTS_PER_SOL,
-            stake as f64 * 100.0 / table.total() as f64
+            stake as f64 * 100.0 / table.total_stake() as f64
         );
     }
 
@@ -930,7 +926,7 @@ fn main() -> Res<()> {
                 .map(PathBuf::from)
                 .unwrap_or_else(|| {
                     Path::new(env!("CARGO_MANIFEST_DIR"))
-                        .join("../../epoch-stakes/target/release/epoch-stakes")
+                        .join("../../epoch-stakes-program/target/release/epoch-stakes-crank")
                 });
             local(&rpc, &ledger, &dir, &bin)
         }

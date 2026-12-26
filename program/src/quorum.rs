@@ -1,12 +1,13 @@
 //! Stake-weighted Falcon quorums over Afterglow checkpoint messages, and the
 //! `Latest` account that records the newest finalized one.
 //!
-//! Stakes and the rank -> vote mapping come from a final epoch-stakes table
-//! for the message slot's epoch; bit `i` of a quorum's bitmap is table rank
-//! `i`. There are no age checks: staleness is handled offchain.
+//! Stakes and the rank -> vote mapping come from the live epoch-stakes
+//! program's `current` or `previous` account holding the message slot's
+//! epoch; bit `i` of a quorum's bitmap is rank `i` of that stake set. There
+//! are no age checks: staleness is handled offchain.
 
-use epoch_stakes::Table;
 use pinocchio::{cpi::Seed, error::ProgramError, AccountView, Address, ProgramResult};
+use pq_quorum::stakes::{StakeSet, StakesError};
 use pq_quorum::{
     quorum_len, FalconKey, Quorum, FALCON_SIG_LEN, LATEST_DISC, LATEST_LEN, LATEST_SEED, L_BUMP,
     L_MESSAGE_HASH, L_QUORUM, L_SLOT, MAX_VERIFY, MESSAGE_LEN, PREPARED_LEN, QUORUM_DISC,
@@ -71,12 +72,25 @@ impl EpochSchedule {
     }
 }
 
-fn table_error(e: epoch_stakes::Error) -> Error {
-    match e {
-        epoch_stakes::Error::NotFinal => Error::TableNotFinal,
-        epoch_stakes::Error::WrongEpoch => Error::WrongEpoch,
-        _ => Error::WrongTable,
+/// The stake set in `data` of `table`, which must be the epoch-stakes
+/// program's `current` or `previous` account (else `WrongTable`), non-empty
+/// (else `TableNotFinal`: `previous` is zeroed after a skipped epoch) and for
+/// `epoch` (else `WrongEpoch`).
+fn stake_set<'a>(table: &AccountView, data: &'a [u8], epoch: u64) -> Result<StakeSet<'a>, Error> {
+    let s = StakeSet::parse(table.address().as_array(), table.owner().as_array(), data).map_err(
+        |e| match e {
+            StakesError::WrongAddress | StakesError::WrongOwner | StakesError::BadLength => {
+                Error::WrongTable
+            }
+        },
+    )?;
+    if s.is_empty() {
+        return Err(Error::TableNotFinal);
     }
+    if s.epoch() != epoch {
+        return Err(Error::WrongEpoch);
+    }
+    Ok(s)
 }
 
 fn le_u64(d: &[u8], off: usize) -> u64 {
@@ -137,7 +151,9 @@ pub fn init_latest(
 }
 
 /// Accounts: payer (signer, writable), quorum PDA (writable), epoch-stakes
-/// table, system program. Data: the 126-byte message.
+/// `current` or `previous` (whichever holds the slot's epoch), system
+/// program. Data: the 126-byte message. The account's address is recorded in
+/// the quorum's `table` field.
 pub fn open(program_id: &Address, accounts: &mut [AccountView], data: &[u8]) -> ProgramResult {
     let [payer, quorum, table, _system, ..] = accounts else {
         return Err(ProgramError::NotEnoughAccountKeys);
@@ -163,8 +179,8 @@ pub fn open(program_id: &Address, accounts: &mut [AccountView], data: &[u8]) -> 
     let epoch = EpochSchedule::get()?.epoch_of(slot);
     let (len, total) = {
         let d = table.try_borrow()?;
-        let t = Table::parse_for_epoch(table.owner().as_array(), &d, epoch).map_err(table_error)?;
-        (t.len(), t.total())
+        let s = stake_set(table, &d, epoch)?;
+        (s.len(), s.total_stake())
     };
 
     let bump_seed = [bump];
@@ -203,8 +219,10 @@ fn verify_falcon(msg: &[u8], prepared: &[u8; PREPARED_LEN], sig: &[u8]) -> Resul
     }
 }
 
-/// Accounts: quorum (writable), epoch-stakes table, latest (writable), then
-/// one FalconKey per item. Data: `1..=5 × (rank u16 LE ‖ signature[666])`.
+/// Accounts: quorum (writable), epoch-stakes `current` or `previous` holding
+/// the quorum's epoch and total stake (not necessarily the account used at
+/// open: after a rotation the set lives in `previous`), latest (writable),
+/// then one FalconKey per item. Data: `1..=5 × (rank u16 LE ‖ signature[666])`.
 ///
 /// Ranks already signed are skipped; a bad signature fails the transaction.
 /// Verifying after the quorum is final is allowed and adds signers. When a
@@ -230,14 +248,14 @@ pub fn verify(program_id: &Address, accounts: &mut [AccountView], data: &[u8]) -
     let mut qd = quorum.try_borrow_mut()?;
     let (slot, epoch, bitmap_len) = {
         let q = Quorum::parse(quorum_owner.as_array(), &qd).map_err(|_| Error::NotOwned)?;
-        if table.address().as_array() != q.table() {
-            return Err(Error::WrongTable.into());
-        }
         (q.slot(), q.epoch(), q.bitmap_len())
     };
     let msg: [u8; MESSAGE_LEN] = qd[Q_MESSAGE..Q_MESSAGE + MESSAGE_LEN].try_into().unwrap();
     let td = table.try_borrow()?;
-    let t = Table::parse_for_epoch(table.owner().as_array(), &td, epoch).map_err(table_error)?;
+    let t = stake_set(table, &td, epoch)?;
+    if t.total_stake() != le_u64(&qd, Q_TOTAL) {
+        return Err(Error::WrongTable.into());
+    }
 
     let mut signed = le_u64(&qd, Q_SIGNED);
     let mut signers = le_u32(&qd, Q_SIGNERS);

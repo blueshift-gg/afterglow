@@ -4,7 +4,7 @@ use crate::{
     registration::*,
     tx,
 };
-use epoch_stakes::Table;
+use pq_quorum::stakes::StakeSet;
 use solana_bls_signatures::{SignatureCompressed, VerifiableSignature};
 use solana_hash::Hash;
 use solana_instruction::Instruction;
@@ -21,19 +21,35 @@ fn falcon_pk() -> Vec<u8> {
     pqcrypto_falcon::falcon512::keypair().0.as_bytes().to_vec()
 }
 
+/// A stake account in the epoch-stakes layout (`stakes` sorted desc).
 fn table_bytes(stakes: &[(Pubkey, u64)]) -> Vec<u8> {
     let total: u64 = stakes.iter().map(|s| s.1).sum();
-    let mut d = vec![0u8; 80];
-    d[..8].copy_from_slice(b"EPSTAKE1");
-    d[16..24].copy_from_slice(&total.to_le_bytes());
-    d[24..32].copy_from_slice(&total.to_le_bytes());
-    d[32..36].copy_from_slice(&(stakes.len() as u32).to_le_bytes());
-    d[36] = 1;
-    for (v, s) in stakes {
-        d.extend_from_slice(v.as_ref());
+    let mut d = vec![0u8; 24];
+    d[..8].copy_from_slice(&3u64.to_le_bytes());
+    d[8..16].copy_from_slice(&total.to_le_bytes());
+    d[16..18].copy_from_slice(&(stakes.len() as u16).to_le_bytes());
+    for (_, s) in stakes {
         d.extend_from_slice(&s.to_le_bytes());
     }
+    for (v, _) in stakes {
+        d.extend_from_slice(v.as_ref());
+    }
+    d.resize(d.len() + 64, 0);
     d
+}
+
+/// The pinned `current` / `previous` addresses are the epoch-stakes PDAs.
+#[test]
+fn stakes_addresses_are_pdas() {
+    use pq_quorum::stakes::*;
+    let program = Pubkey::new_from_array(STAKES_PROGRAM_ID);
+    for (seed, want) in [
+        (STAKES_SEED_CURRENT, STAKES_CURRENT),
+        (STAKES_SEED_PREVIOUS, STAKES_PREVIOUS),
+    ] {
+        let (pda, _) = Pubkey::find_program_address(&[STAKES_SEED_PREFIX, seed], &program);
+        assert_eq!(pda.to_bytes(), want);
+    }
 }
 
 #[test]
@@ -127,7 +143,7 @@ fn plan_batches_orders_by_rank_and_stops_at_threshold() {
         .map(|(i, v)| (*v, 100 - 10 * i as u64))
         .collect();
     let data = table_bytes(&stakes);
-    let table = Table::parse_any(&data).unwrap();
+    let table = StakeSet::parse_data(&data).unwrap();
     // Submit in reverse order, all registered.
     let sigs: Vec<_> = votes.iter().rev().map(|v| (*v, [1u8; 666])).collect();
     let batches = plan_batches(&table, &|_, _| true, &sigs);
@@ -146,7 +162,7 @@ fn plan_batches_chunks_of_five() {
     let votes: Vec<Pubkey> = (0..20).map(|_| Pubkey::new_unique()).collect();
     let stakes: Vec<_> = votes.iter().map(|v| (*v, 10u64)).collect();
     let data = table_bytes(&stakes);
-    let table = Table::parse_any(&data).unwrap();
+    let table = StakeSet::parse_data(&data).unwrap();
     let sigs: Vec<_> = votes.iter().map(|v| (*v, [1u8; 666])).collect();
     let batches = plan_batches(&table, &|_, _| true, &sigs);
     // 12 of 20 needed.
@@ -161,7 +177,7 @@ fn plan_batches_drops_unregistered_and_duplicates() {
     let votes: Vec<Pubkey> = (0..4).map(|_| Pubkey::new_unique()).collect();
     let stakes: Vec<_> = votes.iter().map(|v| (*v, 10u64)).collect();
     let data = table_bytes(&stakes);
-    let table = Table::parse_any(&data).unwrap();
+    let table = StakeSet::parse_data(&data).unwrap();
     let stranger = Pubkey::new_unique();
     let sigs = vec![
         (votes[0], [1u8; 666]),
@@ -225,7 +241,7 @@ fn plan_batches_drops_invalid_signature_and_still_reaches_quorum() {
     let votes: Vec<Pubkey> = (0..10).map(|_| Pubkey::new_unique()).collect();
     let stakes: Vec<_> = votes.iter().map(|v| (*v, 10u64)).collect();
     let data = table_bytes(&stakes);
-    let table = Table::parse_any(&data).unwrap();
+    let table = StakeSet::parse_data(&data).unwrap();
     let (pk, sk) = pqcrypto_falcon::falcon512::keypair();
     let prepared = prepared_of(&pk);
     let msg = [5u8; 126];

@@ -10,7 +10,6 @@ publish = false
 crate-type = ["cdylib", "lib"]
 
 [dependencies]
-epoch-stakes = { path = "../../epoch-stakes/crates/epoch-stakes" }
 pq-quorum = { path = "../crates/pq-quorum" }
 pq-quorum-bls = { path = "../crates/bls" }
 pinocchio = { version = "0.12.0", features = ["cpi"] }

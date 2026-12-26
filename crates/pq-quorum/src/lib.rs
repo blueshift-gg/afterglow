@@ -270,7 +270,10 @@ impl<'a> Quorum<'a> {
         u64_at(self.0, Q_EPOCH)
     }
 
-    /// The stake table account this quorum is weighed against.
+    /// The epoch-stakes account (`current` or `previous`) passed at open.
+    /// Informational: `verify` accepts either account as long as it holds
+    /// this quorum's epoch and total stake (after a rotation the same set
+    /// moves from `current` to `previous`).
     pub fn table(&self) -> &'a [u8; 32] {
         arr32(self.0, Q_TABLE)
     }
@@ -342,6 +345,8 @@ impl<'a> Latest<'a> {
         arr32(self.0, L_MESSAGE_HASH)
     }
 }
+
+pub mod stakes;
 
 #[cfg(test)]
 mod tests;

@@ -6,9 +6,9 @@
 //!   in the vote account. The program checks RFC 9380 hash-to-G2 from client
 //!   hints and the pairing equation with the BLS12-381 syscalls, then stores
 //!   the key in prepared (NTT) form.
-//! - `open` / `verify` / `close` prove that >= 60% of an epoch's stake (per a
-//!   final epoch-stakes table) signed an Afterglow checkpoint message with
-//!   registered Falcon keys; `Latest` (`init_latest`) records the newest
+//! - `open` / `verify` / `close` prove that >= 60% of an epoch's stake (per
+//!   the epoch-stakes program's `current` / `previous` account) signed an
+//!   Afterglow checkpoint message with registered Falcon keys; `Latest` (`init_latest`) records the newest
 //!   finalized quorum.
 
 pub mod bls;
@@ -47,8 +47,15 @@ pub enum Error {
     NoPending,
     TooEarly,
     PendingMismatch,
+    /// The stake account is not the epoch-stakes program's `current` or
+    /// `previous` (address, owner, length), or its total stake differs from
+    /// the quorum's.
     WrongTable,
+    /// The stake account is empty (`count == 0`: `previous` is zeroed after
+    /// a skipped epoch). Named for the earlier per-builder tables.
     TableNotFinal,
+    /// The stake account holds another epoch than the message slot's (open)
+    /// or the quorum's (verify).
     WrongEpoch,
     BadRank,
     VoteMismatch,

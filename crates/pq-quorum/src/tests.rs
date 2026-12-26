@@ -155,3 +155,120 @@ fn parse_rejects() {
     assert_eq!(Quorum::parse(&ID, &q[..50]).err(), Some(Error::BadLength));
     assert_eq!(Quorum::parse(&[0; 32], &q).err(), Some(Error::WrongOwner));
 }
+
+mod stakes_reader {
+    use crate::stakes::*;
+    use std::vec::Vec;
+
+    /// A stake account in the epoch-stakes layout, with `pad` zero bytes
+    /// after the used region.
+    fn stakes_data(epoch: u64, entries: &[([u8; 32], u64)], pad: usize) -> Vec<u8> {
+        let total: u64 = entries.iter().map(|e| e.1).sum();
+        let mut d = Vec::new();
+        d.extend_from_slice(&epoch.to_le_bytes());
+        d.extend_from_slice(&total.to_le_bytes());
+        d.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        d.extend_from_slice(&1u16.to_le_bytes());
+        d.extend_from_slice(&2u16.to_le_bytes());
+        d.extend_from_slice(&3u16.to_le_bytes());
+        for e in entries {
+            d.extend_from_slice(&e.1.to_le_bytes());
+        }
+        for e in entries {
+            d.extend_from_slice(&e.0);
+        }
+        d.resize(d.len() + pad, 0);
+        d
+    }
+
+    fn entries() -> Vec<([u8; 32], u64)> {
+        std::vec![([9u8; 32], 500), ([4u8; 32], 300), ([5u8; 32], 200)]
+    }
+
+    #[test]
+    fn ids_match_base58() {
+        let b58 = |s: &str| -> [u8; 32] { bs58::decode(s).into_vec().unwrap().try_into().unwrap() };
+        assert_eq!(
+            STAKES_PROGRAM_ID,
+            b58("Stakes3chUwJJn6hX3Ts5oBP9nJCjd6HRRLyFa1mzYH")
+        );
+        assert_eq!(
+            STAKES_CURRENT,
+            b58("9rWmn3hLqDRk1o336UPsqCi7hsBys2mAdRcDtMPWDQVa")
+        );
+        assert_eq!(
+            STAKES_PREVIOUS,
+            b58("526DWBGBhZJDnsXDNJGHsroXbtQ9TN82WCNLZN4efk7Y")
+        );
+    }
+
+    #[test]
+    fn header_offsets() {
+        assert_eq!(
+            (
+                SE_EPOCH,
+                SE_TOTAL_STAKE,
+                SE_COUNT,
+                SE_SUPERMAJORITY_INDEX,
+                SE_AG_SLOW_INDEX,
+                SE_AG_FAST_INDEX
+            ),
+            (0, 8, 16, 18, 20, 22)
+        );
+        assert_eq!((STAKES_HEADER_LEN, STAKES_ENTRY_LEN), (24, 40));
+    }
+
+    #[test]
+    fn reads_fields_and_entries() {
+        let d = stakes_data(7, &entries(), 100);
+        for addr in [&STAKES_CURRENT, &STAKES_PREVIOUS] {
+            let s = StakeSet::parse(addr, &STAKES_PROGRAM_ID, &d).unwrap();
+            assert_eq!(s.epoch(), 7);
+            assert_eq!(s.total_stake(), 1000);
+            assert_eq!(s.len(), 3);
+            assert!(!s.is_empty());
+            assert_eq!(s.supermajority_index(), 1);
+            assert_eq!(s.ag_slow_index(), 2);
+            assert_eq!(s.ag_fast_index(), 3);
+            assert_eq!(s.entry(0), Some((&[9u8; 32], 500)));
+            assert_eq!(s.entry(2), Some((&[5u8; 32], 200)));
+            assert_eq!(s.entry(3), None);
+            assert_eq!(s.stake(1), Some(300));
+            assert_eq!(s.address(1), Some(&[4u8; 32]));
+            assert!(s.meets(600, 6000) && !s.meets(599, 6000));
+        }
+    }
+
+    #[test]
+    fn exact_length_and_empty_ok() {
+        let d = stakes_data(7, &entries(), 0);
+        assert_eq!(StakeSet::parse_data(&d).unwrap().len(), 3);
+        // A zeroed `previous`.
+        let z = std::vec![0u8; 4096];
+        let s = StakeSet::parse(&STAKES_PREVIOUS, &STAKES_PROGRAM_ID, &z).unwrap();
+        assert!(s.is_empty());
+        assert_eq!(s.epoch(), 0);
+        assert_eq!(s.entry(0), None);
+    }
+
+    #[test]
+    fn rejects_wrong_address_owner_or_length() {
+        let d = stakes_data(7, &entries(), 0);
+        assert_eq!(
+            StakeSet::parse(&[1u8; 32], &STAKES_PROGRAM_ID, &d).err(),
+            Some(StakesError::WrongAddress)
+        );
+        assert_eq!(
+            StakeSet::parse(&STAKES_CURRENT, &[1u8; 32], &d).err(),
+            Some(StakesError::WrongOwner)
+        );
+        assert_eq!(
+            StakeSet::parse_data(&d[..d.len() - 1]).err(),
+            Some(StakesError::BadLength)
+        );
+        assert_eq!(
+            StakeSet::parse_data(&d[..23]).err(),
+            Some(StakesError::BadLength)
+        );
+    }
+}

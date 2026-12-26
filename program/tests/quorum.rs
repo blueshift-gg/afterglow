@@ -40,33 +40,6 @@ struct Validator {
     sk: Option<Sk>,
 }
 
-/// An epoch-stakes table account written with that program's layout.
-fn table_account(entries: &[(Pubkey, u64)], epoch: u64, status: u8) -> Account {
-    use epoch_stakes::*;
-    let total: u64 = entries.iter().map(|e| e.1).sum();
-    let mut d = vec![0u8; HEADER_LEN + entries.len() * ENTRY_LEN];
-    d[..8].copy_from_slice(MAGIC);
-    d[OFF_EPOCH..OFF_EPOCH + 8].copy_from_slice(&epoch.to_le_bytes());
-    d[OFF_TOTAL..OFF_TOTAL + 8].copy_from_slice(&total.to_le_bytes());
-    d[OFF_SUMMED..OFF_SUMMED + 8].copy_from_slice(&total.to_le_bytes());
-    d[OFF_COUNT..OFF_COUNT + 4].copy_from_slice(&(entries.len() as u32).to_le_bytes());
-    d[OFF_STATUS] = status;
-    d[OFF_BUMP] = 255;
-    d[OFF_PAYER..OFF_PAYER + 32].copy_from_slice(&[7u8; 32]);
-    for (i, (vote, stake)) in entries.iter().enumerate() {
-        let o = HEADER_LEN + i * ENTRY_LEN;
-        d[o..o + 32].copy_from_slice(vote.as_ref());
-        d[o + 32..o + 40].copy_from_slice(&stake.to_le_bytes());
-    }
-    Account {
-        lamports: 1_000_000_000,
-        data: d,
-        owner: Pubkey::new_from_array(epoch_stakes::ID),
-        executable: false,
-        rent_epoch: 0,
-    }
-}
-
 /// A registered FalconKey account for `vote`, written directly.
 fn falcon_key_account(vote: &Pubkey, pk: &[u8]) -> Account {
     use pq_quorum::*;
@@ -180,13 +153,14 @@ struct Env {
     payer: Pubkey,
     /// Table order: stake desc, vote asc.
     vals: Vec<Validator>,
-    /// Final table for epoch 0 (the epoch of every slot used below).
+    /// The stake account quorums are opened against: `current`, holding
+    /// epoch 0 (the epoch of every slot used below).
     table: Pubkey,
     latest: Pubkey,
 }
 
 impl Env {
-    /// A final epoch-0 table over `stakes` (sorted desc); the first
+    /// `current` holds the epoch-0 set over `stakes` (sorted desc); the first
     /// `registered` ranks get Falcon keys. Latest is initialized.
     fn new(stakes: &[u64], registered: usize) -> Self {
         let mut vals: Vec<Validator> = stakes
@@ -212,19 +186,26 @@ impl Env {
             accounts,
             payer,
             vals,
-            table: Pubkey::new_unique(),
+            table: CURRENT,
             latest: latest_pda().0,
         };
-        env.add_table(env.table, 0, epoch_stakes::STATUS_FINAL);
+        env.set_stakes(CURRENT, 0);
         let r = env.run(&init_latest_ix(&env.payer, &env.latest));
         assert!(r.program_result.is_ok(), "{:?}", r.program_result);
         env
     }
 
-    fn add_table(&mut self, key: Pubkey, epoch: u64, status: u8) {
+    /// Writes the validator set as the stake account at `key` for `epoch`.
+    fn set_stakes(&mut self, key: Pubkey, epoch: u64) {
         let entries: Vec<(Pubkey, u64)> = self.vals.iter().map(|v| (v.vote, v.stake)).collect();
-        self.accounts
-            .insert(key, table_account(&entries, epoch, status));
+        self.accounts.insert(key, stakes_account(&entries, epoch));
+    }
+
+    /// A zeroed account, as `previous` is after a skipped epoch.
+    fn zero_stakes(&mut self, key: Pubkey) {
+        let mut acc = stakes_account(&[], 0);
+        acc.data = vec![0u8; 4096];
+        self.accounts.insert(key, acc);
     }
 
     fn run(&mut self, ix: &Instruction) -> InstructionResult {
@@ -258,11 +239,16 @@ impl Env {
         r
     }
 
-    /// Opens the quorum for `msg` against the epoch-0 table.
+    /// Opens the quorum for `msg` against `self.table`.
     fn open(&mut self, msg: &[u8; 126]) -> Pubkey {
+        let table = self.table;
+        self.open_with(msg, &table)
+    }
+
+    fn open_with(&mut self, msg: &[u8; 126], table: &Pubkey) -> Pubkey {
         let slot = u64::from_le_bytes(msg[54..62].try_into().unwrap());
         let q = quorum_pda(slot, msg).0;
-        let ix = open_ix(&self.payer, &q, &self.table, msg);
+        let ix = open_ix(&self.payer, &q, table, msg);
         let r = self.ok(&ix);
         println!("open: {} CU", r.compute_units_consumed);
         q
@@ -288,12 +274,23 @@ impl Env {
 
     /// A verify ix where rank `r` signs `msg` with its own key.
     fn verify_ix(&self, q: &Pubkey, msg: &[u8], ranks: &[usize]) -> Instruction {
+        self.verify_ix_with(q, &self.table, msg, ranks)
+    }
+
+    /// [`Self::verify_ix`] passing `table` as the stake account.
+    fn verify_ix_with(
+        &self,
+        q: &Pubkey,
+        table: &Pubkey,
+        msg: &[u8],
+        ranks: &[usize],
+    ) -> Instruction {
         let items: Vec<(u16, [u8; 666])> = ranks
             .iter()
             .map(|&r| (r as u16, self.sign(r, msg)))
             .collect();
         let keys: Vec<Pubkey> = ranks.iter().map(|&r| self.key(r)).collect();
-        verify_ix_raw(q, &self.table, &self.latest, &items, &keys)
+        verify_ix_raw(q, table, &self.latest, &items, &keys)
     }
 
     fn stake_sum(&self, ranks: impl IntoIterator<Item = usize>) -> u64 {
@@ -394,13 +391,14 @@ fn open_rejects_slot_mismatch() {
     assert_err(&r, Error::WrongPda);
 }
 
+/// A zeroed `previous` (an epoch was skipped) has `count == 0`, and its
+/// epoch 0 would otherwise match slot 64.
 #[test]
-fn open_rejects_building_table() {
+fn open_rejects_empty_stakes() {
     let mut env = Env::new(&small_stakes(), 0);
-    let building = Pubkey::new_unique();
-    env.add_table(building, 0, epoch_stakes::STATUS_BUILDING);
+    env.zero_stakes(PREVIOUS);
     let msg = message(64, 1);
-    let ix = open_ix(&env.payer, &quorum_pda(64, &msg).0, &building, &msg);
+    let ix = open_ix(&env.payer, &quorum_pda(64, &msg).0, &PREVIOUS, &msg);
     let r = env.run(&ix);
     assert_err(&r, Error::TableNotFinal);
 }
@@ -408,10 +406,9 @@ fn open_rejects_building_table() {
 #[test]
 fn open_rejects_table_of_other_epoch() {
     let mut env = Env::new(&small_stakes(), 0);
-    let other = Pubkey::new_unique();
-    env.add_table(other, 1, epoch_stakes::STATUS_FINAL);
+    env.set_stakes(PREVIOUS, 1);
     let msg = message(64, 1);
-    let ix = open_ix(&env.payer, &quorum_pda(64, &msg).0, &other, &msg);
+    let ix = open_ix(&env.payer, &quorum_pda(64, &msg).0, &PREVIOUS, &msg);
     let r = env.run(&ix);
     assert_err(&r, Error::WrongEpoch);
 }
@@ -419,13 +416,123 @@ fn open_rejects_table_of_other_epoch() {
 #[test]
 fn open_rejects_table_not_owned_by_epoch_stakes() {
     let mut env = Env::new(&small_stakes(), 0);
+    env.accounts.get_mut(&CURRENT).unwrap().owner = PROGRAM;
+    let msg = message(64, 1);
+    let ix = open_ix(&env.payer, &quorum_pda(64, &msg).0, &CURRENT, &msg);
+    let r = env.run(&ix);
+    assert_err(&r, Error::WrongTable);
+}
+
+/// A well-formed, program-owned stake set at any other address.
+#[test]
+fn open_rejects_stakes_not_at_current_or_previous() {
+    let mut env = Env::new(&small_stakes(), 0);
     let fake = Pubkey::new_unique();
-    env.add_table(fake, 0, epoch_stakes::STATUS_FINAL);
-    env.accounts.get_mut(&fake).unwrap().owner = PROGRAM;
+    env.set_stakes(fake, 0);
     let msg = message(64, 1);
     let ix = open_ix(&env.payer, &quorum_pda(64, &msg).0, &fake, &msg);
     let r = env.run(&ix);
     assert_err(&r, Error::WrongTable);
+}
+
+/// Data shorter than `count` entries.
+#[test]
+fn open_rejects_truncated_stakes() {
+    let mut env = Env::new(&small_stakes(), 0);
+    let acc = env.accounts.get_mut(&CURRENT).unwrap();
+    acc.data.truncate(24 + 40 * 8 - 1);
+    let msg = message(64, 1);
+    let ix = open_ix(&env.payer, &quorum_pda(64, &msg).0, &CURRENT, &msg);
+    let r = env.run(&ix);
+    assert_err(&r, Error::WrongTable);
+}
+
+/// Just after the epoch boundary, the stakes program may not have been
+/// updated yet (`current` still holds the old epoch); once it has, the
+/// previous epoch's set is in `previous`. Both work for open.
+#[test]
+fn open_with_previous_records_it() {
+    let mut env = Env::new(&small_stakes(), 2);
+    env.set_stakes(CURRENT, 1);
+    env.set_stakes(PREVIOUS, 0);
+    let msg = message(64, 1);
+    let q = env.open_with(&msg, &PREVIOUS);
+    let total = env.total();
+    env.quorum(&q, |q| {
+        assert_eq!(q.epoch(), 0);
+        assert_eq!(q.table(), &PREVIOUS.to_bytes());
+        assert_eq!(q.total_stake(), total);
+        assert_eq!(q.bitmap_len(), 8);
+    });
+    assert_err(
+        &env.run(&env.verify_ix_with(&q, &CURRENT, &msg, &[0])),
+        Error::WrongEpoch,
+    );
+    env.ok(&env.verify_ix_with(&q, &PREVIOUS, &msg, &[0, 1]));
+    assert!(env.quorum(&q, |q| q.is_final()));
+    assert_eq!(env.latest(|l| l.slot()), 64);
+}
+
+/// Opened against `current`; the stakes program then rotates the set into
+/// `previous`. Verify follows the set, not the address recorded at open.
+#[test]
+fn verify_with_previous_after_rotation() {
+    let mut env = Env::new(&small_stakes(), 4);
+    let msg = message(64, 1);
+    let q = env.open(&msg);
+    env.ok(&env.verify_ix(&q, &msg, &[2]));
+
+    // Rotation: previous <- current (epoch 0), current <- epoch 1 (a
+    // different set).
+    let old = env.accounts[&CURRENT].clone();
+    env.accounts.insert(PREVIOUS, old);
+    let next: Vec<(Pubkey, u64)> = (0..5).map(|i| (Pubkey::new_unique(), 1000 - i)).collect();
+    env.accounts.insert(CURRENT, stakes_account(&next, 1));
+
+    assert_err(
+        &env.run(&env.verify_ix_with(&q, &CURRENT, &msg, &[0, 1])),
+        Error::WrongEpoch,
+    );
+    env.ok(&env.verify_ix_with(&q, &PREVIOUS, &msg, &[0, 1]));
+    let want = env.stake_sum([0, 1, 2]);
+    env.quorum(&q, |q| {
+        assert!(q.is_final());
+        assert_eq!(q.table(), &CURRENT.to_bytes());
+        assert_eq!(q.signed_stake(), want);
+        assert_eq!(q.signers(), 3);
+    });
+}
+
+#[test]
+fn verify_rejects_bad_stake_accounts() {
+    let mut env = Env::new(&small_stakes(), 1);
+    let msg = message(64, 1);
+    let q = env.open(&msg);
+    let good = env.accounts[&CURRENT].clone();
+    let ix = env.verify_ix_with(&q, &CURRENT, &msg, &[0]);
+
+    // Wrong owner.
+    env.accounts.get_mut(&CURRENT).unwrap().owner = PROGRAM;
+    assert_err(&env.run(&ix), Error::WrongTable);
+
+    // Wrong epoch.
+    env.set_stakes(CURRENT, 1);
+    assert_err(&env.run(&ix), Error::WrongEpoch);
+
+    // Empty (zeroed).
+    env.zero_stakes(CURRENT);
+    assert_err(&env.run(&ix), Error::TableNotFinal);
+
+    // Same epoch, different total stake.
+    let mut acc = good.clone();
+    let total = u64::from_le_bytes(acc.data[8..16].try_into().unwrap());
+    acc.data[8..16].copy_from_slice(&(total + 1).to_le_bytes());
+    env.accounts.insert(CURRENT, acc);
+    assert_err(&env.run(&ix), Error::WrongTable);
+
+    // The original passes.
+    env.accounts.insert(CURRENT, good);
+    env.ok(&ix);
 }
 
 /// The epoch comes from the EpochSchedule sysvar, warmup included.
@@ -434,16 +541,15 @@ fn open_uses_epoch_schedule() {
     let mut env = Env::new(&small_stakes(), 0);
     // Without warmup (Mollusk's default, 432,000 slots per epoch):
     // slot 1,000,000 is in epoch 2.
-    let (t2, t1) = (Pubkey::new_unique(), Pubkey::new_unique());
-    env.add_table(t2, 2, epoch_stakes::STATUS_FINAL);
-    env.add_table(t1, 1, epoch_stakes::STATUS_FINAL);
+    env.set_stakes(CURRENT, 2);
+    env.set_stakes(PREVIOUS, 1);
     let msg = message(1_000_000, 1);
     let q = quorum_pda(1_000_000, &msg).0;
     assert_err(
-        &env.run(&open_ix(&env.payer, &q, &t1, &msg)),
+        &env.run(&open_ix(&env.payer, &q, &PREVIOUS, &msg)),
         Error::WrongEpoch,
     );
-    env.ok(&open_ix(&env.payer, &q, &t2, &msg));
+    env.ok(&open_ix(&env.payer, &q, &CURRENT, &msg));
     assert_eq!(env.quorum(&q, |q| q.epoch()), 2);
 
     // With warmup (mainnet's schedule shape): epoch 0 is slots 0..32,
@@ -452,22 +558,17 @@ fn open_uses_epoch_schedule() {
     es.warmup = true;
     es.first_normal_epoch = 14;
     es.first_normal_slot = 524_256;
-    for (slot, epoch, table) in [
-        (64u64, 1u64, t1),
-        (100, 2, t2),
-        (1_000_000, 15, Pubkey::new_unique()),
-    ] {
-        if epoch == 15 {
-            env.add_table(table, 15, epoch_stakes::STATUS_FINAL);
-        }
+    for (slot, epoch) in [(64u64, 1u64), (100, 2), (1_000_000, 15)] {
+        // `current` holds `epoch`, `previous` a neighbouring one.
+        env.set_stakes(CURRENT, epoch);
+        env.set_stakes(PREVIOUS, epoch + 1);
         let msg = message(slot, 2);
         let q = quorum_pda(slot, &msg).0;
-        let wrong = if epoch == 1 { t2 } else { t1 };
         assert_err(
-            &env.run(&open_ix(&env.payer, &q, &wrong, &msg)),
+            &env.run(&open_ix(&env.payer, &q, &PREVIOUS, &msg)),
             Error::WrongEpoch,
         );
-        env.ok(&open_ix(&env.payer, &q, &table, &msg));
+        env.ok(&open_ix(&env.payer, &q, &CURRENT, &msg));
         assert_eq!(env.quorum(&q, |q| q.epoch()), epoch, "slot {slot}");
     }
 }
@@ -639,9 +740,10 @@ fn rejects_other_table() {
     let mut env = Env::new(&small_stakes(), 1);
     let msg = message(64, 1);
     let q = env.open(&msg);
-    // Same epoch, same entries, but not the table this quorum recorded.
+    // Same epoch, same entries, program-owned, but not `current` or
+    // `previous`.
     let other = Pubkey::new_unique();
-    env.add_table(other, 0, epoch_stakes::STATUS_FINAL);
+    env.set_stakes(other, 0);
     let items = vec![(0u16, env.sign(0, &msg))];
     let ix = verify_ix_raw(&q, &other, &env.latest, &items, &[env.key(0)]);
     assert_err(&env.run(&ix), Error::WrongTable);
