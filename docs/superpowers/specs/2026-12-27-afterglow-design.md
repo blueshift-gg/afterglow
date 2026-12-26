@@ -1,5 +1,14 @@
 # Afterglow (v2) design: program, sidecar, server
 
+> **Amendment, 2026-12-27.** (1) Footer frames are 89 bytes and carry
+> `parent_slot` (`slot ‖ parent_slot ‖ bank_hash ‖ has_cert ‖ cert_slot ‖
+> cert_block_id`), not 72 bytes: ruled during Task 3 so the checkpoint
+> tracker can detect gaps. References to a 72-byte frame below are
+> superseded. (2) RPC and Geyser-stream footer sources are pending a user
+> decision: current Agave JSON-RPC exposes neither a block's bank hash nor its
+> block-final certificate, and no footer stream exists. The plugin socket is
+> the only supported source; `rpc:` fails at startup with that explanation.
+
 ## Intent
 
 Post-quantum finality checkpoints for Solana, proven onchain. Every 64 slots,

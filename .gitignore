@@ -2,3 +2,7 @@ target/
 deploy/*.json
 .superpowers/
 idl/node_modules
+*.falcon
+*.falcon.pub
+*keypair*.json
+.env

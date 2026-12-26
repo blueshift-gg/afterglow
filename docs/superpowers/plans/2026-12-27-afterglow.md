@@ -18,7 +18,7 @@
 - Checkpoint rule: boundary `B = 64w + 63`; checkpoint = the block named by the first block-final certificate recorded in a finalized block with slot >= B.
 - Candidates live 640 slots. Threshold `signed*10_000 >= total*6_000`. Verify batches of 5 (TXv1 ≤ 4096 B).
 - Server: in-memory, best effort; no Postgres/outbox/object store. Never trust the server for correctness (the program checks everything).
-- Default branch `master`; commits end with a blank line and `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`. Devnet upgrade approved; no mainnet deploy. Kill only specific PIDs. Never send the user's email anywhere.
+- Default branch `master`; commit messages carry no attribution trailers. Devnet upgrade approved; no mainnet deploy. Kill only specific PIDs. Never send the user's email anywhere.
 - Push target `blueshift-gg/afterglow` (private), approved by the user; create it with `gh repo create blueshift-gg/afterglow --private`.
 
 ## Review Focus

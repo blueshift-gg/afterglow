@@ -8,8 +8,10 @@ use solana_signer::Signer;
 
 pub const MAX_TX_LEN: usize = 4096;
 
-/// Measured: 5-signature verify peaks near 917k CU.
-pub const VERIFY_CU: u32 = 1_000_000;
+/// Measured: 5-signature verify peaks near 917k CU; the limit leaves ~30%
+/// headroom. The priority fee is a fixed total (not per CU), so a higher
+/// limit costs nothing.
+pub const VERIFY_CU: u32 = 1_200_000;
 /// Measured: register and request_reregister peak near 1.09M CU with an
 /// unexplained spread, so this requests the 1.4M cap (free without a
 /// priority fee).

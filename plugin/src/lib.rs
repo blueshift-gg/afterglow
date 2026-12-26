@@ -24,11 +24,23 @@ compile_error!(
      another with `--no-default-features --features agave-4-4` (or agave-5-0)"
 );
 
-#[cfg(all(feature = "agave-4-4", not(feature = "agave-4-5"), not(feature = "agave-5-0")))]
+#[cfg(all(
+    feature = "agave-4-4",
+    not(feature = "agave-4-5"),
+    not(feature = "agave-5-0")
+))]
 extern crate agp5 as agave_geyser_plugin_interface;
-#[cfg(all(feature = "agave-4-5", not(feature = "agave-4-4"), not(feature = "agave-5-0")))]
+#[cfg(all(
+    feature = "agave-4-5",
+    not(feature = "agave-4-4"),
+    not(feature = "agave-5-0")
+))]
 extern crate agp6 as agave_geyser_plugin_interface;
-#[cfg(all(feature = "agave-5-0", not(feature = "agave-4-4"), not(feature = "agave-4-5")))]
+#[cfg(all(
+    feature = "agave-5-0",
+    not(feature = "agave-4-4"),
+    not(feature = "agave-4-5")
+))]
 extern crate agp8 as agave_geyser_plugin_interface;
 
 /// The `agave-geyser-plugin-interface` version this build links against.
@@ -38,7 +50,11 @@ pub const GEYSER_INTERFACE_VERSION: &str = "5.0.0";
 #[cfg(all(feature = "agave-4-5", not(feature = "agave-4-4")))]
 pub const GEYSER_INTERFACE_VERSION: &str = "6.0.0";
 /// The `agave-geyser-plugin-interface` version this build links against.
-#[cfg(all(feature = "agave-5-0", not(feature = "agave-4-4"), not(feature = "agave-4-5")))]
+#[cfg(all(
+    feature = "agave-5-0",
+    not(feature = "agave-4-4"),
+    not(feature = "agave-4-5")
+))]
 pub const GEYSER_INTERFACE_VERSION: &str = "8.0.0";
 
 /// The Agave release line that interface belongs to.
@@ -48,7 +64,11 @@ pub const AGAVE_RELEASE: &str = "4.4";
 #[cfg(all(feature = "agave-4-5", not(feature = "agave-4-4")))]
 pub const AGAVE_RELEASE: &str = "4.5";
 /// The Agave release line that interface belongs to.
-#[cfg(all(feature = "agave-5-0", not(feature = "agave-4-4"), not(feature = "agave-4-5")))]
+#[cfg(all(
+    feature = "agave-5-0",
+    not(feature = "agave-4-4"),
+    not(feature = "agave-4-5")
+))]
 pub const AGAVE_RELEASE: &str = "5.0";
 
 pub mod config;
@@ -80,6 +100,9 @@ mod tests {
         } else {
             ("6.0.0", "4.5")
         };
-        assert_eq!((super::GEYSER_INTERFACE_VERSION, super::AGAVE_RELEASE), expected);
+        assert_eq!(
+            (super::GEYSER_INTERFACE_VERSION, super::AGAVE_RELEASE),
+            expected
+        );
     }
 }

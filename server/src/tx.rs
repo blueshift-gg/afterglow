@@ -20,8 +20,13 @@ pub struct Payer {
     pub keypair: Keypair,
     /// Total priority fee per transaction, lamports (0: none).
     pub priority_fee: u64,
-    /// Upper bound on waiting for one transaction (its blockhash usually
-    /// expires first, about 150 blocks after it was fetched).
+    /// Upper bound on waiting for one transaction. The default (20 s) fires
+    /// well before the blockhash expires (about 150 blocks, ~60 s), so a
+    /// timed-out transaction may still land afterwards. That is deliberate:
+    /// the finalizer runs one finalization at a time and must not stall for a
+    /// minute on one stuck transaction. A late landing is harmless: the next
+    /// attempt re-reads the quorum account (an `open` that landed is seen, and
+    /// the program skips ranks a late `verify` already counted).
     pub confirm_timeout: Duration,
     /// How often to ask for its status.
     pub confirm_poll: Duration,
@@ -51,7 +56,8 @@ pub enum Sent {
     Ok(Signature),
     /// Landed with an error.
     Failed(Signature),
-    /// Not confirmed before its blockhash expired or `confirm_timeout`.
+    /// Not confirmed before its blockhash expired or `confirm_timeout` (it
+    /// may still land after a timeout; see [`Payer::confirm_timeout`]).
     Unconfirmed(Signature),
 }
 
