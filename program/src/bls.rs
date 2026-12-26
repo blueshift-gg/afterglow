@@ -75,9 +75,13 @@ pub struct SyscallG2Add;
 
 impl G2Add for SyscallG2Add {
     fn add(a: &[u8; 192], b: &[u8; 192]) -> Option<[u8; 192]> {
+        let mut out = [0u8; 192];
+        Self::add_into(a, b, &mut out).then_some(out)
+    }
+
+    fn add_into(a: &[u8; 192], b: &[u8; 192], out: &mut [u8; 192]) -> bool {
         #[cfg(target_os = "solana")]
         {
-            let mut out = [0u8; 192];
             let rc = unsafe {
                 sol_curve_group_op(
                     BLS12_381_G2_BE,
@@ -87,11 +91,11 @@ impl G2Add for SyscallG2Add {
                     out.as_mut_ptr(),
                 )
             };
-            (rc == 0).then_some(out)
+            rc == 0
         }
         #[cfg(not(target_os = "solana"))]
         {
-            let _ = (a, b);
+            let _ = (a, b, out);
             unimplemented!("sol_curve_group_op is only available on-chain")
         }
     }
