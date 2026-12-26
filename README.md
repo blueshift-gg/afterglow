@@ -231,8 +231,12 @@ afterglow-sidecar run --config /etc/afterglow/sidecar.toml
 ```
 
 The server only registers votes in the current epoch's stake set (404
-`NotStaked` otherwise) and at most one registration or key action per vote
-per epoch (429 `EpochLimit`).
+`NotStaked` otherwise). Per vote per epoch it submits at most one
+BLS-authorized transaction (`register`, `request_reregister`, and the
+`finish_reregister` that completes one) and one Falcon-signed key action
+(429 `EpochLimit`), so registering and then disabling BLS recovery in the
+same epoch works, and nothing the BLS key signs can use up the Falcon key's
+allowance.
 
 Key commands, all signed by the current Falcon key and submitted through the
 server (they read the `FalconKey` counter over `--rpc` and refuse to sign if
@@ -332,7 +336,7 @@ Endpoints (errors are `{"code": "<Code>", "message": "..."}`):
 | Endpoint | Answers |
 |---|---|
 | `POST /v1/attestations` `{vote, slot, message, signature}` (hex) | 202 `{signed_stake, total_stake}` stored; 409 already stored; 400 malformed or slot mismatch; 422 wrong cluster, more than 640 slots from the tip, not newer than `Latest`, bad signature, or a third candidate in one window; 404 vote not in the epoch's stake set or not registered; 503 no stake set for the epoch yet, RPC down or key changed mid-check (retry); 429 rate limited |
-| `POST /v1/registrations` (`SignedRegistration`, from `register --out`) | 202 `{signature, confirmed}`; 400 malformed; 404 not in the current stake set; 409 already registered; 422 the program would reject it (bad signature or hints, bad key, no BLS key) or did; 429 rate limited or already one this epoch; 503 RPC down, no stake set, or no payer |
+| `POST /v1/registrations` (`SignedRegistration`, from `register --out`) | 202 `{signature, confirmed}`; 400 malformed; 404 not in the current stake set; 409 already registered; 422 the program would reject it (bad signature or hints, bad key, no BLS key) or did; 429 rate limited or already one with this authorization this epoch; 503 RPC down, no stake set, or no payer |
 | `POST /v1/key-actions` `{vote, action}` (rotate, set/clear BLS recovery, request/cancel/finish re-registration) | as registrations; 404 also for an unregistered vote; 422 also for recovery disabled, nothing pending, wrong pending key, or too early |
 | `GET /v1/latest` | 200 `{slot, quorum, message_hash}` (the onchain `Latest`; slot 0 before the first quorum); 404 `Latest` not initialized; 503 RPC down |
 | `GET /v1/checkpoints/{slot}` | 200 `{slot, message_hash, signed_stake, total_stake, state}` (`pending`, `finalizing`, `finalized`, `expired`); 404 no candidate |
@@ -340,6 +344,7 @@ Endpoints (errors are `{"code": "<Code>", "message": "..."}`):
 
 Metrics (`afterglow_server_*`): `attestations_accepted_total`,
 `attestations_rejected_total{code}`, `falcon_key_refetches_total`,
+`equivocations_total` (a vote signed two messages for one slot),
 `finalized_total`, `finalize_giveups_total`, `tx_failures_total`,
 `epochs_without_stake_set_total`, `candidates`, `finalize_latency_slots`
 (tip minus checkpoint slot when it finalized), `payer_balance_lamports`.

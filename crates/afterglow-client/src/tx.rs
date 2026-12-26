@@ -12,9 +12,9 @@ pub const MAX_TX_LEN: usize = 4096;
 /// headroom. The priority fee is a fixed total (not per CU), so a higher
 /// limit costs nothing.
 pub const VERIFY_CU: u32 = 1_200_000;
-/// Measured: register and request_reregister peak near 1.09M CU with an
-/// unexplained spread, so this requests the 1.4M cap (free without a
-/// priority fee).
+/// Measured: register and request_reregister cost 275k-302k CU now (see the
+/// README's live runs). The limit dates from the earlier 1.09M CU check and
+/// is free without a priority fee; lower it with the next measured run.
 pub const REGISTER_CU: u32 = 1_400_000;
 /// Measured: rotate costs about 231k CU.
 pub const ROTATE_CU: u32 = 300_000;
@@ -23,7 +23,7 @@ pub const ROTATE_CU: u32 = 300_000;
 pub const LIGHT_CU: u32 = 300_000;
 
 /// Loaded-accounts-data limit for every afterglow transaction. The program's
-/// own ProgramData account (about 195 KB) counts against it, on top of the
+/// own ProgramData account (about 292 KB) counts against it, on top of the
 /// quorum, stake account (about 30 KB for 690 validators), latest and 5
 /// keys; 128 KiB
 /// failed live with `MaxLoadedAccountsDataSizeExceeded`.

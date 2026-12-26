@@ -217,6 +217,10 @@ async fn check_and_store(
     }
     let ks = g.vote_windows.entry((vote, window)).or_default();
     if !ks.contains(&key) {
+        if ks.iter().any(|k| k.0 == slot) {
+            state.metrics.equivocations.fetch_add(1, Relaxed);
+            tracing::error!(%vote, slot, "equivocation: two messages signed for one slot");
+        }
         ks.push(key);
     }
     let c = g.candidates.entry(key).or_insert_with(|| Candidate {

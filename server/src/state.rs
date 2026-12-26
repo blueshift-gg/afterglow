@@ -103,8 +103,19 @@ pub struct Inner {
     pub finalize_failures: HashMap<CandidateKey, Failures>,
     /// When `init_latest` may next be tried (it is missing).
     pub init_latest_after: Option<Instant>,
-    /// Paid submissions: vote → the epoch of its latest one.
-    pub paid: HashMap<Pubkey, u64>,
+    /// Paid submissions: (vote, who authorized it) → the epoch of the latest.
+    pub paid: HashMap<(Pubkey, Auth), u64>,
+}
+
+/// Who authorized a paid submission. Each has its own allowance, so nothing
+/// the BLS key signs (or anyone can send) uses up the Falcon key's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Auth {
+    /// `register`, `request_reregister`, and the permissionless
+    /// `finish_reregister` that completes one.
+    Bls,
+    /// `rotate`, `cancel_reregister`, `set_bls_recovery`.
+    Falcon,
 }
 
 /// A quorum account this server opened.

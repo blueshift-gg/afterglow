@@ -44,10 +44,9 @@ pub fn bls_valid(
     sig: &[u8; BLS_SIG_LEN],
     hints: &[u8; HINTS_LEN],
 ) -> bool {
-    if afterglow_bls::compute::compute_hints(msg, BLS_DST).to_bytes() != *hints {
-        return false;
-    }
+    // The signature first: computing the hints is the slow part.
     VoteBlsKey(PubkeyCompressed(*pk))
         .verify_signature(&SignatureCompressed(*sig), msg)
         .is_ok()
+        && afterglow_bls::compute::compute_hints(msg, BLS_DST).to_bytes() == *hints
 }

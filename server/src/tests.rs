@@ -21,7 +21,7 @@ use crate::chain::LatestInfo;
 use crate::fake::{stake_set_data, FakeChain};
 use crate::http::{router, App};
 use crate::ingest::{accept, Accepted, Reject};
-use crate::state::{KeyEntry, State, StateConfig, MAX_AGE};
+use crate::state::{Auth, KeyEntry, State, StateConfig, MAX_AGE};
 
 const GENESIS: [u8; 32] = [7; 32];
 const SLOTS_PER_EPOCH: u64 = 10_000;
@@ -598,6 +598,11 @@ async fn third_candidate_per_vote_per_window_rejected() {
         e.accept(post(v, w + 5, 3)).await,
         Err(Reject::TooManyCandidates)
     );
+    // Two messages for one slot are stored, and counted as equivocation.
+    assert_eq!(e.state.metrics.equivocations.load(Relaxed), 0);
+    e.accept(post(v, w - 64, 1)).await.unwrap();
+    e.accept(post(v, w - 64, 2)).await.unwrap();
+    assert_eq!(e.state.metrics.equivocations.load(Relaxed), 1);
     // Same slot, different message is a third candidate too.
     assert_eq!(
         e.accept(post(v, w, 4)).await,
@@ -1479,7 +1484,8 @@ async fn registration_endpoint_rejects_unstaked_and_second_per_epoch() {
         Some(crate::chain::TxStatus::Ok)
     );
 
-    // One registration or key action per vote per epoch.
+    // One BLS-authorized and one Falcon-signed submission per vote per
+    // epoch: registering does not use up the Falcon key's allowance.
     let (new_pk, new_sk) = falcon_pubkey();
     let rotate = |sk: &SecretKey, counter| KeyActionPost {
         vote: vote.to_string(),
@@ -1489,19 +1495,18 @@ async fn registration_endpoint_rejects_unstaked_and_second_per_epoch() {
         },
     };
     let ka = "/v1/key-actions";
+    let (s, body) = call(&r, paid_req(ka, &rotate(&sk, 1))).await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{body}");
     expect(
         &r,
-        paid_req(ka, &rotate(&sk, 1)),
+        paid_req(ka, &rotate(&new_sk, 2)),
         StatusCode::TOO_MANY_REQUESTS,
         "EpochLimit",
     )
     .await;
-    move_to_epoch(&app, &vals, 1);
-    let (s, body) = call(&r, paid_req(ka, &rotate(&sk, 1))).await;
-    assert_eq!(s, StatusCode::ACCEPTED, "{body}");
     // That spent the second global token: the next valid one is refused,
     // and keeps its allowance.
-    move_to_epoch(&app, &vals, 2);
+    move_to_epoch(&app, &vals, 1);
     expect(
         &r,
         paid_req(ka, &rotate(&new_sk, 2)),
@@ -1509,12 +1514,13 @@ async fn registration_endpoint_rejects_unstaked_and_second_per_epoch() {
         "RateLimited",
     )
     .await;
-    assert!(!app.state.lock().paid.contains_key(&vote));
+    let paid = app.state.lock().paid.clone();
+    assert!(!paid.contains_key(&(vote, Auth::Falcon)), "{paid:?}");
 }
 
 #[tokio::test]
 async fn key_action_endpoint_checks_signatures_and_releases_failed_allowance() {
-    let e = Env::new(&[3, 1, 1]);
+    let e = Env::new(&[3, 1, 1, 1]);
     e.chain.with(|c| c.falcon_keys.remove(&e.vals[2].vote));
     let (r, app, vals) = paid_app(e, Some(payer()));
     let path = "/v1/key-actions";
@@ -1582,6 +1588,33 @@ async fn key_action_endpoint_checks_signatures_and_releases_failed_allowance() {
     app.chain.with(|c| c.fail_tags.clear());
     let (s, body) = call(&r, paid_req(path, &recovery)).await;
     assert_eq!(s, StatusCode::ACCEPTED, "{body}");
+
+    // Nor does one that is never confirmed: the retry goes through.
+    let recovery = KeyActionPost {
+        vote: vals[3].vote.to_string(),
+        action: KeyAction::SetBlsRecovery {
+            enabled: false,
+            signature: hex::encode(sign_recovery(&vals[3].sk, &vals[3].vote, false, 0)),
+        },
+    };
+    app.chain.with(|c| {
+        c.drop_sends = usize::MAX;
+        c.blocks_per_call = 1;
+        c.blockhash_valid_for = 3;
+    });
+    let (s, body) = call(&r, paid_req(path, &recovery)).await;
+    assert_eq!(
+        (s, &body["confirmed"]),
+        (StatusCode::ACCEPTED, &false.into()),
+        "{body}"
+    );
+    app.chain.with(|c| c.drop_sends = 0);
+    let (s, body) = call(&r, paid_req(path, &recovery)).await;
+    assert_eq!(
+        (s, &body["confirmed"]),
+        (StatusCode::ACCEPTED, &true.into()),
+        "{body}"
+    );
 
     // Malformed fields.
     let mut short = rotate(&vals[1], &vals[1].sk, 0);
