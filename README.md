@@ -155,3 +155,75 @@ the remaining `ceil(bitmapLen / 8)` bytes.
 cd program && cargo build-sbf --arch v3
 cargo test --workspace
 ```
+
+## Live runs
+
+`client/examples/e2e.rs` runs the program on real clusters, every program
+call in a TXv1 transaction (`tx::build_v1`, sent raw with `sendTransaction`).
+
+```
+# Local quorum (solana-cli 4.4.1 test validator, all features active at genesis)
+solana-test-validator --slots-per-epoch 64 --ledger <ledger> --rpc-port 18899 \
+  --bpf-program 66KR3f9vBBs1DRG18E6V7pG7zqyN8ZoKJagQasWWrQp5 ../epoch-stakes/target/deploy/epoch_stakes_program.so \
+  --bpf-program 9N2YhE1G6m2ZVUj7VTeG1NTEsnQZdgq1zp2pa72xggRc target/deploy/pq_quorum_program.so
+cargo run --release -p pq-quorum-client --example e2e -- local \
+  --rpc http://127.0.0.1:18899 --ledger <ledger> --dir <scratch>
+
+# Devnet registration (program deployed with deploy/pq_quorum-keypair.json)
+cargo run --release -p pq-quorum-client --example e2e -- devnet --dir <scratch>
+```
+
+`local` creates 4 vote accounts with vote program `InitializeAccountV2`
+(BLS key `derive_from_signer(voter, b"alpenglow")` plus proof of possession
+over `"ALPENGLOW" ‖ vote`), delegates 75,000 SOL to each, registers them and
+the test validator's own vote account (its BLS key is derived the same way
+from its vote keypair), builds the epoch's table with
+`epoch-stakes crank`, opens a quorum on an Afterglow message for a block in
+that epoch and cranks it as signatures arrive in two waves. The new vote
+accounts hold 23% of stake: they do not vote, and non-voting stake above 1/3
+would stop a single-node cluster from confirming (the epoch-stakes CLI and
+blockhashes use `confirmed`). The bootstrap validator holds the other 77%.
+
+Results, 2026-12-26 (sizes are wire bytes; CU from `getTransaction`):
+
+**Local** (fresh ledger, one pass, 91 s). Feature checks: TXv1, SIMD-0387,
+Vote State v4, BLS12-381 syscalls and SIMD-0464 all active at genesis.
+
+| Transaction | Size (B) | CU | Signature |
+|---|---|---|---|
+| create vote (InitializeAccountV2, 3 signers) | 716 | 36,750 | `kvBcKELTMgjqZLvMNsX36amM21ymvvVkHLrrUR6Ao1Vt4QKrr16kZcaiWPbx3FyGykvSMdVRMMnNe8XmRuqkmGv` |
+| stake 75,000 SOL (create + delegate) | 528 | 19,502 | `5U5DKvU2hgTmnWLcvS431Q1DshVV8wk8pLLvMF1kL8YXM5gAkWREqFNMCuYdMakJPBb8ZfmLs9P8zuhj4r7M36Yz` |
+| register val0 | 1,852 | 1,052,115 | `2gQJA4FiCxWQyeTm76HUdQPPrETkveFRvszQAcaEyMipAHDypK9z5ESdi3B76EuCisx2DvKSkjTC6ccCMmgeH6En` |
+| register val1 | 1,852 | 1,046,655 | `3gR3VwBHgRraisYKEJZDRpmEYfTNKsKNcTEU7WXZr9Z1DHNmtXKhx3m52xFT5AQpRjwDWR64Gi3pv21xZottSU4M` |
+| register val2 | 1,852 | 1,090,321 | `4LuJ2DLG6yf36m9zM9zNZTVfmkfWBxEKoNsGWigcd9TCQ4M4UBGPbhfXHx3guNEdTYAAsWmHoS2Afj6hBoYWeYN` |
+| register val3 | 1,852 | 1,047,026 | `3jTKenrgLvaZM9euAcXLNBWvTk54FcCwG4Z2gPZZpUPcMeiE3Q6CWrS1BrqHdD2NDGiDmcxoq7YpTKjbUoeXhXj9` |
+| register bootstrap | 1,852 | 1,004,477 | `2tXSPZKKJacwHTN1Tj8JqmFYJEMox8whBSQFq6vchANCUtn73GxcD95btSjP5UvudkxvkZycdVEGc7Ddyvnps3Rj` |
+| init_latest | 250 | 4,504 | `3wLzUoM2vo1GUHRjfuwXuphEE7kC6ooBKNsBT71hKMNoMPszGPy4VUw4deisxstt6zaWKSdN7KS4hx8Z6RBK6xox` |
+| open | 409 | 3,503 | `2Ku32FALzAih4sAAj1FwHXwd6tL2SeeoL1EnXL7HVXBqt1SnbFjfr3XxoD7iRsjKS3EqqwDSkF7UBL3JxTP2mxox` |
+| verify, 4 signatures (ranks 1-4) | 3,086 | 714,637 | `36YPuramUm1poWM6JKf9PFc7QpvN2csajk8ZQbsfLfb4Dfoj9tpE8Fv4HNmR4RE4e33X9UW2VJ9hWjPWbxmgTzQL` |
+| verify, 1 signature (rank 0) | 983 | 185,452 | `5jB5ZSqqW5Z6TA2nCv3b7bJ8HusaEk3UFJvhuRen7LXFZ5bzAJ1fvisCPVATzQj52cboasgz6PEzEQktSdKJLF6i` |
+
+(The other three create-vote and stake transactions had the same size and CU.)
+Table `4zYDr6MhKwcm7jNRnyEy6tg547AUxDhxbfvPgsmhkyUM` (epoch 5): 5 entries,
+1,300,077 SOL. After the first verify: 4 signers, 23.08%, not final. After
+the second: 5 signers, 100%, final; `Latest` (`HoBjqKSfv72Zo2rrcYcLMq4TVyFsffDuYgoJ5rPk9ChC`)
+points at quorum `FEPFY5WG5X2EZkaPeixmUmVhRMPVvWBm7B9ARVJDgryd` (slot 320).
+`idl/check.mjs --url` passes on the quorum, `Latest` and a `FalconKey`.
+
+**Devnet.** SIMD-0464 (`InitializeAccountV2`) is not active on devnet, so the
+vote account is created with `InitializeAccount` + `Authorize(VoterWithBLS)`
+(SIMD-0387) in one transaction; the BLS key is stored immediately.
+
+| Item | Value |
+|---|---|
+| Program | `9N2YhE1G6m2ZVUj7VTeG1NTEsnQZdgq1zp2pa72xggRc` (ProgramData `5q5ayoDbVgVV32rDjxGY1VGfDGLQbwMCRhyDDoqThmgT`), deploy `3tzx4nj64yV4NQRMYqDmNZtX6d7gF4Mgr7CQL8er3TmTFmBMCT1p9G9ER1KM4ZH7Nw2Lr79JUgvYkwiVSdK4Dofa` |
+| Vote account | `AGUHkUT8cSnRfvF63K3krbuovmhL5kE5fXLHbW9hwQFg` (voter `JCp2fmoE7zDE375Fb3st5ujw24yEy9wfBy6anK8ihE7b`) |
+| create vote | 920 B, 38,850 CU, `429RD1PQtfF8hF3GFrgS4Ta2SNHKTRnNvkYYCSqkg3braPbN7zJeZHati1Zkj7aTkdR6W8JKnnxY8U3FhporHiUK` |
+| register | 1,852 B, 1,005,358 CU, `3N4ewoXzif8jdWq9j1KUQ9a8G86ozFqMPDcLQi3TgR4gmiRGcLxnN2b8S3U3KeeDLJHiaFghv42bpHVjpTexxeS2` |
+| FalconKey | `oRhUD6gMz4TVom5CwybqZZhzsDZoQyMzn7LXBFsxvec`: vote, counter 1, bls_recovery 1, no pending, prepared key match |
+| IDL (program-metadata, seed `idl`) | `78Tuk2EAFznjeenML6iRE9TdHKaSBXk6zVFxmQMw4xZy`; `check.mjs --url` passes on the FalconKey |
+| Cost | deploy 0.504 SOL (ProgramData rent 0.502), vote account + FalconKey 0.013, IDL 0.011 |
+
+Loaded-accounts-data limit: the program's ProgramData (195 KB) counts against
+it, so `tx::DEFAULT_LOADED_DATA_LIMIT` is 512 KiB; 128 KiB failed live with
+`MaxLoadedAccountsDataSizeExceeded`.

@@ -18,8 +18,11 @@ pub const ROTATE_CU: u32 = 300_000;
 /// the Falcon-verifying ones too.
 pub const LIGHT_CU: u32 = 300_000;
 
-/// Loaded-accounts-data limit for verify: quorum, table, latest and 5 keys.
-pub const DEFAULT_LOADED_DATA_LIMIT: u32 = 128 * 1024;
+/// Loaded-accounts-data limit for every pq-quorum transaction. The program's
+/// own ProgramData account (about 195 KB) counts against it, on top of the
+/// quorum, table (28 KB for 690 validators), latest and 5 keys; 128 KiB
+/// failed live with `MaxLoadedAccountsDataSizeExceeded`.
+pub const DEFAULT_LOADED_DATA_LIMIT: u32 = 512 * 1024;
 
 /// Compiles `ixs` into a v1 message paid and signed by `payer`, with the
 /// compute-unit and loaded-accounts-data-size limits set, and returns the
