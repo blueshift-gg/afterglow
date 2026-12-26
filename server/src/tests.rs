@@ -359,7 +359,56 @@ fn key_entry(prepared: [u8; PREPARED_LEN], counter: u64) -> KeyEntry {
         prepared,
         counter,
         refresh_at: std::time::Instant::now() + Duration::from_secs(3600),
+        generation: 0,
     }
+}
+
+#[tokio::test]
+async fn same_counter_new_bytes_between_verify_and_store_is_refused() {
+    let e = Env::new(&[3, 1]);
+    let v = &e.vals[0];
+    e.accept(post(v, TIP - 64, 1)).await.unwrap(); // caches key A (counter 0)
+    // finish_reregister installs key C without bumping the counter.
+    let c = val();
+    let (vote, c_prepared) = (v.vote, c.prepared);
+    e.state.set_before_store(Box::new(move |st: &State| {
+        st.apply_fetched(&vote, Some(key_entry(c_prepared, 0)));
+    }));
+    assert_eq!(e.accept(post(v, TIP, 1)).await, Err(Reject::KeyChanged));
+    assert!(!e
+        .state
+        .lock()
+        .candidates
+        .contains_key(&(TIP, r_key(&attestation(TIP, 1)))));
+    e.chain
+        .with(|ch| ch.falcon_keys.insert(vote, (c_prepared, 0)));
+    let r = e
+        .accept(post_with(v, &attestation(TIP, 1), &GENESIS, &c.sk))
+        .await
+        .unwrap();
+    assert_eq!((r.duplicate, r.signed_stake), (false, 3));
+}
+
+#[tokio::test]
+async fn ignored_stale_fetch_pushes_back_the_refresh() {
+    let e = Env::new(&[1]);
+    let v = &e.vals[0];
+    let past = std::time::Instant::now() - Duration::from_secs(1);
+    e.state.lock().set_cached_key_raw(
+        v.vote,
+        KeyEntry {
+            refresh_at: past,
+            ..key_entry(v.prepared, 2)
+        },
+    );
+    // A lagging node answers with counter 1: ignored, but not asked again
+    // on every post.
+    let got = e
+        .state
+        .apply_fetched(&v.vote, Some(key_entry(val().prepared, 1)));
+    assert_eq!(got.map(|k| (k.prepared, k.counter)), Some((v.prepared, 2)));
+    let cached = e.state.cached_falcon_key(&v.vote).unwrap();
+    assert!(cached.refresh_at > std::time::Instant::now());
 }
 
 #[tokio::test]

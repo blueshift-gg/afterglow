@@ -189,8 +189,8 @@ async fn check_and_store(
 
     // 5. The signature. A cached key that fails is refetched once in case
     // the key was just rotated; an RPC failure there is retryable (503).
-    let counter = if signature_valid(&key_entry.prepared, &message, &sig) {
-        key_entry.counter
+    let key_used = if signature_valid(&key_entry.prepared, &message, &sig) {
+        key_entry
     } else if fresh {
         return Err(Reject::BadSignature);
     } else {
@@ -201,14 +201,15 @@ async fn check_and_store(
         if k.prepared == key_entry.prepared || !signature_valid(&k.prepared, &message, &sig) {
             return Err(Reject::BadSignature);
         }
-        k.counter
+        k
     };
 
     // 6. Store (re-checking under the lock: another post may have raced us,
-    // or the key may have changed since we verified).
+    // or the key may have changed since we verified: a new generation, even
+    // with the same counter, means it may no longer be the onchain key).
     state.run_before_store();
     let mut g = state.lock();
-    if g.cached_counter(&vote) != Some(counter) {
+    if g.cached_generation(&vote) != Some(key_used.generation) {
         return Err(Reject::KeyChanged);
     }
     if let Some(done) = g.admit(&key, rank, vote, window) {
@@ -235,7 +236,8 @@ async fn check_and_store(
         Signer {
             vote,
             signature: sig,
-            counter,
+            counter: key_used.counter,
+            generation: key_used.generation,
             stake,
         },
     );
@@ -293,10 +295,10 @@ impl Inner {
         window: u64,
     ) -> Option<Result<Accepted, Reject>> {
         if let Some(c) = self.candidates.get(key) {
-            let current = self.cached_counter(&vote);
+            let current = self.cached_generation(&vote);
             if c.signers
                 .get(&rank)
-                .is_some_and(|s| Some(s.counter) == current)
+                .is_some_and(|s| Some(s.generation) == current)
             {
                 return Some(Ok(Accepted {
                     duplicate: true,

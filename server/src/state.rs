@@ -51,6 +51,9 @@ pub struct Signer {
     pub signature: [u8; FALCON_SIG_LEN],
     /// The FalconKey counter of the key it verified under.
     pub counter: u64,
+    /// The cache generation of the key it verified under (see
+    /// [`KeyEntry::generation`]); the signer is valid while it is current.
+    pub generation: u64,
     pub stake: u64,
 }
 
@@ -62,6 +65,11 @@ pub struct KeyEntry {
     /// When to refetch it: `falcon_key_ttl` after a fetch, or
     /// `refetch_backoff` after a failed one.
     pub refresh_at: Instant,
+    /// Assigned by the cache: a fresh value on every change of `vote`'s key
+    /// (new counter, new bytes, or removal then re-adding), so it tells
+    /// keys apart even when `finish_reregister` keeps the counter. Ignored
+    /// on input to [`State::apply_fetched`].
+    pub generation: u64,
 }
 
 impl KeyEntry {
@@ -85,6 +93,8 @@ pub struct Inner {
     /// (vote, window) → the candidates it has signed in that window.
     pub vote_windows: HashMap<(Pubkey, u64), Vec<CandidateKey>>,
     falcon_keys: HashMap<Pubkey, KeyEntry>,
+    /// Last generation handed out (global, so never reused for any vote).
+    last_generation: u64,
     stake_sets: BTreeMap<u64, Arc<OwnedStakeSet>>,
     /// Epochs whose stake set was absent, and when we last looked.
     missing_stake_sets: HashMap<u64, Instant>,
@@ -243,6 +253,7 @@ impl State {
                 prepared,
                 counter,
                 refresh_at: Instant::now() + self.cfg.falcon_key_ttl,
+                generation: 0,
             });
         Ok(self.apply_fetched(vote, fetched))
     }
@@ -250,34 +261,45 @@ impl State {
     /// Records a fetched FalconKey and returns the effective cached one. A
     /// key with a lower counter than the cached one is a stale answer
     /// (counters only go up) and is ignored; a higher counter or the same
-    /// counter with other bytes is a change.
+    /// counter with other bytes is a change: it gets a new generation and
+    /// drops the signatures stored under the old one.
     pub fn apply_fetched(&self, vote: &Pubkey, fetched: Option<KeyEntry>) -> Option<KeyEntry> {
         let mut g = self.lock();
         let old = g.falcon_keys.get(vote).copied();
         if let (Some(o), Some(n)) = (old, fetched) {
             if n.counter < o.counter {
-                return Some(o);
+                // Don't let a lagging node's answers spend the refetch
+                // budget on every post: wait a TTL as after a good fetch.
+                let k = g.falcon_keys.get_mut(vote).expect("cached");
+                k.refresh_at = Instant::now() + self.cfg.falcon_key_ttl;
+                return Some(*k);
             }
         }
-        match fetched {
-            Some(k) => g.falcon_keys.insert(*vote, k),
-            None => g.falcon_keys.remove(vote),
+        let fetched = match (old, fetched) {
+            (_, None) => {
+                if old.is_some() {
+                    g.falcon_keys.remove(vote);
+                    g.drop_signers(vote, None);
+                }
+                return None;
+            }
+            (Some(o), Some(n)) if o.same_key(&n) => KeyEntry {
+                generation: o.generation,
+                ..n
+            },
+            (_, Some(n)) => {
+                g.last_generation += 1;
+                KeyEntry {
+                    generation: g.last_generation,
+                    ..n
+                }
+            }
         };
-        let changed = match (old, fetched) {
-            (Some(o), Some(n)) => !o.same_key(&n),
-            (Some(_), None) => true,
-            _ => false,
-        };
-        if changed {
-            // Signatures under the new counter survive, unless the counter is
-            // the same and only the bytes changed: then none can be trusted.
-            let keep = match (old, fetched) {
-                (Some(o), Some(n)) if o.counter != n.counter => Some(n.counter),
-                _ => None,
-            };
-            g.drop_signers(vote, keep);
+        g.falcon_keys.insert(*vote, fetched);
+        if old.is_some_and(|o| o.generation != fetched.generation) {
+            g.drop_signers(vote, Some(fetched.generation));
         }
-        fetched
+        Some(fetched)
     }
 
     /// After a failed refetch: keep using the cached key, and don't try
@@ -326,14 +348,17 @@ impl State {
 }
 
 impl Inner {
-    /// The counter of `vote`'s cached key.
-    pub fn cached_counter(&self, vote: &Pubkey) -> Option<u64> {
-        self.falcon_keys.get(vote).map(|k| k.counter)
+    /// The generation of `vote`'s cached key.
+    pub fn cached_generation(&self, vote: &Pubkey) -> Option<u64> {
+        self.falcon_keys.get(vote).map(|k| k.generation)
     }
 
+    /// Caches `k` for `vote` as a new generation, without dropping signers.
     #[cfg(test)]
     pub fn set_cached_key_raw(&mut self, vote: Pubkey, k: KeyEntry) {
-        self.falcon_keys.insert(vote, k);
+        self.last_generation += 1;
+        let generation = self.last_generation;
+        self.falcon_keys.insert(vote, KeyEntry { generation, ..k });
     }
 
     /// Drops candidates (and per-vote window counts) older than `MAX_AGE`.
@@ -344,14 +369,14 @@ impl Inner {
             .retain(|(_, window), _| (window + 1) * WINDOW > oldest);
     }
 
-    /// Removes `vote`'s stored signatures not made under key `counter`
+    /// Removes `vote`'s stored signatures not made under key `generation`
     /// (all of them if `None`), with their stake and window allowance.
-    fn drop_signers(&mut self, vote: &Pubkey, counter: Option<u64>) {
+    fn drop_signers(&mut self, vote: &Pubkey, generation: Option<u64>) {
         for (key, c) in self.candidates.iter_mut() {
             let before = c.signers.len();
             let mut removed = 0u64;
             c.signers.retain(|_, s| {
-                let stale = s.vote == *vote && Some(s.counter) != counter;
+                let stale = s.vote == *vote && Some(s.generation) != generation;
                 if stale {
                     removed += s.stake;
                 }
