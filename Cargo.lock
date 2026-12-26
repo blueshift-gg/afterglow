@@ -108,6 +108,7 @@ name = "afterglow-server"
 version = "0.1.0"
 dependencies = [
  "afterglow",
+ "afterglow-bls",
  "afterglow-client",
  "afterglow-core",
  "anyhow",
@@ -123,6 +124,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "solana-bls-signatures",
  "solana-epoch-schedule",
  "solana-falcon512",
  "solana-hash",

@@ -96,10 +96,44 @@ pub struct Inner {
     /// Epochs whose stake set was absent, and when we last looked.
     missing_stake_sets: HashMap<u64, Instant>,
     tip: Option<Tip>,
-    /// Quorum accounts this server opened → their slot, until closed.
-    pub opened: BTreeMap<Pubkey, u64>,
+    /// Quorum accounts this server opened, until closed.
+    pub opened: BTreeMap<Pubkey, Opened>,
+    /// Candidates whose finalization failed, and when to try again.
+    pub finalize_failures: HashMap<CandidateKey, Failures>,
+    /// When `init_latest` may next be tried (it is missing).
+    pub init_latest_after: Option<Instant>,
     /// Paid submissions: vote → the epoch of its latest one.
     pub paid: HashMap<Pubkey, u64>,
+}
+
+/// A quorum account this server opened.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Opened {
+    pub slot: u64,
+    /// Consecutive failed closes, and when to try again.
+    pub failures: Failures,
+}
+
+impl Opened {
+    pub fn new(slot: u64) -> Self {
+        Self {
+            slot,
+            failures: Failures::default(),
+        }
+    }
+}
+
+/// Consecutive failures of something retried with exponential back-off.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Failures {
+    pub count: u32,
+    pub retry_at: Option<Instant>,
+}
+
+impl Failures {
+    pub fn ready(&self, now: Instant) -> bool {
+        self.retry_at.is_none_or(|t| now >= t)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -124,6 +158,11 @@ pub struct StateConfig {
     pub paid_ip_rate: (u32, u32),
     /// Paid submissions in total (bounds fees spent on failing ones).
     pub paid_rate: (u32, u32),
+    /// Back-off after a failed finalization or close: first delay, cap.
+    pub retry_backoff: (Duration, Duration),
+    /// A candidate is given up after this many consecutive failed
+    /// finalization attempts.
+    pub finalize_max_failures: u32,
 }
 
 impl Default for StateConfig {
@@ -138,6 +177,8 @@ impl Default for StateConfig {
             ip_rate: (50, 200),
             paid_ip_rate: (1, 5),
             paid_rate: (1, 10),
+            retry_backoff: (Duration::from_secs(2), Duration::from_secs(60)),
+            finalize_max_failures: 5,
         }
     }
 }
@@ -181,6 +222,22 @@ impl State {
 
     pub fn lock(&self) -> MutexGuard<'_, Inner> {
         self.inner.lock().unwrap()
+    }
+
+    pub fn cfg(&self) -> &StateConfig {
+        &self.cfg
+    }
+
+    /// Records one more failure: the next try waits `start · 2^(count-1)`,
+    /// at most `cap`.
+    pub fn record_failure(&self, f: &mut Failures, now: Instant) {
+        f.count = f.count.saturating_add(1);
+        let (start, cap) = self.cfg.retry_backoff;
+        let delay = start
+            .checked_mul(1u32 << (f.count - 1).min(16))
+            .unwrap_or(cap)
+            .min(cap);
+        f.retry_at = Some(now + delay);
     }
 
     /// Current slot and `Latest`, refetched when older than `tip_ttl`. A
@@ -381,6 +438,9 @@ impl Inner {
     pub fn purge(&mut self, current_slot: u64) {
         let oldest = current_slot.saturating_sub(MAX_AGE);
         self.candidates = self.candidates.split_off(&(oldest, [0; 32]));
+        let candidates = &self.candidates;
+        self.finalize_failures
+            .retain(|k, _| candidates.contains_key(k));
         self.vote_windows
             .retain(|(_, window), _| (window + 1) * WINDOW > oldest);
     }

@@ -6,6 +6,8 @@
 
 mod chain;
 mod config;
+#[cfg(test)]
+mod fake;
 mod finalizer;
 mod http;
 mod ingest;
@@ -16,6 +18,8 @@ mod state;
 mod submit;
 #[cfg(test)]
 mod tests;
+mod tx;
+mod verify;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -29,7 +33,7 @@ use crate::chain::{Chain, RpcChain};
 use crate::config::{parse_hash, read_keypair, Config};
 use crate::http::{router, App};
 use crate::state::State;
-use crate::submit::Payer;
+use crate::tx::Payer;
 
 const DEFAULT_CONFIG: &str = "/etc/afterglow/server.toml";
 /// How often the finalizer looks for a candidate (about one slot).
@@ -83,6 +87,10 @@ async fn main() -> Result<()> {
         tracing::info!(payer = %payer.pubkey(), priority_fee = payer.priority_fee, "finalizing");
         if let Err(e) = finalizer::ensure_latest(&app.state, &app.chain, payer).await {
             tracing::error!("init_latest: {e:#}");
+        }
+        match purger::recover_opened(&app.state, &app.chain, payer).await {
+            Ok(n) => tracing::info!(quorums = n, "found quorums opened by the payer"),
+            Err(e) => tracing::warn!("recovering opened quorums: {e:#}"),
         }
         let a = app.clone();
         tokio::spawn(async move {

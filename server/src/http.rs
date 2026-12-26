@@ -8,8 +8,9 @@
 //! `POST /v1/registrations` (`SignedRegistration`) and `POST /v1/key-actions`
 //! (`KeyActionPost`) submit the transaction on the validator's behalf and
 //! answer 202 `{"signature", "confirmed"}`, 400 (malformed), 404 (not in the
-//! current stake set / not registered), 409 (already registered), 422 (bad
-//! Falcon signature, or the program rejected the transaction), 429 (rate
+//! current stake set / not registered), 409 (already registered), 422 (the
+//! program would reject it: bad signature or hints, bad key, key state, too
+//! early; or it did reject the transaction), 429 (rate
 //! limited, or this vote already had a submission this epoch), 503 (RPC
 //! down, no stake set yet, or no payer configured).
 
@@ -32,7 +33,8 @@ use crate::chain::Chain;
 use crate::ingest::{self, Reject};
 use crate::ratelimit::ip_key;
 use crate::state::State;
-use crate::submit::{self, PaidReject, Payer, Submitted};
+use crate::submit::{self, PaidReject, Submitted};
+use crate::tx::Payer;
 
 /// Attestation bodies are ~1.7 KB of JSON.
 pub const BODY_LIMIT: usize = 16 * 1024;
@@ -167,9 +169,14 @@ impl PaidReject {
             PaidReject::BadEncoding => StatusCode::BAD_REQUEST,
             PaidReject::NotStaked | PaidReject::NotRegistered => StatusCode::NOT_FOUND,
             PaidReject::AlreadyRegistered => StatusCode::CONFLICT,
-            PaidReject::BadSignature | PaidReject::TransactionFailed => {
-                StatusCode::UNPROCESSABLE_ENTITY
-            }
+            PaidReject::BadSignature
+            | PaidReject::BadFalconKey
+            | PaidReject::NoBlsKey
+            | PaidReject::RecoveryDisabled
+            | PaidReject::NoPending
+            | PaidReject::PendingMismatch
+            | PaidReject::TooEarly
+            | PaidReject::TransactionFailed => StatusCode::UNPROCESSABLE_ENTITY,
             PaidReject::RateLimited | PaidReject::EpochLimit => StatusCode::TOO_MANY_REQUESTS,
             PaidReject::NoStakeSet | PaidReject::ChainUnavailable | PaidReject::NoPayer => {
                 StatusCode::SERVICE_UNAVAILABLE
@@ -184,8 +191,14 @@ impl PaidReject {
             PaidReject::NotRegistered => "vote account has no registered Falcon key",
             PaidReject::AlreadyRegistered => "vote account already has a Falcon key",
             PaidReject::BadSignature => {
-                "signature does not verify against the registered Falcon key"
+                "signature (or BLS hints) would not verify against the vote's key"
             }
+            PaidReject::BadFalconKey => "not a valid Falcon-512 public key",
+            PaidReject::NoBlsKey => "vote account has no BLS key",
+            PaidReject::RecoveryDisabled => "BLS recovery is disabled for this vote",
+            PaidReject::NoPending => "no re-registration is pending",
+            PaidReject::PendingMismatch => "key differs from the pending re-registration",
+            PaidReject::TooEarly => "the re-registration delay has not passed",
             PaidReject::TransactionFailed => "the program rejected the transaction",
             PaidReject::RateLimited => "rate limited; retry later",
             PaidReject::EpochLimit => {

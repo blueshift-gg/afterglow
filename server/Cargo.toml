@@ -12,6 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 afterglow = { path = "../crates/afterglow" }
+afterglow-bls = { path = "../crates/afterglow-bls", features = ["std"] }
 afterglow-client = { path = "../crates/afterglow-client" }
 afterglow-core = { path = "../crates/afterglow-core" }
 anyhow = "1"
@@ -24,6 +25,7 @@ reqwest = { version = "0.13", features = ["json"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+solana-bls-signatures = "4.1.0"
 solana-epoch-schedule = "3"
 solana-falcon512 = "0.2.1"
 solana-hash = "4"

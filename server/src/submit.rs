@@ -1,109 +1,33 @@
-//! Transactions the server pays for: sending and confirming them, and the
-//! paid endpoints that submit registrations and key actions on validators'
-//! behalf.
+//! The paid endpoints: registrations and key actions submitted on
+//! validators' behalf.
 //!
 //! Paid submissions are only for votes in the current stake set, at most one
 //! per vote per epoch (a failed one gives the allowance back), within a
-//! per-IP and a global rate. Falcon-signed actions (`rotate`,
-//! `set_bls_recovery`) are checked against the registered key first, so a
-//! forged one costs nothing and cannot use up the vote's allowance.
+//! per-IP and a global rate. Everything the program checks is checked here
+//! first (BLS and Falcon signatures, BLS hints, key state, re-registration
+//! delay), so a request the program would reject costs no fee and cannot
+//! use up the vote's allowance. The global token is taken last, right
+//! before sending, so refused requests don't spend it.
 
 use std::str::FromStr;
-use std::sync::atomic::Ordering::Relaxed;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use afterglow::{
-    recovery_message, rotate_message, FALCON_PK_LEN, FALCON_SIG_LEN, ID, PREPARED_LEN,
+    cancel_message, recovery_message, register_message, reregister_message, rotate_message,
+    FALCON_PK_LEN, FALCON_SIG_LEN, ID, REREGISTER_DELAY_EPOCHS,
 };
 use afterglow_client::ix;
 use afterglow_client::registration::SignedRegistration;
-use afterglow_client::tx::{build_v1, DEFAULT_LOADED_DATA_LIMIT, LIGHT_CU, REGISTER_CU, ROTATE_CU};
+use afterglow_client::tx::{LIGHT_CU, REGISTER_CU, ROTATE_CU};
 use afterglow_core::api::{KeyAction, KeyActionPost};
-use anyhow::Result;
-use solana_falcon512::{Falcon512PreparedPubkey, Falcon512Signature};
-use solana_hash::Hash;
 use solana_instruction::Instruction;
-use solana_keypair::Keypair;
 use solana_pubkey::Pubkey;
 use solana_signature::Signature;
-use solana_signer::Signer as _;
 
-use crate::chain::{Chain, TxStatus};
+use crate::chain::{Chain, FalconKeyInfo};
 use crate::state::State;
-
-/// The server's fee payer and how it sends.
-pub struct Payer {
-    pub keypair: Keypair,
-    /// Total priority fee per transaction, lamports (0: none).
-    pub priority_fee: u64,
-    /// How long to wait for a confirmation before giving up on it.
-    pub confirm_timeout: Duration,
-    pub confirm_poll: Duration,
-}
-
-impl Payer {
-    pub fn new(keypair: Keypair, priority_fee: u64) -> Self {
-        Self {
-            keypair,
-            priority_fee,
-            confirm_timeout: Duration::from_secs(30),
-            confirm_poll: Duration::from_millis(500),
-        }
-    }
-
-    pub fn pubkey(&self) -> Pubkey {
-        Pubkey::new_from_array(self.keypair.pubkey().to_bytes())
-    }
-}
-
-/// How a sent transaction ended.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Sent {
-    Ok(Signature),
-    /// Landed with an error.
-    Failed(Signature),
-    /// Not confirmed within `confirm_timeout` (it may still land).
-    Unconfirmed(Signature),
-}
-
-/// Builds a TXv1 of `ixs` paid by `payer`, sends it and waits for it.
-/// `Err` is a transport failure before the transaction was sent.
-pub async fn send(
-    state: &State,
-    chain: &impl Chain,
-    payer: &Payer,
-    ixs: &[Instruction],
-    cu_limit: u32,
-) -> Result<Sent> {
-    let blockhash = chain.latest_blockhash().await?;
-    let tx = build_v1(
-        &payer.keypair,
-        ixs,
-        Hash::new_from_array(blockhash),
-        cu_limit,
-        DEFAULT_LOADED_DATA_LIMIT,
-        payer.priority_fee,
-    )?;
-    let sig = chain.send_v1(tx).await?;
-    let start = Instant::now();
-    loop {
-        match chain.confirm(&sig).await {
-            Ok(TxStatus::Ok) => return Ok(Sent::Ok(sig)),
-            Ok(TxStatus::Failed) => {
-                state.metrics.tx_failures.fetch_add(1, Relaxed);
-                tracing::warn!(%sig, "transaction failed");
-                return Ok(Sent::Failed(sig));
-            }
-            Ok(TxStatus::Pending) => {}
-            Err(e) => tracing::warn!("rpc: {e:#}"),
-        }
-        if start.elapsed() >= payer.confirm_timeout {
-            tracing::warn!(%sig, "transaction not confirmed in time");
-            return Ok(Sent::Unconfirmed(sig));
-        }
-        tokio::time::sleep(payer.confirm_poll).await;
-    }
-}
+use crate::tx::{send, Payer, Sent};
+use crate::verify::{bls_valid, falcon_valid, prepare_falcon};
 
 /// Why a paid submission was refused. `code()` is the wire code.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -116,8 +40,20 @@ pub enum PaidReject {
     NotRegistered,
     /// Registration for a vote that already has a FalconKey.
     AlreadyRegistered,
-    /// The Falcon signature does not verify under the registered key.
+    /// The BLS or Falcon signature (or the BLS hints) would not verify.
     BadSignature,
+    /// The Falcon public key is not one the program can install.
+    BadFalconKey,
+    /// The vote account has no BLS key (not a V4 vote account).
+    NoBlsKey,
+    /// `request_reregister` while BLS recovery is disabled.
+    RecoveryDisabled,
+    /// `cancel_reregister` / `finish_reregister` with nothing pending.
+    NoPending,
+    /// `finish_reregister` with a key other than the pending one.
+    PendingMismatch,
+    /// `finish_reregister` before the re-registration delay has passed.
+    TooEarly,
     /// The program rejected the transaction.
     TransactionFailed,
     RateLimited,
@@ -139,6 +75,12 @@ impl PaidReject {
             PaidReject::NotRegistered => "NotRegistered",
             PaidReject::AlreadyRegistered => "AlreadyRegistered",
             PaidReject::BadSignature => "BadSignature",
+            PaidReject::BadFalconKey => "BadFalconKey",
+            PaidReject::NoBlsKey => "NoBlsKey",
+            PaidReject::RecoveryDisabled => "RecoveryDisabled",
+            PaidReject::NoPending => "NoPending",
+            PaidReject::PendingMismatch => "PendingMismatch",
+            PaidReject::TooEarly => "TooEarly",
             PaidReject::TransactionFailed => "TransactionFailed",
             PaidReject::RateLimited => "RateLimited",
             PaidReject::EpochLimit => "EpochLimit",
@@ -153,7 +95,7 @@ impl PaidReject {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Submitted {
     pub signature: Signature,
-    /// False if it was not confirmed in time (it may still land).
+    /// False if it was not confirmed before its blockhash expired.
     pub confirmed: bool,
 }
 
@@ -171,18 +113,20 @@ fn hex_array<const N: usize>(s: &str) -> Result<[u8; N], PaidReject> {
     Ok(out)
 }
 
+/// A hex Falcon public key the program can install.
 fn falcon_pk(s: &str) -> Result<Vec<u8>, PaidReject> {
-    Ok(hex_array::<FALCON_PK_LEN>(s)?.to_vec())
+    let pk = hex_array::<FALCON_PK_LEN>(s)?.to_vec();
+    checked_falcon_pk(&pk)?;
+    Ok(pk)
 }
 
-/// Checks a Falcon-512 signature over `msg` against a prepared key, as the
-/// program does.
-fn falcon_valid(prepared: &[u8; PREPARED_LEN], msg: &[u8], sig: &[u8; FALCON_SIG_LEN]) -> bool {
-    let Ok(sig) = Falcon512Signature::try_from_slice(sig) else {
-        return false;
-    };
-    let prepared = Falcon512PreparedPubkey::<false>::from_bytes(*prepared);
-    prepared.validate() && sig.verify_with_prepared(msg, &prepared)
+fn checked_falcon_pk(pk: &[u8]) -> Result<(), PaidReject> {
+    if pk.len() != FALCON_PK_LEN {
+        return Err(PaidReject::BadEncoding);
+    }
+    prepare_falcon(pk)
+        .map(|_| ())
+        .ok_or(PaidReject::BadFalconKey)
 }
 
 fn sha256(data: &[u8]) -> [u8; 32] {
@@ -211,6 +155,23 @@ async fn current_epoch_if_staked(
     Ok(epoch)
 }
 
+/// Checks a registration-style BLS authorization by `vote`'s BLS key.
+async fn check_bls(
+    chain: &impl Chain,
+    reg: &SignedRegistration,
+    msg: &[u8],
+) -> Result<(), PaidReject> {
+    let pk = chain
+        .vote_bls_key(&reg.vote)
+        .await
+        .map_err(unavailable)?
+        .ok_or(PaidReject::NoBlsKey)?;
+    if !bls_valid(&pk, msg, &reg.bls_signature, &reg.hints) {
+        return Err(PaidReject::BadSignature);
+    }
+    Ok(())
+}
+
 /// Sends `ixs` for `vote`, using up its allowance for `epoch` unless the
 /// transaction fails or cannot be sent.
 async fn submit(
@@ -222,9 +183,6 @@ async fn submit(
     ixs: &[Instruction],
     cu_limit: u32,
 ) -> Result<Submitted, PaidReject> {
-    if !state.paid_limiter.try_take(&(), Instant::now()) {
-        return Err(PaidReject::RateLimited);
-    }
     {
         let mut g = state.lock();
         if g.paid.get(&vote) == Some(&epoch) {
@@ -239,6 +197,10 @@ async fn submit(
             g.paid.remove(&vote);
         }
     };
+    if !state.paid_limiter.try_take(&(), Instant::now()) {
+        release();
+        return Err(PaidReject::RateLimited);
+    }
     match send(state, chain, payer, ixs, cu_limit).await {
         Ok(Sent::Ok(signature)) => Ok(Submitted {
             signature,
@@ -267,9 +229,7 @@ pub async fn register(
     reg: SignedRegistration,
 ) -> Result<Submitted, PaidReject> {
     let payer = payer.ok_or(PaidReject::NoPayer)?;
-    if reg.falcon_pubkey.len() != FALCON_PK_LEN {
-        return Err(PaidReject::BadEncoding);
-    }
+    checked_falcon_pk(&reg.falcon_pubkey)?;
     let epoch = current_epoch_if_staked(state, chain, &reg.vote).await?;
     if chain
         .falcon_key(&reg.vote)
@@ -279,8 +239,97 @@ pub async fn register(
     {
         return Err(PaidReject::AlreadyRegistered);
     }
+    let msg = register_message(&ID, &reg.vote.to_bytes(), &sha256(&reg.falcon_pubkey), 0);
+    check_bls(chain, &reg, &msg).await?;
     let i = ix::register(&payer.pubkey(), &reg);
     submit(state, chain, payer, reg.vote, epoch, &[i], REGISTER_CU).await
+}
+
+/// A parsed key action.
+enum Action {
+    Rotate(Vec<u8>, [u8; FALCON_SIG_LEN]),
+    SetBlsRecovery(bool, [u8; FALCON_SIG_LEN]),
+    CancelReregister([u8; FALCON_SIG_LEN]),
+    FinishReregister(Vec<u8>),
+    RequestReregister(Box<SignedRegistration>),
+}
+
+fn parse_action(vote: &Pubkey, a: KeyAction) -> Result<Action, PaidReject> {
+    Ok(match a {
+        KeyAction::Rotate {
+            new_falcon_pubkey,
+            signature,
+        } => Action::Rotate(falcon_pk(&new_falcon_pubkey)?, hex_array(&signature)?),
+        KeyAction::SetBlsRecovery { enabled, signature } => {
+            Action::SetBlsRecovery(enabled, hex_array(&signature)?)
+        }
+        KeyAction::CancelReregister { signature } => {
+            Action::CancelReregister(hex_array(&signature)?)
+        }
+        KeyAction::FinishReregister { new_falcon_pubkey } => {
+            Action::FinishReregister(falcon_pk(&new_falcon_pubkey)?)
+        }
+        KeyAction::RequestReregister(reg) => {
+            if reg.vote != *vote {
+                return Err(PaidReject::BadEncoding);
+            }
+            checked_falcon_pk(&reg.falcon_pubkey)?;
+            Action::RequestReregister(reg)
+        }
+    })
+}
+
+/// Checks `action` as the program would against `key`, at `epoch`, and
+/// builds its instruction and CU limit.
+async fn check_action(
+    chain: &impl Chain,
+    vote: &Pubkey,
+    key: &FalconKeyInfo,
+    epoch: u64,
+    action: Action,
+) -> Result<(Instruction, u32), PaidReject> {
+    let v = vote.to_bytes();
+    let falcon = |msg: &[u8], sig: &[u8; FALCON_SIG_LEN]| {
+        if falcon_valid(&key.prepared, msg, sig) {
+            Ok(())
+        } else {
+            Err(PaidReject::BadSignature)
+        }
+    };
+    let pending = key.pending.ok_or(PaidReject::NoPending);
+    Ok(match action {
+        Action::Rotate(pk, sig) => {
+            falcon(&rotate_message(&ID, &v, &sha256(&pk), key.counter), &sig)?;
+            (ix::rotate(vote, &pk, &sig), ROTATE_CU)
+        }
+        Action::SetBlsRecovery(enabled, sig) => {
+            falcon(&recovery_message(&ID, &v, enabled, key.counter), &sig)?;
+            (ix::set_bls_recovery(vote, enabled, &sig), LIGHT_CU)
+        }
+        Action::CancelReregister(sig) => {
+            let (hash, _) = pending?;
+            falcon(&cancel_message(&ID, &v, &hash, key.counter), &sig)?;
+            (ix::cancel_reregister(vote, &sig), LIGHT_CU)
+        }
+        Action::FinishReregister(pk) => {
+            let (hash, requested) = pending?;
+            if epoch < requested.saturating_add(REREGISTER_DELAY_EPOCHS) {
+                return Err(PaidReject::TooEarly);
+            }
+            if sha256(&pk) != hash {
+                return Err(PaidReject::PendingMismatch);
+            }
+            (ix::finish_reregister(vote, &pk), LIGHT_CU)
+        }
+        Action::RequestReregister(reg) => {
+            if !key.bls_recovery {
+                return Err(PaidReject::RecoveryDisabled);
+            }
+            let msg = reregister_message(&ID, &v, &sha256(&reg.falcon_pubkey), key.counter);
+            check_bls(chain, &reg, &msg).await?;
+            (ix::request_reregister(&reg), REGISTER_CU)
+        }
+    })
 }
 
 /// `POST /v1/key-actions`: submits a key-management instruction for a
@@ -293,67 +342,44 @@ pub async fn key_action(
 ) -> Result<Submitted, PaidReject> {
     let payer = payer.ok_or(PaidReject::NoPayer)?;
     let vote = Pubkey::from_str(&post.vote).map_err(|_| PaidReject::BadEncoding)?;
-
-    // The instruction, and what the registered key must have signed.
-    enum Signed {
-        Rotate([u8; 32]),
-        Recovery(bool),
-    }
-    let (i, cu, check) = match post.action {
-        KeyAction::Rotate {
-            new_falcon_pubkey,
-            signature,
-        } => {
-            let pk = falcon_pk(&new_falcon_pubkey)?;
-            let sig = hex_array(&signature)?;
-            let check = (Signed::Rotate(sha256(&pk)), sig);
-            (ix::rotate(&vote, &pk, &sig), ROTATE_CU, Some(check))
-        }
-        KeyAction::SetBlsRecovery { enabled, signature } => {
-            let sig = hex_array(&signature)?;
-            let check = (Signed::Recovery(enabled), sig);
-            (
-                ix::set_bls_recovery(&vote, enabled, &sig),
-                LIGHT_CU,
-                Some(check),
-            )
-        }
-        KeyAction::CancelReregister { signature } => {
-            // Signed over the pending key's hash; left to the program.
-            let sig = hex_array(&signature)?;
-            (ix::cancel_reregister(&vote, &sig), LIGHT_CU, None)
-        }
-        KeyAction::FinishReregister { new_falcon_pubkey } => {
-            let pk = falcon_pk(&new_falcon_pubkey)?;
-            (ix::finish_reregister(&vote, &pk), LIGHT_CU, None)
-        }
-        KeyAction::RequestReregister(reg) => {
-            if reg.vote != vote || reg.falcon_pubkey.len() != FALCON_PK_LEN {
-                return Err(PaidReject::BadEncoding);
-            }
-            (ix::request_reregister(&reg), REGISTER_CU, None)
-        }
-    };
-
+    let action = parse_action(&vote, post.action)?;
     let epoch = current_epoch_if_staked(state, chain, &vote).await?;
-    let (prepared, counter) = chain
-        .falcon_key(&vote)
+    let key = chain
+        .falcon_key_info(&vote)
         .await
         .map_err(unavailable)?
         .ok_or(PaidReject::NotRegistered)?;
-    if let Some((signed, sig)) = check {
-        let v = vote.to_bytes();
-        let ok = match signed {
-            Signed::Rotate(hash) => {
-                falcon_valid(&prepared, &rotate_message(&ID, &v, &hash, counter), &sig)
-            }
-            Signed::Recovery(on) => {
-                falcon_valid(&prepared, &recovery_message(&ID, &v, on, counter), &sig)
-            }
-        };
-        if !ok {
-            return Err(PaidReject::BadSignature);
-        }
-    }
+    let (i, cu) = check_action(chain, &vote, &key, epoch, action).await?;
     submit(state, chain, payer, vote, epoch, &[i], cu).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn codes_are_distinct() {
+        use PaidReject::*;
+        let all = [
+            BadEncoding,
+            NotStaked,
+            NotRegistered,
+            AlreadyRegistered,
+            BadSignature,
+            BadFalconKey,
+            NoBlsKey,
+            RecoveryDisabled,
+            NoPending,
+            PendingMismatch,
+            TooEarly,
+            TransactionFailed,
+            RateLimited,
+            EpochLimit,
+            NoStakeSet,
+            ChainUnavailable,
+            NoPayer,
+        ];
+        let codes: std::collections::HashSet<_> = all.iter().map(|r| r.code()).collect();
+        assert_eq!(codes.len(), all.len());
+    }
 }

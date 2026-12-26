@@ -9,22 +9,25 @@
 //! batch's keys: signers whose key changed or whose signature no longer
 //! verifies are dropped from the candidate, and the quorum is re-planned
 //! without them (without the whole batch, for this run, if none can be
-//! blamed).
+//! blamed). Attempts that fail without blame back off exponentially and the
+//! candidate is given up after `finalize_max_failures` of them. `Latest` is
+//! re-read before each batch: a candidate it has reached is abandoned.
 
 use std::collections::HashSet;
 use std::sync::atomic::Ordering::Relaxed;
+use std::time::Instant;
 
 use afterglow::{Quorum, FALCON_SIG_LEN, ID, MAX_VERIFY, MESSAGE_LEN, THRESHOLD_BPS};
 use afterglow_client::ix;
-use afterglow_client::quorum::{plan_batches, signature_valid};
+use afterglow_client::quorum::signature_valid;
 use afterglow_client::tx::{LIGHT_CU, VERIFY_CU};
 use afterglow_core::api::CheckpointState;
 use anyhow::{anyhow, bail, Result};
 use solana_pubkey::Pubkey;
 
 use crate::chain::{Chain, OwnedStakeSet};
-use crate::state::{CandidateKey, Inner, State};
-use crate::submit::{send, Payer, Sent};
+use crate::state::{CandidateKey, Inner, Opened, State};
+use crate::tx::{send, Payer, Sent};
 
 /// A quorum the finalizer made final.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,7 +43,8 @@ pub struct Finalized {
 
 type Item = (u16, Pubkey, [u8; FALCON_SIG_LEN]);
 
-/// Creates `Latest` if it is missing (once, at startup).
+/// Creates `Latest` if it is missing (at startup, and from `tick` while
+/// it is still missing).
 pub async fn ensure_latest(state: &State, chain: &impl Chain, payer: &Payer) -> Result<()> {
     if chain.latest().await?.is_some() {
         return Ok(());
@@ -60,9 +64,21 @@ pub async fn ensure_latest(state: &State, chain: &impl Chain, payer: &Payer) -> 
     }
 }
 
+/// How one finalization attempt ended.
+enum Outcome {
+    Done(Finalized),
+    /// Not finished, through no fault of the candidate (RPC, a transaction
+    /// still pending, fewer than 60% left, no stake set): retry next tick.
+    Retry,
+    /// `open` failed, or a `verify` failed that no signer could be blamed
+    /// for: retry with back-off, and give up after repeated failures.
+    Failed,
+    /// `Latest` reached the candidate's slot: abandon it.
+    Superseded,
+}
+
 /// Finalizes the newest eligible candidate, if any. `None` when there is
-/// none, another finalization is in flight, or this attempt did not finish
-/// (it is retried on a later tick).
+/// none, another finalization is in flight, or this attempt did not finish.
 pub async fn tick(state: &State, chain: &impl Chain, payer: &Payer) -> Option<Finalized> {
     let _in_flight = state.finalizing.try_lock().ok()?;
     let tip = match state.tip(chain).await {
@@ -72,13 +88,26 @@ pub async fn tick(state: &State, chain: &impl Chain, payer: &Payer) -> Option<Fi
             return None;
         }
     };
-    let latest = tip.latest?;
-    let (key, message, epoch) = state.lock().pick(latest.slot)?;
+    let Some(latest) = tip.latest else {
+        retry_init_latest(state, chain, payer).await;
+        return None;
+    };
+    let (key, message, epoch) = state.lock().pick(latest.slot, Instant::now())?;
     set_status(state, &key, CheckpointState::Finalizing);
-    let r = finalize(state, chain, payer, key, &message, epoch).await;
-    match r {
-        Ok(Some(f)) => {
-            state.lock().finished(&key);
+    let outcome = match finalize(state, chain, payer, key, &message, epoch).await {
+        Ok(o) => o,
+        Err(e) => {
+            tracing::warn!(slot = key.0, "finalize: {e:#}");
+            Outcome::Retry
+        }
+    };
+    match outcome {
+        Outcome::Done(f) => {
+            {
+                let mut g = state.lock();
+                g.finished(&key);
+                g.finalize_failures.remove(&key);
+            }
             state.metrics.finalized.fetch_add(1, Relaxed);
             if let Ok(now) = chain.slot().await {
                 state
@@ -89,15 +118,52 @@ pub async fn tick(state: &State, chain: &impl Chain, payer: &Payer) -> Option<Fi
             tracing::info!(slot = f.slot, quorum = %f.quorum, verify_txs = f.verify_txs, "finalized");
             Some(f)
         }
-        Ok(None) => {
+        Outcome::Retry => {
             set_status(state, &key, CheckpointState::Pending);
             None
         }
-        Err(e) => {
-            tracing::warn!(slot = key.0, "finalize: {e:#}");
-            set_status(state, &key, CheckpointState::Pending);
+        Outcome::Superseded => {
+            let mut g = state.lock();
+            g.finalize_failures.remove(&key);
+            if let Some(c) = g.candidates.get_mut(&key) {
+                c.status = CheckpointState::Expired;
+            }
             None
         }
+        Outcome::Failed => {
+            let mut g = state.lock();
+            let mut f = g.finalize_failures.get(&key).copied().unwrap_or_default();
+            state.record_failure(&mut f, Instant::now());
+            let give_up = f.count >= state.cfg().finalize_max_failures;
+            g.finalize_failures.insert(key, f);
+            if let Some(c) = g.candidates.get_mut(&key) {
+                c.status = if give_up {
+                    CheckpointState::Expired
+                } else {
+                    CheckpointState::Pending
+                };
+            }
+            if give_up {
+                state.metrics.finalize_giveups.fetch_add(1, Relaxed);
+                tracing::warn!(slot = key.0, failures = f.count, "giving up on candidate");
+            }
+            None
+        }
+    }
+}
+
+/// `ensure_latest`, at most once per back-off cap.
+async fn retry_init_latest(state: &State, chain: &impl Chain, payer: &Payer) {
+    let now = Instant::now();
+    {
+        let mut g = state.lock();
+        if g.init_latest_after.is_some_and(|t| now < t) {
+            return;
+        }
+        g.init_latest_after = Some(now + state.cfg().retry_backoff.1);
+    }
+    if let Err(e) = ensure_latest(state, chain, payer).await {
+        tracing::warn!("init_latest: {e:#}");
     }
 }
 
@@ -113,16 +179,21 @@ fn meets(signed: u64, total: u64) -> bool {
 
 impl Inner {
     /// The newest candidate after `latest_slot` with 60% signed that is not
-    /// finalized or abandoned: `(key, message, epoch)`.
-    fn pick(&self, latest_slot: u64) -> Option<(CandidateKey, [u8; MESSAGE_LEN], u64)> {
+    /// finalized, abandoned or backing off: `(key, message, epoch)`.
+    fn pick(
+        &self,
+        latest_slot: u64,
+        now: Instant,
+    ) -> Option<(CandidateKey, [u8; MESSAGE_LEN], u64)> {
         self.candidates
             .range((latest_slot.saturating_add(1), [0; 32])..)
             .rev()
-            .find(|(_, c)| {
+            .find(|(k, c)| {
                 matches!(
                     c.status,
                     CheckpointState::Pending | CheckpointState::Finalizing
                 ) && meets(c.signed_stake, c.total_stake)
+                    && self.finalize_failures.get(k).is_none_or(|f| f.ready(now))
             })
             .map(|(k, c)| (*k, c.message, c.epoch))
     }
@@ -156,6 +227,14 @@ impl Inner {
     }
 }
 
+/// Whether `Latest` has reached `slot` with another quorum than `quorum`.
+async fn superseded(chain: &impl Chain, slot: u64, quorum: &Pubkey) -> Result<bool> {
+    Ok(chain
+        .latest()
+        .await?
+        .is_some_and(|l| l.slot >= slot && l.quorum != *quorum))
+}
+
 async fn finalize(
     state: &State,
     chain: &impl Chain,
@@ -163,20 +242,25 @@ async fn finalize(
     key: CandidateKey,
     message: &[u8; MESSAGE_LEN],
     epoch: u64,
-) -> Result<Option<Finalized>> {
+) -> Result<Outcome> {
     let slot = key.0;
+    let quorum = ix::quorum_address(slot, message);
+    if superseded(chain, slot, &quorum).await? {
+        return Ok(Outcome::Superseded);
+    }
     // Fresh, for the account that holds the epoch now (`current` may have
     // rotated into `previous`).
     let Some(set) = chain.stake_set(epoch).await? else {
-        return Ok(None);
+        return Ok(Outcome::Retry);
     };
-    let quorum = ix::quorum_address(slot, message);
-    let done = |signers, verify_txs| Finalized {
-        slot,
-        message_hash: key.1,
-        quorum,
-        verify_txs,
-        signers,
+    let done = |signers, verify_txs| {
+        Outcome::Done(Finalized {
+            slot,
+            message_hash: key.1,
+            quorum,
+            verify_txs,
+            signers,
+        })
     };
 
     // Ranks already onchain.
@@ -185,7 +269,7 @@ async fn finalize(
         Some(data) => {
             let q = parse_quorum(&data)?;
             if q.is_final() {
-                return Ok(Some(done(q.signers(), 0)));
+                return Ok(done(q.signers(), 0));
             }
             onchain.extend(
                 (0..q.bitmap_len())
@@ -197,29 +281,41 @@ async fn finalize(
             let open = ix::open(&payer.pubkey(), &set.table, message);
             match send(state, chain, payer, &[open], LIGHT_CU).await? {
                 Sent::Ok(_) => {
-                    state.lock().opened.insert(quorum, slot);
+                    state.lock().opened.insert(quorum, Opened::new(slot));
                 }
                 Sent::Unconfirmed(_) => {
                     // It may land: let the purger close it.
-                    state.lock().opened.insert(quorum, slot);
-                    return Ok(None);
+                    state.lock().opened.insert(quorum, Opened::new(slot));
+                    return Ok(Outcome::Retry);
                 }
-                Sent::Failed(_) => return Ok(None),
+                Sent::Failed(_) => return Ok(Outcome::Failed),
             }
         }
     }
 
+    // A batch failed and no signer in it could be blamed.
+    let mut unblamed = false;
+    let fallback = |unblamed| {
+        if unblamed {
+            Outcome::Failed
+        } else {
+            Outcome::Retry
+        }
+    };
     let mut excluded = HashSet::new();
     let mut verify_txs = 0;
     loop {
         let Some(sigs) = state.lock().signatures(&key, &excluded) else {
-            return Ok(None); // purged
+            return Ok(Outcome::Retry); // purged
         };
         let Some(todo) = plan(&set, &sigs, &onchain) else {
-            return Ok(None); // below 60% now
+            return Ok(fallback(unblamed)); // below 60% now
         };
         if todo.is_empty() {
             break;
+        }
+        if superseded(chain, slot, &quorum).await? {
+            return Ok(Outcome::Superseded);
         }
         let batch = &todo[..todo.len().min(MAX_VERIFY)];
         let verify = ix::verify(&quorum, &set.table, batch);
@@ -231,9 +327,10 @@ async fn finalize(
             Sent::Failed(_) => {
                 if drop_offenders(state, chain, &key, message, batch).await == 0 {
                     excluded.extend(batch.iter().map(|b| b.0));
+                    unblamed = true;
                 }
             }
-            Sent::Unconfirmed(_) => return Ok(None),
+            Sent::Unconfirmed(_) => return Ok(Outcome::Retry),
         }
     }
 
@@ -242,38 +339,44 @@ async fn finalize(
         .await?
         .ok_or_else(|| anyhow!("quorum {quorum} vanished"))?;
     let q = parse_quorum(&data)?;
-    Ok(q.is_final().then(|| done(q.signers(), verify_txs)))
+    Ok(if q.is_final() {
+        done(q.signers(), verify_txs)
+    } else {
+        fallback(unblamed)
+    })
 }
 
 fn parse_quorum(data: &[u8]) -> Result<Quorum<'_>> {
     Quorum::parse(&ID, data).map_err(|e| anyhow!("bad quorum account: {e:?}"))
 }
 
-/// The signers still to verify: `plan_batches`' fewest-signers set, minus
-/// ranks already onchain. `None` if the planned set does not reach 60%.
+/// The signers still to verify: the fewest highest-stake cached signers
+/// (lowest ranks first, as `plan_batches` orders them) that, with the stake
+/// already onchain, reach 60%. `None` if they cannot.
 fn plan(
     set: &OwnedStakeSet,
     sigs: &[(Pubkey, [u8; FALCON_SIG_LEN])],
     onchain: &HashSet<u16>,
 ) -> Option<Vec<Item>> {
     let view = set.view();
-    let planned: Vec<Item> = plan_batches(&view, &|_, _| true, sigs)
-        .into_iter()
-        .flatten()
-        .collect();
-    let stake: u64 = planned
+    let mut signed: u64 = onchain.iter().filter_map(|r| view.stake(*r as usize)).sum();
+    let mut todo: Vec<Item> = sigs
         .iter()
-        .filter_map(|(r, _, _)| view.stake(*r as usize))
-        .sum();
-    if !view.meets(stake, THRESHOLD_BPS) {
-        return None;
+        .filter_map(|(vote, sig)| {
+            let (rank, _) = set.rank_of(vote)?;
+            (!onchain.contains(&rank)).then_some((rank, *vote, *sig))
+        })
+        .collect();
+    todo.sort_by_key(|t| t.0);
+    todo.dedup_by_key(|t| t.0);
+    let mut n = 0;
+    while !view.meets(signed, THRESHOLD_BPS) {
+        let (rank, _, _) = todo.get(n)?;
+        signed = signed.saturating_add(view.stake(*rank as usize).unwrap_or(0));
+        n += 1;
     }
-    Some(
-        planned
-            .into_iter()
-            .filter(|(r, _, _)| !onchain.contains(r))
-            .collect(),
-    )
+    todo.truncate(n);
+    Some(todo)
 }
 
 /// After a failed `verify`: refetches each signer's key and drops those

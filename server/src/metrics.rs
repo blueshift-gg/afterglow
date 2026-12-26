@@ -15,6 +15,8 @@ pub struct Metrics {
     pub falcon_key_refetches: AtomicU64,
     /// Quorums the finalizer made final.
     pub finalized: AtomicU64,
+    /// Candidates given up after repeated failed finalization attempts.
+    pub finalize_giveups: AtomicU64,
     /// Transactions that landed with an error.
     pub tx_failures: AtomicU64,
     /// Epochs whose stake set was found missing (each counted once).
@@ -66,6 +68,7 @@ impl Metrics {
         );
         for (name, kind, v) in [
             ("finalized_total", "counter", &self.finalized),
+            ("finalize_giveups_total", "counter", &self.finalize_giveups),
             ("tx_failures_total", "counter", &self.tx_failures),
             (
                 "epochs_without_stake_set_total",

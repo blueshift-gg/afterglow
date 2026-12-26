@@ -1,8 +1,11 @@
 //! Purger: drops candidates older than `MAX_AGE` slots and closes the quorum
 //! accounts this server opened once a newer checkpoint is `Latest` (the
 //! program's condition for `close`), returning their rent to the payer.
+//! Failed closes back off exponentially. At startup, [`recover_opened`]
+//! finds the quorums the payer opened before a restart.
 
 use std::sync::atomic::Ordering::Relaxed;
+use std::time::Instant;
 
 use afterglow::{Quorum, ID};
 use afterglow_client::ix;
@@ -10,8 +13,25 @@ use afterglow_client::tx::LIGHT_CU;
 use anyhow::Result;
 
 use crate::chain::Chain;
-use crate::state::State;
-use crate::submit::{send, Payer, Sent};
+use crate::state::{Opened, State};
+use crate::tx::{send, Payer, Sent};
+
+/// Rebuilds the list of quorums the payer opened from the chain; returns
+/// how many were found.
+pub async fn recover_opened(state: &State, chain: &impl Chain, payer: &Payer) -> Result<usize> {
+    let found = chain.quorums_opened_by(&payer.pubkey()).await?;
+    let mut g = state.lock();
+    let mut n = 0;
+    for (addr, data) in found {
+        if let Ok(q) = Quorum::parse(&ID, &data) {
+            g.opened
+                .entry(addr)
+                .or_insert_with(|| Opened::new(q.slot()));
+            n += 1;
+        }
+    }
+    Ok(n)
+}
 
 /// One purge pass; returns how many quorum accounts were closed.
 pub async fn tick(state: &State, chain: &impl Chain, payer: Option<&Payer>) -> Result<usize> {
@@ -30,16 +50,17 @@ pub async fn tick(state: &State, chain: &impl Chain, payer: Option<&Payer>) -> R
     let Some(latest) = chain.latest().await? else {
         return Ok(0);
     };
-    let superseded: Vec<_> = state
+    let now = Instant::now();
+    let due: Vec<_> = state
         .lock()
         .opened
         .iter()
-        .filter(|(_, s)| **s < latest.slot)
-        .map(|(a, s)| (*a, *s))
+        .filter(|(_, o)| o.slot < latest.slot && o.failures.ready(now))
+        .map(|(a, o)| (*a, o.slot))
         .collect();
     let me = payer.pubkey();
     let mut closed = 0;
-    for (addr, qslot) in superseded {
+    for (addr, qslot) in due {
         let ours = match chain.quorum_account(&addr).await? {
             Some(data) => Quorum::parse(&ID, &data)
                 .is_ok_and(|q| q.opener() == &me.to_bytes() && q.slot() == qslot),
@@ -55,8 +76,14 @@ pub async fn tick(state: &State, chain: &impl Chain, payer: Option<&Payer>) -> R
                 state.lock().opened.remove(&addr);
                 closed += 1;
             }
-            // Retried on the next pass.
-            Sent::Failed(_) | Sent::Unconfirmed(_) => {}
+            Sent::Failed(_) | Sent::Unconfirmed(_) => {
+                let mut g = state.lock();
+                if let Some(o) = g.opened.get_mut(&addr) {
+                    let mut f = o.failures;
+                    state.record_failure(&mut f, Instant::now());
+                    o.failures = f;
+                }
+            }
         }
     }
     Ok(closed)
