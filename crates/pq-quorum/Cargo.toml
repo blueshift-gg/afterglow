@@ -6,3 +6,4 @@ license.workspace = true
 
 [dev-dependencies]
 sha2 = "0.10"
+bs58 = "0.5"

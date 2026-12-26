@@ -1,18 +1,13 @@
 //! Stake-weighted Falcon quorums over Afterglow checkpoint messages, and the
 //! `Latest` account that records the newest finalized one.
 //!
-//! Stakes and the rank -> vote mapping come from a final epoch-stakes table
-//! for the message slot's epoch; bit `i` of a quorum's bitmap is table rank
-//! `i`. There are no age checks: staleness is handled offchain.
+//! Stakes and the rank -> vote mapping come from the live epoch-stakes
+//! program's `current` or `previous` account holding the message slot's
+//! epoch; bit `i` of a quorum's bitmap is rank `i` of that stake set. There
+//! are no age checks: staleness is handled offchain.
 
-use epoch_stakes::Table;
-use pinocchio::{
-    account_info::AccountInfo,
-    instruction::Seed,
-    program_error::ProgramError,
-    pubkey::{create_program_address, find_program_address, Pubkey},
-    ProgramResult,
-};
+use pinocchio::{cpi::Seed, error::ProgramError, AccountView, Address, ProgramResult};
+use pq_quorum::stakes::{StakeSet, StakesError};
 use pq_quorum::{
     quorum_len, FalconKey, Quorum, FALCON_SIG_LEN, LATEST_DISC, LATEST_LEN, LATEST_SEED, L_BUMP,
     L_MESSAGE_HASH, L_QUORUM, L_SLOT, MAX_VERIFY, MESSAGE_LEN, PREPARED_LEN, QUORUM_DISC,
@@ -77,12 +72,25 @@ impl EpochSchedule {
     }
 }
 
-fn table_error(e: epoch_stakes::Error) -> Error {
-    match e {
-        epoch_stakes::Error::NotFinal => Error::TableNotFinal,
-        epoch_stakes::Error::WrongEpoch => Error::WrongEpoch,
-        _ => Error::WrongTable,
+/// The stake set in `data` of `table`, which must be the epoch-stakes
+/// program's `current` or `previous` account (else `WrongTable`), non-empty
+/// (else `TableNotFinal`: `previous` is zeroed after a skipped epoch) and for
+/// `epoch` (else `WrongEpoch`).
+fn stake_set<'a>(table: &AccountView, data: &'a [u8], epoch: u64) -> Result<StakeSet<'a>, Error> {
+    let s = StakeSet::parse(table.address().as_array(), table.owner().as_array(), data).map_err(
+        |e| match e {
+            StakesError::WrongAddress | StakesError::WrongOwner | StakesError::BadLength => {
+                Error::WrongTable
+            }
+        },
+    )?;
+    if s.is_empty() {
+        return Err(Error::TableNotFinal);
     }
+    if s.epoch() != epoch {
+        return Err(Error::WrongEpoch);
+    }
+    Ok(s)
 }
 
 fn le_u64(d: &[u8], off: usize) -> u64 {
@@ -94,17 +102,17 @@ fn le_u32(d: &[u8], off: usize) -> u32 {
 }
 
 /// Checks `latest` is the program's `["latest"]` PDA and returns its slot.
-fn latest_slot(program_id: &Pubkey, latest: &AccountInfo) -> Result<u64, Error> {
-    if latest.owner() != program_id {
+fn latest_slot(program_id: &Address, latest: &AccountView) -> Result<u64, Error> {
+    if !latest.owned_by(program_id) {
         return Err(Error::WrongPda);
     }
-    let d = latest.try_borrow_data().map_err(|_| Error::WrongPda)?;
+    let d = latest.try_borrow().map_err(|_| Error::WrongPda)?;
     if d.len() != LATEST_LEN || d[..8] != LATEST_DISC {
         return Err(Error::WrongPda);
     }
-    let expected = create_program_address(&[LATEST_SEED, &[d[L_BUMP]]], program_id)
+    let expected = Address::create_program_address(&[LATEST_SEED, &[d[L_BUMP]]], program_id)
         .map_err(|_| Error::WrongPda)?;
-    if latest.key() != &expected {
+    if latest.address() != &expected {
         return Err(Error::WrongPda);
     }
     Ok(le_u64(&d, L_SLOT))
@@ -112,7 +120,11 @@ fn latest_slot(program_id: &Pubkey, latest: &AccountInfo) -> Result<u64, Error> 
 
 /// Accounts: payer (signer, writable), latest PDA (writable), system program.
 /// Creates `["latest"]` with slot 0 and zero quorum and hash.
-pub fn init_latest(program_id: &Pubkey, accounts: &[AccountInfo], data: &[u8]) -> ProgramResult {
+pub fn init_latest(
+    program_id: &Address,
+    accounts: &mut [AccountView],
+    data: &[u8],
+) -> ProgramResult {
     let [payer, latest, _system, ..] = accounts else {
         return Err(ProgramError::NotEnoughAccountKeys);
     };
@@ -122,25 +134,27 @@ pub fn init_latest(program_id: &Pubkey, accounts: &[AccountInfo], data: &[u8]) -
     if !payer.is_signer() {
         return Err(ProgramError::MissingRequiredSignature);
     }
-    let (expected, bump) = find_program_address(&[LATEST_SEED], program_id);
-    if latest.key() != &expected {
+    let (expected, bump) = Address::find_program_address(&[LATEST_SEED], program_id);
+    if latest.address() != &expected {
         return Err(Error::WrongPda.into());
     }
-    if latest.data_len() != 0 || latest.owner() != &pinocchio_system::ID {
+    if latest.data_len() != 0 || !latest.owned_by(&pinocchio_system::ID) {
         return Err(Error::AlreadyInitialized.into());
     }
     let bump_seed = [bump];
     let seeds = [Seed::from(LATEST_SEED), Seed::from(&bump_seed[..])];
     create_pda(payer, latest, LATEST_LEN, program_id, &seeds)?;
-    let mut d = latest.try_borrow_mut_data()?;
+    let mut d = latest.try_borrow_mut()?;
     d[..8].copy_from_slice(&LATEST_DISC);
     d[L_BUMP] = bump;
     Ok(())
 }
 
 /// Accounts: payer (signer, writable), quorum PDA (writable), epoch-stakes
-/// table, system program. Data: the 126-byte message.
-pub fn open(program_id: &Pubkey, accounts: &[AccountInfo], data: &[u8]) -> ProgramResult {
+/// `current` or `previous` (whichever holds the slot's epoch), system
+/// program. Data: the 126-byte message. The account's address is recorded in
+/// the quorum's `table` field.
+pub fn open(program_id: &Address, accounts: &mut [AccountView], data: &[u8]) -> ProgramResult {
     let [payer, quorum, table, _system, ..] = accounts else {
         return Err(ProgramError::NotEnoughAccountKeys);
     };
@@ -153,19 +167,20 @@ pub fn open(program_id: &Pubkey, accounts: &[AccountInfo], data: &[u8]) -> Progr
     let slot_le: [u8; 8] = data[MESSAGE_SLOT..MESSAGE_SLOT + 8].try_into().unwrap();
     let slot = u64::from_le_bytes(slot_le);
     let hash = bls::sha256(&[data]);
-    let (expected, bump) = find_program_address(&[QUORUM_SEED, &slot_le, &hash], program_id);
-    if quorum.key() != &expected {
+    let (expected, bump) =
+        Address::find_program_address(&[QUORUM_SEED, &slot_le, &hash], program_id);
+    if quorum.address() != &expected {
         return Err(Error::WrongPda.into());
     }
-    if quorum.data_len() != 0 || quorum.owner() != &pinocchio_system::ID {
+    if quorum.data_len() != 0 || !quorum.owned_by(&pinocchio_system::ID) {
         return Err(Error::AlreadyInitialized.into());
     }
 
     let epoch = EpochSchedule::get()?.epoch_of(slot);
     let (len, total) = {
-        let d = table.try_borrow_data()?;
-        let t = Table::parse_for_epoch(table.owner(), &d, epoch).map_err(table_error)?;
-        (t.len(), t.total())
+        let d = table.try_borrow()?;
+        let s = stake_set(table, &d, epoch)?;
+        (s.len(), s.total_stake())
     };
 
     let bump_seed = [bump];
@@ -178,14 +193,14 @@ pub fn open(program_id: &Pubkey, accounts: &[AccountInfo], data: &[u8]) -> Progr
     create_pda(payer, quorum, quorum_len(len), program_id, &seeds)?;
 
     // signed_stake, signers, status and the bitmap stay zero.
-    let mut d = quorum.try_borrow_mut_data()?;
+    let mut d = quorum.try_borrow_mut()?;
     d[..8].copy_from_slice(&QUORUM_DISC);
     d[Q_SLOT..Q_SLOT + 8].copy_from_slice(&slot_le);
     d[Q_EPOCH..Q_EPOCH + 8].copy_from_slice(&epoch.to_le_bytes());
-    d[Q_TABLE..Q_TABLE + 32].copy_from_slice(table.key());
+    d[Q_TABLE..Q_TABLE + 32].copy_from_slice(table.address().as_ref());
     d[Q_TOTAL..Q_TOTAL + 8].copy_from_slice(&total.to_le_bytes());
     d[Q_BUMP] = bump;
-    d[Q_OPENER..Q_OPENER + 32].copy_from_slice(payer.key());
+    d[Q_OPENER..Q_OPENER + 32].copy_from_slice(payer.address().as_ref());
     d[Q_MESSAGE..Q_MESSAGE + MESSAGE_LEN].copy_from_slice(data);
     d[Q_BITMAP_LEN..Q_BITMAP_LEN + 4].copy_from_slice(&(len as u32).to_le_bytes());
     Ok(())
@@ -204,14 +219,16 @@ fn verify_falcon(msg: &[u8], prepared: &[u8; PREPARED_LEN], sig: &[u8]) -> Resul
     }
 }
 
-/// Accounts: quorum (writable), epoch-stakes table, latest (writable), then
-/// one FalconKey per item. Data: `1..=5 × (rank u16 LE ‖ signature[666])`.
+/// Accounts: quorum (writable), epoch-stakes `current` or `previous` holding
+/// the quorum's epoch and total stake (not necessarily the account used at
+/// open: after a rotation the set lives in `previous`), latest (writable),
+/// then one FalconKey per item. Data: `1..=5 × (rank u16 LE ‖ signature[666])`.
 ///
 /// Ranks already signed are skipped; a bad signature fails the transaction.
 /// Verifying after the quorum is final is allowed and adds signers. When a
 /// batch makes the quorum final and its slot is newer than Latest's, Latest
 /// records it.
-pub fn verify(program_id: &Pubkey, accounts: &[AccountInfo], data: &[u8]) -> ProgramResult {
+pub fn verify(program_id: &Address, accounts: &mut [AccountView], data: &[u8]) -> ProgramResult {
     let [quorum, table, latest, keys @ ..] = accounts else {
         return Err(ProgramError::NotEnoughAccountKeys);
     };
@@ -227,17 +244,18 @@ pub fn verify(program_id: &Pubkey, accounts: &[AccountInfo], data: &[u8]) -> Pro
     }
     let latest_slot = latest_slot(program_id, latest)?;
 
-    let mut qd = quorum.try_borrow_mut_data()?;
+    let (quorum_owner, quorum_key) = (quorum.owner(), *quorum.address());
+    let mut qd = quorum.try_borrow_mut()?;
     let (slot, epoch, bitmap_len) = {
-        let q = Quorum::parse(quorum.owner(), &qd).map_err(|_| Error::NotOwned)?;
-        if table.key() != q.table() {
-            return Err(Error::WrongTable.into());
-        }
+        let q = Quorum::parse(quorum_owner.as_array(), &qd).map_err(|_| Error::NotOwned)?;
         (q.slot(), q.epoch(), q.bitmap_len())
     };
     let msg: [u8; MESSAGE_LEN] = qd[Q_MESSAGE..Q_MESSAGE + MESSAGE_LEN].try_into().unwrap();
-    let td = table.try_borrow_data()?;
-    let t = Table::parse_for_epoch(table.owner(), &td, epoch).map_err(table_error)?;
+    let td = table.try_borrow()?;
+    let t = stake_set(table, &td, epoch)?;
+    if t.total_stake() != le_u64(&qd, Q_TOTAL) {
+        return Err(Error::WrongTable.into());
+    }
 
     let mut signed = le_u64(&qd, Q_SIGNED);
     let mut signers = le_u32(&qd, Q_SIGNERS);
@@ -245,8 +263,8 @@ pub fn verify(program_id: &Pubkey, accounts: &[AccountInfo], data: &[u8]) -> Pro
         let rank = u16::from_le_bytes([item[0], item[1]]) as usize;
         // A quorum passed as a key fails here: it is mutably borrowed, or
         // has the wrong discriminator.
-        let kd = key.try_borrow_data().map_err(|_| Error::NotRegistered)?;
-        let fk = FalconKey::parse(key.owner(), &kd).map_err(|_| Error::NotRegistered)?;
+        let kd = key.try_borrow().map_err(|_| Error::NotRegistered)?;
+        let fk = FalconKey::parse(key.owner().as_array(), &kd).map_err(|_| Error::NotRegistered)?;
         let (vote, stake) = t.entry(rank).ok_or(Error::BadRank)?;
         if rank >= bitmap_len {
             return Err(Error::BadRank.into());
@@ -271,9 +289,9 @@ pub fn verify(program_id: &Pubkey, accounts: &[AccountInfo], data: &[u8]) -> Pro
     if qd[Q_STATUS] == 0 && meets {
         qd[Q_STATUS] = 1;
         if slot > latest_slot {
-            let mut ld = latest.try_borrow_mut_data()?;
+            let mut ld = latest.try_borrow_mut()?;
             ld[L_SLOT..L_SLOT + 8].copy_from_slice(&slot.to_le_bytes());
-            ld[L_QUORUM..L_QUORUM + 32].copy_from_slice(quorum.key());
+            ld[L_QUORUM..L_QUORUM + 32].copy_from_slice(quorum_key.as_ref());
             ld[L_MESSAGE_HASH..L_MESSAGE_HASH + 32].copy_from_slice(&bls::sha256(&[&msg]));
         }
     }
@@ -282,7 +300,7 @@ pub fn verify(program_id: &Pubkey, accounts: &[AccountInfo], data: &[u8]) -> Pro
 
 /// Accounts: quorum (writable), opener (writable), latest. Closes a quorum
 /// (final or not) once Latest is at a newer slot; rent goes to the opener.
-pub fn close(program_id: &Pubkey, accounts: &[AccountInfo], data: &[u8]) -> ProgramResult {
+pub fn close(program_id: &Address, accounts: &mut [AccountView], data: &[u8]) -> ProgramResult {
     let [quorum, opener, latest, ..] = accounts else {
         return Err(ProgramError::NotEnoughAccountKeys);
     };
@@ -291,17 +309,17 @@ pub fn close(program_id: &Pubkey, accounts: &[AccountInfo], data: &[u8]) -> Prog
     }
     let latest_slot = latest_slot(program_id, latest)?;
     let (slot, quorum_opener) = {
-        let d = quorum.try_borrow_data()?;
-        let q = Quorum::parse(quorum.owner(), &d).map_err(|_| Error::NotOwned)?;
+        let d = quorum.try_borrow()?;
+        let q = Quorum::parse(quorum.owner().as_array(), &d).map_err(|_| Error::NotOwned)?;
         (q.slot(), *q.opener())
     };
     if latest_slot <= slot {
         return Err(Error::TooEarly.into());
     }
-    if opener.key() != &quorum_opener {
+    if opener.address().as_array() != &quorum_opener {
         return Err(Error::WrongOpener.into());
     }
-    *opener.try_borrow_mut_lamports()? += quorum.lamports();
-    *quorum.try_borrow_mut_lamports()? = 0;
+    opener.set_lamports(opener.lamports() + quorum.lamports());
+    quorum.set_lamports(0);
     quorum.close()
 }

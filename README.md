@@ -1,6 +1,6 @@
 # pq-quorum
 
-A Solana program (Pinocchio, SBPF v3) that proves onchain that at least 60% of
+A Solana program (Pinocchio 0.12, SBPF v3) that proves onchain that at least 60% of
 an epoch's stake signed an Afterglow checkpoint with post-quantum
 (Falcon-512) keys.
 
@@ -18,9 +18,16 @@ Nothing is trusted. Every write is checked against onchain state:
    verified with the BLS12-381 syscalls (SIMD-0388) against RFC 9380
    hash-to-G2. The validator needs nothing beyond the Alpenglow BLS key it
    already has; anyone can submit the transaction.
-2. **Stake.** Each signer's rank and stake come from a final
-   [epoch-stakes](../epoch-stakes) table, which is itself checked against
-   `sol_get_epoch_stake`. The quorum records which table it used.
+2. **Stake.** Each signer's rank and stake come from the
+   [epoch-stakes program](https://github.com/blueshift-gg/epoch-stakes-program)
+   (`Stakes3chUwJJn6hX3Ts5oBP9nJCjd6HRRLyFa1mzYH`, devnet and mainnet). It
+   keeps two accounts at fixed PDAs, `current`
+   (`9rWmn3hLqDRk1o336UPsqCi7hsBys2mAdRcDtMPWDQVa`) and `previous`
+   (`526DWBGBhZJDnsXDNJGHsroXbtQ9TN82WCNLZN4efk7Y`), and only ever writes a
+   complete canonical set, checked against `sol_get_epoch_stake`, rotating
+   `current` into `previous` (zeroed if an epoch was skipped). The program
+   accepts only those two addresses, owned by that program, non-empty and for
+   the right epoch. The quorum records the account used at open.
 3. **Signatures.** `verify` checks each Falcon-512 signature over the 126-byte
    Afterglow attestation message against the signer's registered key, sets its
    bit in the quorum bitmap, and adds its stake. At `signed * 10000 >= total *
@@ -80,9 +87,13 @@ check and does not enforce the 64-slot cadence.
 
 1. `init_latest`, once: creates the `Latest` PDA `["latest"]`.
 2. `open(message)`: creates `Quorum` at `["quorum", slot LE, sha256(message)]`
-   against the final epoch-stakes table for the slot's epoch.
+   against whichever of `current` / `previous` holds the slot's epoch
+   (`count > 0`); it stores the epoch, the total stake and that address.
 3. `verify`, repeatedly: up to 5 `(rank u16, signature[666])` items with the
-   signers' `FalconKey` accounts. Already-signed ranks are skipped, so racing
+   signers' `FalconKey` accounts, and `current` or `previous`: whichever now
+   holds the quorum's epoch with the same total stake (after the stakes
+   program rotates, the set is in `previous`; the address recorded at open
+   need not match). Already-signed ranks are skipped, so racing
    cranks do not fail. Verifying after finalization is allowed and adds
    signers. The batch that reaches 60% advances `Latest` if the slot is newer.
 4. `close`: once `Latest` has a newer slot, anyone can close a quorum; rent
@@ -107,7 +118,9 @@ For the sidecar and API; there is no standalone CLI.
   messages with hints (`sign_register`, `sign_reregister`; serializable, so a
   validator can sign offline and anyone can submit), and Falcon-signed payloads
   for rotate, cancel and recovery.
-- `quorum::plan_batches`: from an epoch-stakes table and `(vote, signature)`
+- `quorum::plan_batches`: from an epoch-stakes set
+  (`pq_quorum::stakes::StakeSet::parse_data` over `current` / `previous`
+  data) and `(vote, signature)`
   pairs, drop repeat signers and any pair the `accept(&vote, &sig)` predicate
   rejects, order by rank and batch 5 per `verify` until 60% is reached.
   One invalid signature fails a whole `verify` transaction, so screen with
@@ -144,7 +157,9 @@ let total_stake = q.total_stake();
 
 `Latest` is created by anyone, so check the account address is the
 `["latest"]` PDA. Use `Quorum::has_signed(rank)` to test an individual
-validator (rank is its index in the epoch-stakes table).
+validator (rank is its index in the epoch-stakes set for `q.epoch()`).
+`pq_quorum::stakes` reads the `current` / `previous` layout (constants,
+`StakeSet::parse(address, owner, data)`, `entry(rank)`).
 
 ## IDL
 
@@ -180,7 +195,7 @@ call in a TXv1 transaction (`tx::build_v1`, sent raw with `sendTransaction`).
 ```
 # Local quorum (solana-cli 4.4.1 test validator, all features active at genesis)
 solana-test-validator --slots-per-epoch 64 --ledger <ledger> --rpc-port 18899 \
-  --bpf-program 66KR3f9vBBs1DRG18E6V7pG7zqyN8ZoKJagQasWWrQp5 ../epoch-stakes/target/deploy/epoch_stakes_program.so \
+  --bpf-program Stakes3chUwJJn6hX3Ts5oBP9nJCjd6HRRLyFa1mzYH ../epoch-stakes-program/target/deploy/epoch_stakes_program.so \
   --bpf-program 9N2YhE1G6m2ZVUj7VTeG1NTEsnQZdgq1zp2pa72xggRc target/deploy/pq_quorum_program.so
 cargo run --release -p pq-quorum-client --example e2e -- local \
   --rpc http://127.0.0.1:18899 --ledger <ledger> --dir <scratch>
@@ -193,14 +208,19 @@ cargo run --release -p pq-quorum-client --example e2e -- devnet --dir <scratch>
 (BLS key `derive_from_signer(voter, b"alpenglow")` plus proof of possession
 over `"ALPENGLOW" ‖ vote`), delegates 75,000 SOL to each, registers them and
 the test validator's own vote account (its BLS key is derived the same way
-from its vote keypair), builds the epoch's table with
-`epoch-stakes crank`, opens a quorum on an Afterglow message for a block in
+from its vote keypair), brings `current` up to the epoch with
+`epoch-stakes-crank` (`--epoch-stakes-bin`, default
+`../epoch-stakes-program/target/release/epoch-stakes-crank`), opens a quorum
+on an Afterglow message for a block in
 that epoch and cranks it as signatures arrive in two waves. The new vote
 accounts hold 23% of stake: they do not vote, and non-voting stake above 1/3
-would stop a single-node cluster from confirming (the epoch-stakes CLI and
+would stop a single-node cluster from confirming (the epoch-stakes crank and
 blockhashes use `confirmed`). The bootstrap validator holds the other 77%.
 
-Results, 2026-12-26 (sizes are wire bytes; CU from `getTransaction`):
+Results, 2026-12-26 (sizes are wire bytes; CU from `getTransaction`). These
+runs predate Pinocchio 0.12 and the switch to the live epoch-stakes program:
+they used the earlier per-builder table prototype
+(`66KR3f9vBBs1DRG18E6V7pG7zqyN8ZoKJagQasWWrQp5`).
 
 **Local** (fresh ledger, one pass, 91 s). Feature checks: TXv1, SIMD-0387,
 Vote State v4, BLS12-381 syscalls and SIMD-0464 all active at genesis.

@@ -7,7 +7,6 @@ license.workspace = true
 publish = false
 
 [dependencies]
-epoch-stakes = { path = "../../epoch-stakes/crates/epoch-stakes" }
 hex = "0.4"
 pq-quorum = { path = "../crates/pq-quorum" }
 pq-quorum-bls = { path = "../crates/bls", features = ["std"] }

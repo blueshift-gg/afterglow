@@ -17,6 +17,49 @@ pub const PROGRAM: Pubkey = Pubkey::new_from_array(pq_quorum::ID);
 pub const SYSTEM: Pubkey = Pubkey::new_from_array([0; 32]);
 pub const VOTE_PROGRAM: Pubkey = Pubkey::new_from_array(pq_quorum_program::VOTE_PROGRAM_ID);
 
+pub const CURRENT: Pubkey = Pubkey::new_from_array(pq_quorum::stakes::STAKES_CURRENT);
+pub const PREVIOUS: Pubkey = Pubkey::new_from_array(pq_quorum::stakes::STAKES_PREVIOUS);
+pub const STAKES_PROGRAM: Pubkey = Pubkey::new_from_array(pq_quorum::stakes::STAKES_PROGRAM_ID);
+
+/// A `current` / `previous` account in the live epoch-stakes program's
+/// layout (`epoch ‖ total ‖ count ‖ 3 indices ‖ stakes[n] ‖ addresses[n]`),
+/// followed by zero padding like the real, pre-grown accounts.
+pub fn stakes_account(entries: &[(Pubkey, u64)], epoch: u64) -> Account {
+    let total: u64 = entries.iter().map(|e| e.1).sum();
+    let index = |num: u128, den: u128, strict: bool| -> u16 {
+        let mut cum = 0u128;
+        for (i, e) in entries.iter().enumerate() {
+            cum += e.1 as u128;
+            let t = total as u128 * num;
+            if (strict && cum * den > t) || (!strict && cum * den >= t) {
+                return i as u16;
+            }
+        }
+        0
+    };
+    let mut d = Vec::new();
+    d.extend_from_slice(&epoch.to_le_bytes());
+    d.extend_from_slice(&total.to_le_bytes());
+    d.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    d.extend_from_slice(&index(2, 3, true).to_le_bytes());
+    d.extend_from_slice(&index(3, 5, false).to_le_bytes());
+    d.extend_from_slice(&index(4, 5, false).to_le_bytes());
+    for e in entries {
+        d.extend_from_slice(&e.1.to_le_bytes());
+    }
+    for e in entries {
+        d.extend_from_slice(e.0.as_ref());
+    }
+    d.resize(d.len() + 400, 0);
+    Account {
+        lamports: 1_000_000_000,
+        data: d,
+        owner: STAKES_PROGRAM,
+        executable: false,
+        rent_epoch: 0,
+    }
+}
+
 /// `VoteStateV4::size_of()` (solana-vote-interface 10.0.0).
 pub const VOTE_V4_LEN: usize = 3762;
 

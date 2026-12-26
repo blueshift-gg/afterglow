@@ -22,7 +22,8 @@ pub const LIGHT_CU: u32 = 300_000;
 
 /// Loaded-accounts-data limit for every pq-quorum transaction. The program's
 /// own ProgramData account (about 195 KB) counts against it, on top of the
-/// quorum, table (28 KB for 690 validators), latest and 5 keys; 128 KiB
+/// quorum, stake account (about 30 KB for 690 validators), latest and 5
+/// keys; 128 KiB
 /// failed live with `MaxLoadedAccountsDataSizeExceeded`.
 pub const DEFAULT_LOADED_DATA_LIMIT: u32 = 512 * 1024;
 

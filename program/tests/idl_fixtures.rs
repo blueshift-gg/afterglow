@@ -14,31 +14,6 @@ use solana_instruction::{AccountMeta, Instruction};
 use solana_keypair::Keypair;
 use solana_pubkey::Pubkey;
 
-fn table_account(entries: &[(Pubkey, u64)]) -> Account {
-    use epoch_stakes::*;
-    let total: u64 = entries.iter().map(|e| e.1).sum();
-    let mut d = vec![0u8; HEADER_LEN + entries.len() * ENTRY_LEN];
-    d[..8].copy_from_slice(MAGIC);
-    d[OFF_TOTAL..OFF_TOTAL + 8].copy_from_slice(&total.to_le_bytes());
-    d[OFF_SUMMED..OFF_SUMMED + 8].copy_from_slice(&total.to_le_bytes());
-    d[OFF_COUNT..OFF_COUNT + 4].copy_from_slice(&(entries.len() as u32).to_le_bytes());
-    d[OFF_STATUS] = STATUS_FINAL;
-    d[OFF_BUMP] = 255;
-    d[OFF_PAYER..OFF_PAYER + 32].copy_from_slice(&[7u8; 32]);
-    for (i, (vote, stake)) in entries.iter().enumerate() {
-        let o = HEADER_LEN + i * ENTRY_LEN;
-        d[o..o + 32].copy_from_slice(vote.as_ref());
-        d[o + 32..o + 40].copy_from_slice(&stake.to_le_bytes());
-    }
-    Account {
-        lamports: 1_000_000_000,
-        data: d,
-        owner: Pubkey::new_from_array(epoch_stakes::ID),
-        executable: false,
-        rent_epoch: 0,
-    }
-}
-
 #[test]
 fn write_idl_fixtures() {
     let m = mollusk();
@@ -46,7 +21,7 @@ fn write_idl_fixtures() {
     let bls = bls_keypair(&voter);
     let vote = Pubkey::new_unique();
     let payer = Pubkey::new_unique();
-    let table = Pubkey::new_unique();
+    let table = CURRENT;
     let falcon = falcon_pda(&vote).0;
     let latest = Pubkey::find_program_address(&[pq_quorum::LATEST_SEED], &PROGRAM).0;
 
@@ -56,7 +31,7 @@ fn write_idl_fixtures() {
     let mut accounts: HashMap<Pubkey, Account> = HashMap::new();
     accounts.insert(payer, Account::new(100_000_000_000, 0, &SYSTEM));
     accounts.insert(vote, vote_account_v4(Some(bls_pubkey(&bls))));
-    accounts.insert(table, table_account(&entries));
+    accounts.insert(table, stakes_account(&entries, 0));
 
     let run = |accounts: &mut HashMap<Pubkey, Account>, ix: &Instruction| {
         let (sys_key, sys_acc) = keyed_account_for_system_program();
@@ -67,7 +42,10 @@ fn write_idl_fixtures() {
                 if a.pubkey == sys_key {
                     (sys_key, sys_acc.clone())
                 } else {
-                    (a.pubkey, accounts.get(&a.pubkey).cloned().unwrap_or_default())
+                    (
+                        a.pubkey,
+                        accounts.get(&a.pubkey).cloned().unwrap_or_default(),
+                    )
                 }
             })
             .collect();
@@ -146,7 +124,11 @@ fn write_idl_fixtures() {
 
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/idl-fixtures");
     std::fs::create_dir_all(&dir).unwrap();
-    for (name, key) in [("falcon_key", falcon), ("quorum", quorum), ("latest", latest)] {
+    for (name, key) in [
+        ("falcon_key", falcon),
+        ("quorum", quorum),
+        ("latest", latest),
+    ] {
         let acc = &accounts[&key];
         assert_eq!(acc.owner, PROGRAM);
         std::fs::write(dir.join(format!("{name}.bin")), &acc.data).unwrap();

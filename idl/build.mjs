@@ -38,6 +38,9 @@ import {
 
 const PROGRAM_ID = '9N2YhE1G6m2ZVUj7VTeG1NTEsnQZdgq1zp2pa72xggRc';
 const SYSTEM_PROGRAM = '11111111111111111111111111111111';
+// Live epoch-stakes program (Stakes3chUwJJn6hX3Ts5oBP9nJCjd6HRRLyFa1mzYH): ["stake", "current"] / ["stake", "previous"].
+const STAKES_CURRENT = '9rWmn3hLqDRk1o336UPsqCi7hsBys2mAdRcDtMPWDQVa';
+const STAKES_PREVIOUS = '526DWBGBhZJDnsXDNJGHsroXbtQ9TN82WCNLZN4efk7Y';
 
 // crates/pq-quorum/src/lib.rs
 const FALCON_KEY_DISC = [0x37, 0x05, 0xb0, 0x38, 0xd5, 0xde, 0xb8, 0x2a];
@@ -112,14 +115,17 @@ const falconKey = accountNode({
 
 const quorum = accountNode({
   name: 'quorum',
-  docs: ['Stake-weighted Falcon signatures over one Afterglow checkpoint message. Final at >= 60% of the table total.'],
+  docs: ['Stake-weighted Falcon signatures over one Afterglow checkpoint message. Final at >= 60% of the epoch total stake.'],
   pda: pdaLinkNode('quorum'),
   discriminators: [discriminator(QUORUM_DISC)],
   data: structTypeNode([
     discField(QUORUM_DISC),
     structFieldTypeNode({ name: 'slot', type: u64 }),
     structFieldTypeNode({ name: 'epoch', type: u64 }),
-    structFieldTypeNode({ name: 'table', type: publicKeyTypeNode(), docs: ['The epoch-stakes table used.'] }),
+    structFieldTypeNode({ name: 'table', type: publicKeyTypeNode(), docs: [
+      'The epoch-stakes account (current or previous) passed at open. Informational: verify accepts either',
+      'account while it holds this epoch and totalStake.',
+    ] }),
     structFieldTypeNode({ name: 'totalStake', type: u64 }),
     structFieldTypeNode({ name: 'signedStake', type: u64 }),
     structFieldTypeNode({ name: 'signers', type: u32, docs: ['Count of set bits in the bitmap.'] }),
@@ -127,11 +133,11 @@ const quorum = accountNode({
     structFieldTypeNode({ name: 'bump', type: u8 }),
     structFieldTypeNode({ name: 'opener', type: publicKeyTypeNode(), docs: ['Paid the rent and receives it on close.'] }),
     structFieldTypeNode({ name: 'message', type: fixedBytes(MESSAGE_LEN), docs: ['The Afterglow attestation message.'] }),
-    structFieldTypeNode({ name: 'bitmapLen', type: u32, docs: ['Number of table ranks the bitmap covers (not bytes).'] }),
+    structFieldTypeNode({ name: 'bitmapLen', type: u32, docs: ['Number of stake-set ranks the bitmap covers (not bytes).'] }),
     structFieldTypeNode({
       name: 'bitmap',
       type: bytesTypeNode(),
-      docs: ['To the end of the account: ceil(bitmapLen / 8) bytes. Bit i (LSB first within each byte) = table rank i has signed.'],
+      docs: ['To the end of the account: ceil(bitmapLen / 8) bytes. Bit i (LSB first within each byte) = stake-set rank i has signed.'],
     }),
   ]),
 });
@@ -215,12 +221,19 @@ const instructions = [
     '"pq-quorum-recovery-v1" || program || vote || enabled || counter. Disabling clears any pending re-registration.',
   ], [falconKeyAcc()], [arg('enabled', booleanTypeNode(u8)), bytesArg('signature', FALCON_SIG_LEN)]),
   ix('open', 6, [
-    'Open a quorum for a checkpoint message against a final epoch-stakes table for its epoch.',
+    'Open a quorum for a checkpoint message against the epoch-stakes program\'s current or previous account,',
+    'whichever holds the epoch of the message slot.',
     'The quorum PDA is ["quorum", slot LE, sha256(message)].',
   ], [
     payer('Pays rent and receives it back on close.'),
     instructionAccountNode({ name: 'quorum', isSigner: false, isWritable: true }),
-    instructionAccountNode({ name: 'table', isSigner: false, isWritable: false, docs: ['Final epoch-stakes table for the message epoch.'] }),
+    instructionAccountNode({
+      name: 'table',
+      isSigner: false,
+      isWritable: false,
+      defaultValue: publicKeyValueNode(STAKES_CURRENT),
+      docs: [`Epoch-stakes current (${STAKES_CURRENT}) or previous (${STAKES_PREVIOUS}) holding the message epoch.`],
+    }),
     sys,
   ], [bytesArg('message', MESSAGE_LEN, 'Afterglow attestation message.')]),
   ix('verify', 7, [
@@ -228,12 +241,17 @@ const instructions = [
     'accounts in item order (remaining accounts). A batch that reaches 60% finalizes the quorum and advances Latest if newer.',
   ], [
     instructionAccountNode({ name: 'quorum', isSigner: false, isWritable: true }),
-    instructionAccountNode({ name: 'table', isSigner: false, isWritable: false }),
+    instructionAccountNode({
+      name: 'table',
+      isSigner: false,
+      isWritable: false,
+      docs: ['Epoch-stakes current or previous holding the quorum epoch and total stake (previous after a rotation).'],
+    }),
     instructionAccountNode({ name: 'latest', isSigner: false, isWritable: true, defaultValue: latestDefault }),
   ], [
     arg('items', arrayTypeNode(
       structTypeNode([
-        structFieldTypeNode({ name: 'rank', type: u16, docs: ['Rank in the epoch-stakes table.'] }),
+        structFieldTypeNode({ name: 'rank', type: u16, docs: ['Index in the epoch-stakes set (stake desc, vote asc).'] }),
         structFieldTypeNode({ name: 'signature', type: fixedBytes(FALCON_SIG_LEN) }),
       ]),
       remainderCountNode(),
@@ -269,9 +287,9 @@ const errors = [
   ['noPending', 'There is no pending re-registration'],
   ['tooEarly', 'Too early for this action'],
   ['pendingMismatch', 'The key does not match the pending hash'],
-  ['wrongTable', 'The epoch-stakes table is wrong for this quorum'],
-  ['tableNotFinal', 'The epoch-stakes table is not final'],
-  ['wrongEpoch', 'The table is not for the epoch of the slot'],
+  ['wrongTable', 'The stake account is not epoch-stakes current/previous, or its total stake differs from the quorum'],
+  ['tableNotFinal', 'The stake account is empty (count == 0)'],
+  ['wrongEpoch', 'The stake account holds another epoch'],
   ['badRank', 'The rank is out of range'],
   ['voteMismatch', 'The Falcon key is not the vote account at that rank'],
   ['tooManySignatures', 'At most 5 signatures per verify'],
