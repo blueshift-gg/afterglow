@@ -1,5 +1,27 @@
 [package]
 name = "pq-quorum-client"
+description = "Sidecar client for pq-quorum: instruction builders, registration signing, batch planning, TXv1 encoding."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish = false
+
+[dependencies]
+epoch-stakes = { path = "../../epoch-stakes/crates/epoch-stakes" }
+hex = "0.4"
+pq-quorum = { path = "../crates/pq-quorum" }
+pq-quorum-bls = { path = "../crates/bls", features = ["std"] }
+pqcrypto-falcon = "0.4"
+pqcrypto-traits = "0.3"
+serde = { version = "1", features = ["derive"] }
+sha2 = "0.10"
+solana-bls-signatures = { version = "4.1.0", features = ["solana-signer-derive"] }
+solana-hash = "4"
+solana-instruction = "4"
+solana-keypair = "4"
+solana-message = { version = "6", features = ["wincode"] }
+solana-pubkey = { version = "4.1", features = ["curve25519"] }
+solana-signer = "4"
+
+[dev-dependencies]
+serde_json = "1"

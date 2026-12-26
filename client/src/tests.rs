@@ -1,0 +1,283 @@
+use crate::{ix, quorum::plan_batches, registration::*, tx};
+use epoch_stakes::Table;
+use solana_bls_signatures::{SignatureCompressed, VerifiableSignature};
+use solana_hash::Hash;
+use solana_instruction::Instruction;
+use solana_keypair::Keypair;
+use solana_pubkey::Pubkey;
+use solana_signer::Signer;
+
+fn unique_hash() -> Hash {
+    Hash::new_from_array(Pubkey::new_unique().to_bytes())
+}
+
+fn falcon_pk() -> Vec<u8> {
+    use pqcrypto_traits::sign::PublicKey as _;
+    pqcrypto_falcon::falcon512::keypair().0.as_bytes().to_vec()
+}
+
+fn table_bytes(stakes: &[(Pubkey, u64)]) -> Vec<u8> {
+    let total: u64 = stakes.iter().map(|s| s.1).sum();
+    let mut d = vec![0u8; 80];
+    d[..8].copy_from_slice(b"EPSTAKE1");
+    d[16..24].copy_from_slice(&total.to_le_bytes());
+    d[24..32].copy_from_slice(&total.to_le_bytes());
+    d[32..36].copy_from_slice(&(stakes.len() as u32).to_le_bytes());
+    d[36] = 1;
+    for (v, s) in stakes {
+        d.extend_from_slice(v.as_ref());
+        d.extend_from_slice(&s.to_le_bytes());
+    }
+    d
+}
+
+#[test]
+fn register_payload_verifies() {
+    let voter = Keypair::new();
+    let vote = Pubkey::new_unique();
+    let pk = falcon_pk();
+    let r = sign_register(&voter, vote, &pk);
+    assert_eq!(r.vote, vote);
+    assert_eq!(r.falcon_pubkey, pk);
+
+    use sha2::Digest;
+    let hash: [u8; 32] = sha2::Sha256::digest(&pk).into();
+    let msg = pq_quorum::register_message(&pq_quorum::ID, &vote.to_bytes(), &hash, 0);
+    let bls = solana_bls_signatures::Keypair::derive_from_signer(&voter, b"alpenglow").unwrap();
+    let sig = SignatureCompressed(r.bls_signature);
+    sig.verify(&bls.public, &msg).unwrap();
+    assert_eq!(
+        r.hints,
+        pq_quorum_bls::compute::compute_hints(&msg, pq_quorum::BLS_DST).to_bytes()
+    );
+}
+
+#[test]
+fn signed_registration_json_roundtrip() {
+    let voter = Keypair::new();
+    let r = sign_reregister(&voter, Pubkey::new_unique(), &falcon_pk(), 3);
+    let json = serde_json::to_string(&r).unwrap();
+    assert!(json.contains(&hex::encode(r.bls_signature)));
+    let back: SignedRegistration = serde_json::from_str(&json).unwrap();
+    assert_eq!(back, r);
+}
+
+fn build(ixs: &[Instruction], cu: u32) -> Vec<u8> {
+    let payer = Keypair::new();
+    tx::build_v1(&payer, ixs, unique_hash(), cu, 128 * 1024)
+}
+
+#[test]
+fn register_tx_fits() {
+    let voter = Keypair::new();
+    let vote = Pubkey::new_unique();
+    let r = sign_register(&voter, vote, &falcon_pk());
+    let payer = Keypair::new();
+    let i = ix::register(&payer.pubkey(), &r);
+    let bytes = tx::build_v1(&payer, &[i], unique_hash(), tx::REGISTER_CU, 128 * 1024);
+    println!("register tx: {} bytes", bytes.len());
+    assert!(bytes.len() <= tx::MAX_TX_LEN);
+}
+
+#[test]
+fn verify_tx_with_five_signatures_fits() {
+    let items: Vec<(u16, Pubkey, [u8; 666])> = (0..5)
+        .map(|i| (i as u16, Pubkey::new_unique(), [7u8; 666]))
+        .collect();
+    let i = ix::verify(
+        &ix::quorum_address(9, &[0u8; 126]),
+        &Pubkey::new_unique(),
+        &items,
+    );
+    let bytes = build(&[i], tx::VERIFY_CU);
+    println!("verify tx: {} bytes", bytes.len());
+    assert!(bytes.len() <= tx::MAX_TX_LEN);
+}
+
+#[test]
+fn build_v1_roundtrips_with_config() {
+    use solana_message::v1;
+    let i = ix::close(&Pubkey::new_unique(), &Pubkey::new_unique());
+    let payer = Keypair::new();
+    let bytes = tx::build_v1(&payer, &[i], unique_hash(), 123_456, 65_536);
+    // message ‖ one 64-byte signature
+    let msg_bytes = &bytes[1..bytes.len() - 64];
+    let m = v1::deserialize(msg_bytes).unwrap();
+    assert_eq!(bytes[0], v1::V1_PREFIX);
+    assert_eq!(m.config.compute_unit_limit, Some(123_456));
+    assert_eq!(m.config.loaded_accounts_data_size_limit, Some(65_536));
+    assert_eq!(m.fee_payer(), Some(&payer.pubkey()));
+    let sig = solana_signer::Signer::sign_message(&payer, &bytes[..bytes.len() - 64]);
+    assert_eq!(sig.as_ref(), &bytes[bytes.len() - 64..]);
+}
+
+#[test]
+fn plan_batches_orders_by_rank_and_stops_at_threshold() {
+    // 10 validators, stake 100,90,...,10 (total 550); 60% = 330.
+    let votes: Vec<Pubkey> = (0..10).map(|_| Pubkey::new_unique()).collect();
+    let stakes: Vec<(Pubkey, u64)> = votes
+        .iter()
+        .enumerate()
+        .map(|(i, v)| (*v, 100 - 10 * i as u64))
+        .collect();
+    let data = table_bytes(&stakes);
+    let table = Table::parse_any(&data).unwrap();
+    // Submit in reverse order, all registered.
+    let sigs: Vec<_> = votes.iter().rev().map(|v| (*v, [1u8; 666])).collect();
+    let batches = plan_batches(&table, &|_| true, &sigs);
+    let flat: Vec<_> = batches.iter().flatten().collect();
+    // 100+90+80+70 = 340 >= 330 after 4 signers.
+    assert_eq!(flat.len(), 4);
+    assert_eq!(batches.len(), 1);
+    for (i, (rank, vote, _)) in flat.iter().enumerate() {
+        assert_eq!(*rank as usize, i);
+        assert_eq!(*vote, votes[i]);
+    }
+}
+
+#[test]
+fn plan_batches_chunks_of_five() {
+    let votes: Vec<Pubkey> = (0..20).map(|_| Pubkey::new_unique()).collect();
+    let stakes: Vec<_> = votes.iter().map(|v| (*v, 10u64)).collect();
+    let data = table_bytes(&stakes);
+    let table = Table::parse_any(&data).unwrap();
+    let sigs: Vec<_> = votes.iter().map(|v| (*v, [1u8; 666])).collect();
+    let batches = plan_batches(&table, &|_| true, &sigs);
+    // 12 of 20 needed.
+    assert_eq!(
+        batches.iter().map(Vec::len).collect::<Vec<_>>(),
+        vec![5, 5, 2]
+    );
+}
+
+#[test]
+fn plan_batches_drops_unregistered_and_duplicates() {
+    let votes: Vec<Pubkey> = (0..4).map(|_| Pubkey::new_unique()).collect();
+    let stakes: Vec<_> = votes.iter().map(|v| (*v, 10u64)).collect();
+    let data = table_bytes(&stakes);
+    let table = Table::parse_any(&data).unwrap();
+    let stranger = Pubkey::new_unique();
+    let sigs = vec![
+        (votes[0], [1u8; 666]),
+        (votes[0], [2u8; 666]),
+        (stranger, [3u8; 666]),
+        (votes[1], [4u8; 666]),
+        (votes[2], [5u8; 666]),
+    ];
+    let unreg = votes[1];
+    let batches = plan_batches(&table, &|v| *v != unreg, &sigs);
+    let flat: Vec<_> = batches.into_iter().flatten().collect();
+    assert_eq!(flat.len(), 2);
+    assert_eq!(flat[0].1, votes[0]);
+    assert_eq!(flat[0].2, [1u8; 666]); // first occurrence wins
+    assert_eq!(flat[1].1, votes[2]);
+}
+
+#[test]
+fn instruction_layouts_match_program() {
+    let payer = Pubkey::new_unique();
+    let vote = Pubkey::new_unique();
+    let voter = Keypair::new();
+    let pk = falcon_pk();
+    let r = sign_register(&voter, vote, &pk);
+
+    let i = ix::register(&payer, &r);
+    assert_eq!(i.data.len(), 1 + 897 + 96 + 576);
+    assert_eq!(i.data[0], pq_quorum::REGISTER);
+    assert_eq!(i.program_id, Pubkey::new_from_array(pq_quorum::ID));
+    let keys: Vec<_> = i
+        .accounts
+        .iter()
+        .map(|a| (a.pubkey, a.is_signer, a.is_writable))
+        .collect();
+    assert_eq!(
+        keys,
+        vec![
+            (payer, true, true),
+            (vote, false, false),
+            (ix::falcon_key_address(&vote), false, true),
+            (Pubkey::default(), false, false),
+        ]
+    );
+
+    let i = ix::rotate(&vote, &pk, &[0u8; 666]);
+    assert_eq!(
+        (i.data.len(), i.data[0]),
+        (1 + 897 + 666, pq_quorum::ROTATE)
+    );
+    assert_eq!(i.accounts.len(), 1);
+    assert!(i.accounts[0].is_writable && !i.accounts[0].is_signer);
+
+    let i = ix::request_reregister(&r);
+    assert_eq!(
+        (i.data.len(), i.data[0]),
+        (1 + 32 + 96 + 576, pq_quorum::REQUEST_REREGISTER)
+    );
+    assert_eq!(i.accounts.len(), 2);
+    assert_eq!(i.accounts[1].pubkey, vote);
+    assert!(i.accounts[0].is_writable && !i.accounts[1].is_writable);
+
+    let i = ix::cancel_reregister(&vote, &[0u8; 666]);
+    assert_eq!(
+        (i.data.len(), i.data[0]),
+        (1 + 666, pq_quorum::CANCEL_REREGISTER)
+    );
+    let i = ix::finish_reregister(&vote, &pk);
+    assert_eq!(
+        (i.data.len(), i.data[0]),
+        (1 + 897, pq_quorum::FINISH_REREGISTER)
+    );
+    let i = ix::set_bls_recovery(&vote, true, &[0u8; 666]);
+    assert_eq!(
+        (i.data.len(), i.data[0]),
+        (1 + 1 + 666, pq_quorum::SET_BLS_RECOVERY)
+    );
+    assert_eq!(i.data[1], 1);
+
+    let table = Pubkey::new_unique();
+    let mut msg = [0u8; 126];
+    msg[54..62].copy_from_slice(&77u64.to_le_bytes());
+    let i = ix::open(&payer, &table, &msg);
+    assert_eq!((i.data.len(), i.data[0]), (1 + 126, pq_quorum::OPEN));
+    assert_eq!(i.accounts[1].pubkey, ix::quorum_address(77, &msg));
+    assert_eq!(i.accounts.len(), 4);
+
+    let q = ix::quorum_address(77, &msg);
+    let items = vec![(3u16, vote, [9u8; 666]), (4u16, payer, [8u8; 666])];
+    let i = ix::verify(&q, &table, &items);
+    assert_eq!((i.data.len(), i.data[0]), (1 + 2 * 668, pq_quorum::VERIFY));
+    assert_eq!(&i.data[1..3], &3u16.to_le_bytes());
+    assert_eq!(i.accounts.len(), 3 + 2);
+    assert_eq!(i.accounts[2].pubkey, ix::latest_address());
+    assert!(i.accounts[0].is_writable && i.accounts[2].is_writable && !i.accounts[1].is_writable);
+    assert_eq!(i.accounts[3].pubkey, ix::falcon_key_address(&vote));
+    assert!(!i.accounts[3].is_writable);
+
+    let i = ix::close(&q, &payer);
+    assert_eq!((i.data.len(), i.data[0]), (1, pq_quorum::CLOSE));
+    assert_eq!(i.accounts.len(), 3);
+    let i = ix::init_latest(&payer);
+    assert_eq!((i.data.len(), i.data[0]), (1, pq_quorum::INIT_LATEST));
+    assert_eq!(i.accounts.len(), 3);
+}
+
+#[test]
+fn falcon_payloads_are_padded_666() {
+    use pqcrypto_traits::sign::PublicKey as _;
+    let (pk, sk) = pqcrypto_falcon::falcon512::keypair();
+    let vote = Pubkey::new_unique();
+    let new_pk = falcon_pk();
+    let s = sign_rotate(&sk, &vote, &new_pk, 2);
+    assert_eq!(s[0], 0x39);
+    // Verifies with PQClean over the rotate message (strip trailing zero pad).
+    use pqcrypto_traits::sign::DetachedSignature as _;
+    use sha2::Digest;
+    let h: [u8; 32] = sha2::Sha256::digest(&new_pk).into();
+    let msg = pq_quorum::rotate_message(&pq_quorum::ID, &vote.to_bytes(), &h, 2);
+    let end = s.iter().rposition(|b| *b != 0).unwrap() + 1;
+    let sig = pqcrypto_falcon::falcon512::DetachedSignature::from_bytes(&s[..end]).unwrap();
+    assert!(pqcrypto_falcon::falcon512::verify_detached_signature(&sig, &msg, &pk).is_ok());
+    let _ = pk.as_bytes();
+    assert_eq!(sign_cancel(&sk, &vote, &[5u8; 32], 1)[0], 0x39);
+    assert_eq!(sign_recovery(&sk, &vote, true, 1)[0], 0x39);
+}

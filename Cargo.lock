@@ -1074,6 +1074,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e17592d60ebacc7d5e169f4663c5f84f9161cc90328abcfe8456f41e4dfcb284"
 
 [[package]]
+name = "hex"
+version = "0.4.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
+
+[[package]]
 name = "hmac"
 version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1340,7 +1346,7 @@ dependencies = [
  "solana-instructions-sysvar",
  "solana-loader-v3-interface",
  "solana-logger",
- "solana-message",
+ "solana-message 5.1.0",
  "solana-precompile-error",
  "solana-program-error",
  "solana-program-runtime",
@@ -1585,6 +1591,24 @@ dependencies = [
 [[package]]
 name = "pq-quorum-client"
 version = "0.1.0"
+dependencies = [
+ "epoch-stakes",
+ "hex",
+ "pq-quorum",
+ "pq-quorum-bls",
+ "pqcrypto-falcon",
+ "pqcrypto-traits",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "solana-bls-signatures",
+ "solana-hash",
+ "solana-instruction 4.0.0",
+ "solana-keypair",
+ "solana-message 6.0.0",
+ "solana-pubkey 4.4.0",
+ "solana-signer",
+]
 
 [[package]]
 name = "pq-quorum-program"
@@ -2599,6 +2623,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "solana-message"
+version = "6.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e850dc12128011de32eaee7628faf59d94d6366ffa25a986714d8449eed65ac5"
+dependencies = [
+ "solana-address 2.10.0",
+ "solana-hash",
+ "solana-instruction 4.0.0",
+ "solana-sanitize",
+ "solana-sdk-ids",
+ "solana-short-vec",
+ "solana-transaction-error",
+ "wincode",
+]
+
+[[package]]
 name = "solana-msg"
 version = "3.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2726,7 +2766,7 @@ dependencies = [
  "solana-instruction-error 3.1.0",
  "solana-last-restart-slot",
  "solana-loader-v3-interface",
- "solana-message",
+ "solana-message 5.1.0",
  "solana-program-entrypoint",
  "solana-pubkey 4.4.0",
  "solana-rent",
@@ -2890,6 +2930,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "01afca2d63fff9bb19b61ee09ecc0a7a570b949aee24544d4dc4301a78887d06"
 
 [[package]]
+name = "solana-short-vec"
+version = "3.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c75782529cc4521114c1ecd71c7e2cdebd41a6fe9844b5d088fd36ef08c57c36"
+dependencies = [
+ "wincode",
+]
+
+[[package]]
 name = "solana-signature"
 version = "3.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2998,7 +3047,7 @@ dependencies = [
  "solana-instructions-sysvar",
  "solana-loader-v3-interface",
  "solana-loader-v4-interface",
- "solana-message",
+ "solana-message 5.1.0",
  "solana-nonce",
  "solana-nonce-account",
  "solana-program-entrypoint",
@@ -3075,7 +3124,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1e1d4d6932de8290b7835f9926281c210291718e14732f5a736ae31ca54e2e47"
 dependencies = [
  "solana-hash",
- "solana-message",
+ "solana-message 5.1.0",
  "solana-pubkey 4.4.0",
  "solana-sdk-ids",
  "solana-signature",
@@ -3231,7 +3280,7 @@ dependencies = [
  "solana-hash",
  "solana-instruction 4.0.0",
  "solana-instruction-error 3.1.0",
- "solana-message",
+ "solana-message 5.1.0",
  "solana-sanitize",
  "solana-sdk-ids",
  "solana-signature",
