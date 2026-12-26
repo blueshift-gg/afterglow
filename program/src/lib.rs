@@ -6,8 +6,13 @@
 //!   in the vote account. The program checks RFC 9380 hash-to-G2 from client
 //!   hints and the pairing equation with the BLS12-381 syscalls, then stores
 //!   the key in prepared (NTT) form.
+//! - `open` / `verify` / `close` prove that >= 60% of an epoch's stake (per a
+//!   final epoch-stakes table) signed an Afterglow checkpoint message with
+//!   registered Falcon keys; `Latest` (`init_latest`) records the newest
+//!   finalized quorum.
 
 pub mod bls;
+pub mod quorum;
 pub mod registry;
 
 use pinocchio::{
@@ -15,7 +20,8 @@ use pinocchio::{
     ProgramResult,
 };
 use pq_quorum::{
-    CANCEL_REREGISTER, FINISH_REREGISTER, REGISTER, REQUEST_REREGISTER, ROTATE, SET_BLS_RECOVERY,
+    CANCEL_REREGISTER, CLOSE, FINISH_REREGISTER, INIT_LATEST, OPEN, REGISTER, REQUEST_REREGISTER,
+    ROTATE, SET_BLS_RECOVERY, VERIFY,
 };
 
 entrypoint!(process);
@@ -53,6 +59,7 @@ pub enum Error {
     WrongSlot,
     WrongOpener,
     NotOwned,
+    AlreadyInitialized,
 }
 
 impl From<Error> for ProgramError {
@@ -71,6 +78,10 @@ pub fn process(program_id: &Pubkey, accounts: &[AccountInfo], data: &[u8]) -> Pr
         Some((&CANCEL_REREGISTER, rest)) => registry::cancel_reregister(program_id, accounts, rest),
         Some((&FINISH_REREGISTER, rest)) => registry::finish_reregister(program_id, accounts, rest),
         Some((&SET_BLS_RECOVERY, rest)) => registry::set_bls_recovery(program_id, accounts, rest),
+        Some((&OPEN, rest)) => quorum::open(program_id, accounts, rest),
+        Some((&VERIFY, rest)) => quorum::verify(program_id, accounts, rest),
+        Some((&CLOSE, rest)) => quorum::close(program_id, accounts, rest),
+        Some((&INIT_LATEST, rest)) => quorum::init_latest(program_id, accounts, rest),
         _ => Err(Error::BadInstruction.into()),
     }
 }

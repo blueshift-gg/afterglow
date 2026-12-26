@@ -1,0 +1,795 @@
+#![allow(deprecated)] // solana_account::Account::new in fixtures
+
+mod common;
+
+use std::collections::HashMap;
+
+use common::*;
+use mollusk_svm::program::keyed_account_for_system_program;
+use mollusk_svm::result::InstructionResult;
+use mollusk_svm::Mollusk;
+use pq_quorum::{Latest, Quorum};
+use solana_account::Account;
+use solana_falcon512::Falcon512Pubkey;
+use solana_instruction::{AccountMeta, Instruction};
+use solana_pubkey::Pubkey;
+
+type Sk = pqcrypto_falcon::falcon512::SecretKey;
+
+const STAKES_JSON: &str = include_str!("fixtures/stakes.json");
+
+/// The 690 stakes of a mainnet epoch (1123), most first.
+fn mainnet_stakes() -> Vec<u64> {
+    STAKES_JSON
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .split(',')
+        .map(|s| s.trim().parse().unwrap())
+        .collect()
+}
+
+/// A small table where the top two ranks already hold 70% of the stake.
+fn small_stakes() -> Vec<u64> {
+    vec![400, 300, 100, 80, 50, 40, 20, 10]
+}
+
+struct Validator {
+    vote: Pubkey,
+    stake: u64,
+    sk: Option<Sk>,
+}
+
+/// An epoch-stakes table account written with that program's layout.
+fn table_account(entries: &[(Pubkey, u64)], epoch: u64, status: u8) -> Account {
+    use epoch_stakes::*;
+    let total: u64 = entries.iter().map(|e| e.1).sum();
+    let mut d = vec![0u8; HEADER_LEN + entries.len() * ENTRY_LEN];
+    d[..8].copy_from_slice(MAGIC);
+    d[OFF_EPOCH..OFF_EPOCH + 8].copy_from_slice(&epoch.to_le_bytes());
+    d[OFF_TOTAL..OFF_TOTAL + 8].copy_from_slice(&total.to_le_bytes());
+    d[OFF_SUMMED..OFF_SUMMED + 8].copy_from_slice(&total.to_le_bytes());
+    d[OFF_COUNT..OFF_COUNT + 4].copy_from_slice(&(entries.len() as u32).to_le_bytes());
+    d[OFF_STATUS] = status;
+    d[OFF_BUMP] = 255;
+    d[OFF_PAYER..OFF_PAYER + 32].copy_from_slice(&[7u8; 32]);
+    for (i, (vote, stake)) in entries.iter().enumerate() {
+        let o = HEADER_LEN + i * ENTRY_LEN;
+        d[o..o + 32].copy_from_slice(vote.as_ref());
+        d[o + 32..o + 40].copy_from_slice(&stake.to_le_bytes());
+    }
+    Account {
+        lamports: 1_000_000_000,
+        data: d,
+        owner: Pubkey::new_from_array(epoch_stakes::ID),
+        executable: false,
+        rent_epoch: 0,
+    }
+}
+
+/// A registered FalconKey account for `vote`, written directly.
+fn falcon_key_account(vote: &Pubkey, pk: &[u8]) -> Account {
+    use pq_quorum::*;
+    let prepared = Falcon512Pubkey::<false>::try_from_slice(pk)
+        .unwrap()
+        .try_prepare_pubkey()
+        .unwrap();
+    let mut d = vec![0u8; FALCON_KEY_LEN];
+    d[..8].copy_from_slice(&FALCON_KEY_DISC);
+    d[FK_VOTE..FK_VOTE + 32].copy_from_slice(vote.as_ref());
+    d[FK_COUNTER..FK_COUNTER + 8].copy_from_slice(&1u64.to_le_bytes());
+    d[FK_BLS_RECOVERY] = 1;
+    d[FK_BUMP] = falcon_pda(vote).1;
+    d[FK_PREPARED..FK_PREPARED + PREPARED_LEN].copy_from_slice(&prepared.as_bytes()[..]);
+    Account {
+        lamports: 1_000_000_000,
+        data: d,
+        owner: PROGRAM,
+        executable: false,
+        rent_epoch: 0,
+    }
+}
+
+/// Afterglow's 126-byte attestation message for `slot`.
+fn message(slot: u64, block: u8) -> [u8; 126] {
+    let mut m = [0u8; 126];
+    m[..21].copy_from_slice(b"afterglow-attestation");
+    m[21] = 1;
+    m[22..54].copy_from_slice(&[0x11; 32]);
+    m[54..62].copy_from_slice(&slot.to_le_bytes());
+    m[62..94].copy_from_slice(&[block; 32]);
+    m[94..126].copy_from_slice(&[block ^ 0xff; 32]);
+    m
+}
+
+fn quorum_pda(slot: u64, msg: &[u8]) -> (Pubkey, u8) {
+    Pubkey::find_program_address(
+        &[pq_quorum::QUORUM_SEED, &slot.to_le_bytes(), &sha256(msg)],
+        &PROGRAM,
+    )
+}
+
+fn latest_pda() -> (Pubkey, u8) {
+    Pubkey::find_program_address(&[pq_quorum::LATEST_SEED], &PROGRAM)
+}
+
+fn open_ix(payer: &Pubkey, quorum: &Pubkey, table: &Pubkey, msg: &[u8]) -> Instruction {
+    let mut data = vec![pq_quorum::OPEN];
+    data.extend_from_slice(msg);
+    Instruction::new_with_bytes(
+        PROGRAM,
+        &data,
+        vec![
+            AccountMeta::new(*payer, true),
+            AccountMeta::new(*quorum, false),
+            AccountMeta::new_readonly(*table, false),
+            AccountMeta::new_readonly(SYSTEM, false),
+        ],
+    )
+}
+
+fn init_latest_ix(payer: &Pubkey, latest: &Pubkey) -> Instruction {
+    Instruction::new_with_bytes(
+        PROGRAM,
+        &[pq_quorum::INIT_LATEST],
+        vec![
+            AccountMeta::new(*payer, true),
+            AccountMeta::new(*latest, false),
+            AccountMeta::new_readonly(SYSTEM, false),
+        ],
+    )
+}
+
+/// `items`: `(rank, signature)` in the same order as `keys`.
+fn verify_ix_raw(
+    quorum: &Pubkey,
+    table: &Pubkey,
+    latest: &Pubkey,
+    items: &[(u16, [u8; 666])],
+    keys: &[Pubkey],
+) -> Instruction {
+    let mut data = vec![pq_quorum::VERIFY];
+    for (rank, sig) in items {
+        data.extend_from_slice(&rank.to_le_bytes());
+        data.extend_from_slice(sig);
+    }
+    let mut metas = vec![
+        AccountMeta::new(*quorum, false),
+        AccountMeta::new_readonly(*table, false),
+        AccountMeta::new(*latest, false),
+    ];
+    metas.extend(keys.iter().map(|k| AccountMeta::new_readonly(*k, false)));
+    Instruction::new_with_bytes(PROGRAM, &data, metas)
+}
+
+fn close_ix(quorum: &Pubkey, opener: &Pubkey, latest: &Pubkey) -> Instruction {
+    Instruction::new_with_bytes(
+        PROGRAM,
+        &[pq_quorum::CLOSE],
+        vec![
+            AccountMeta::new(*quorum, false),
+            AccountMeta::new(*opener, false),
+            AccountMeta::new_readonly(*latest, false),
+        ],
+    )
+}
+
+struct Env {
+    m: Mollusk,
+    accounts: HashMap<Pubkey, Account>,
+    payer: Pubkey,
+    /// Table order: stake desc, vote asc.
+    vals: Vec<Validator>,
+    /// Final table for epoch 0 (the epoch of every slot used below).
+    table: Pubkey,
+    latest: Pubkey,
+}
+
+impl Env {
+    /// A final epoch-0 table over `stakes` (sorted desc); the first
+    /// `registered` ranks get Falcon keys. Latest is initialized.
+    fn new(stakes: &[u64], registered: usize) -> Self {
+        let mut vals: Vec<Validator> = stakes
+            .iter()
+            .map(|&stake| Validator {
+                vote: Pubkey::new_unique(),
+                stake,
+                sk: None,
+            })
+            .collect();
+        vals.sort_by(|a, b| b.stake.cmp(&a.stake).then(a.vote.cmp(&b.vote)));
+
+        let mut accounts = HashMap::new();
+        for v in vals.iter_mut().take(registered) {
+            let (pk, sk) = falcon_keypair();
+            accounts.insert(falcon_pda(&v.vote).0, falcon_key_account(&v.vote, &pk));
+            v.sk = Some(sk);
+        }
+        let payer = Pubkey::new_unique();
+        accounts.insert(payer, Account::new(100_000_000_000, 0, &SYSTEM));
+        let mut env = Env {
+            m: mollusk(),
+            accounts,
+            payer,
+            vals,
+            table: Pubkey::new_unique(),
+            latest: latest_pda().0,
+        };
+        env.add_table(env.table, 0, epoch_stakes::STATUS_FINAL);
+        let r = env.run(&init_latest_ix(&env.payer, &env.latest));
+        assert!(r.program_result.is_ok(), "{:?}", r.program_result);
+        env
+    }
+
+    fn add_table(&mut self, key: Pubkey, epoch: u64, status: u8) {
+        let entries: Vec<(Pubkey, u64)> = self.vals.iter().map(|v| (v.vote, v.stake)).collect();
+        self.accounts
+            .insert(key, table_account(&entries, epoch, status));
+    }
+
+    fn run(&mut self, ix: &Instruction) -> InstructionResult {
+        let (sys_key, sys_acc) = keyed_account_for_system_program();
+        let accs: Vec<(Pubkey, Account)> = ix
+            .accounts
+            .iter()
+            .map(|a| {
+                if a.pubkey == sys_key {
+                    (sys_key, sys_acc.clone())
+                } else {
+                    (
+                        a.pubkey,
+                        self.accounts.get(&a.pubkey).cloned().unwrap_or_default(),
+                    )
+                }
+            })
+            .collect();
+        let r = self.m.process_instruction(ix, &accs);
+        if r.program_result.is_ok() {
+            for (k, a) in &r.resulting_accounts {
+                self.accounts.insert(*k, a.clone());
+            }
+        }
+        r
+    }
+
+    fn ok(&mut self, ix: &Instruction) -> InstructionResult {
+        let r = self.run(ix);
+        assert!(r.program_result.is_ok(), "{:?}", r.program_result);
+        r
+    }
+
+    /// Opens the quorum for `msg` against the epoch-0 table.
+    fn open(&mut self, msg: &[u8; 126]) -> Pubkey {
+        let slot = u64::from_le_bytes(msg[54..62].try_into().unwrap());
+        let q = quorum_pda(slot, msg).0;
+        let ix = open_ix(&self.payer, &q, &self.table, msg);
+        let r = self.ok(&ix);
+        println!("open: {} CU", r.compute_units_consumed);
+        q
+    }
+
+    fn quorum<T>(&self, q: &Pubkey, f: impl FnOnce(Quorum) -> T) -> T {
+        let acc = &self.accounts[q];
+        f(Quorum::parse(&acc.owner.to_bytes(), &acc.data).unwrap())
+    }
+
+    fn latest<T>(&self, f: impl FnOnce(Latest) -> T) -> T {
+        let acc = &self.accounts[&self.latest];
+        f(Latest::parse(&acc.owner.to_bytes(), &acc.data).unwrap())
+    }
+
+    fn key(&self, rank: usize) -> Pubkey {
+        falcon_pda(&self.vals[rank].vote).0
+    }
+
+    fn sign(&self, rank: usize, msg: &[u8]) -> [u8; 666] {
+        falcon_sign(self.vals[rank].sk.as_ref().unwrap(), msg)
+    }
+
+    /// A verify ix where rank `r` signs `msg` with its own key.
+    fn verify_ix(&self, q: &Pubkey, msg: &[u8], ranks: &[usize]) -> Instruction {
+        let items: Vec<(u16, [u8; 666])> = ranks
+            .iter()
+            .map(|&r| (r as u16, self.sign(r, msg)))
+            .collect();
+        let keys: Vec<Pubkey> = ranks.iter().map(|&r| self.key(r)).collect();
+        verify_ix_raw(q, &self.table, &self.latest, &items, &keys)
+    }
+
+    fn stake_sum(&self, ranks: impl IntoIterator<Item = usize>) -> u64 {
+        ranks.into_iter().map(|r| self.vals[r].stake).sum()
+    }
+
+    fn total(&self) -> u64 {
+        self.stake_sum(0..self.vals.len())
+    }
+
+    /// Opens and finalizes a quorum for `msg` with ranks 0 and 1 (small table).
+    fn finalize(&mut self, msg: &[u8; 126]) -> Pubkey {
+        let q = self.open(msg);
+        let ix = self.verify_ix(&q, msg, &[0, 1]);
+        self.ok(&ix);
+        assert!(self.quorum(&q, |q| q.is_final()));
+        q
+    }
+}
+
+fn meets(signed: u64, total: u64) -> bool {
+    signed as u128 * 10_000 >= total as u128 * pq_quorum::THRESHOLD_BPS as u128
+}
+
+#[test]
+fn init_latest_writes_empty_latest() {
+    let env = Env::new(&small_stakes(), 0);
+    let acc = &env.accounts[&env.latest];
+    assert_eq!(acc.owner, PROGRAM);
+    assert_eq!(acc.data.len(), pq_quorum::LATEST_LEN);
+    assert_eq!(acc.data[pq_quorum::L_BUMP], latest_pda().1);
+    env.latest(|l| {
+        assert_eq!(l.slot(), 0);
+        assert_eq!(l.quorum(), &[0u8; 32]);
+        assert_eq!(l.message_hash(), &[0u8; 32]);
+    });
+}
+
+#[test]
+fn init_latest_twice_fails() {
+    let mut env = Env::new(&small_stakes(), 0);
+    let ix = init_latest_ix(&env.payer, &env.latest);
+    let r = env.run(&ix);
+    assert_err(&r, Error::AlreadyInitialized);
+}
+
+#[test]
+fn init_latest_rejects_wrong_address() {
+    let mut env = Env::new(&small_stakes(), 0);
+    let ix = init_latest_ix(&env.payer, &Pubkey::new_unique());
+    let r = env.run(&ix);
+    assert_err(&r, Error::WrongPda);
+}
+
+#[test]
+fn open_writes_quorum() {
+    let mut env = Env::new(&small_stakes(), 0);
+    let msg = message(64, 1);
+    let q = env.open(&msg);
+    let acc = &env.accounts[&q];
+    assert_eq!(acc.owner, PROGRAM);
+    assert_eq!(acc.data.len(), pq_quorum::quorum_len(8));
+    assert_eq!(acc.data[pq_quorum::Q_BUMP], quorum_pda(64, &msg).1);
+    let total = env.total();
+    let (table, payer) = (env.table, env.payer);
+    env.quorum(&q, |q| {
+        assert_eq!(q.slot(), 64);
+        assert_eq!(q.epoch(), 0);
+        assert_eq!(q.table(), &table.to_bytes());
+        assert_eq!(q.total_stake(), total);
+        assert_eq!(q.signed_stake(), 0);
+        assert_eq!(q.signers(), 0);
+        assert!(!q.is_final());
+        assert_eq!(q.opener(), &payer.to_bytes());
+        assert_eq!(q.message(), &msg);
+        assert_eq!(q.bitmap_len(), 8);
+        assert!((0..8).all(|r| !q.has_signed(r)));
+    });
+}
+
+#[test]
+fn open_twice_fails() {
+    let mut env = Env::new(&small_stakes(), 0);
+    let msg = message(64, 1);
+    let q = env.open(&msg);
+    let ix = open_ix(&env.payer, &q, &env.table, &msg);
+    let r = env.run(&ix);
+    assert_err(&r, Error::AlreadyInitialized);
+}
+
+#[test]
+fn open_rejects_slot_mismatch() {
+    let mut env = Env::new(&small_stakes(), 0);
+    let msg = message(64, 1);
+    let wrong = quorum_pda(65, &msg).0;
+    let ix = open_ix(&env.payer, &wrong, &env.table, &msg);
+    let r = env.run(&ix);
+    assert_err(&r, Error::WrongPda);
+}
+
+#[test]
+fn open_rejects_building_table() {
+    let mut env = Env::new(&small_stakes(), 0);
+    let building = Pubkey::new_unique();
+    env.add_table(building, 0, epoch_stakes::STATUS_BUILDING);
+    let msg = message(64, 1);
+    let ix = open_ix(&env.payer, &quorum_pda(64, &msg).0, &building, &msg);
+    let r = env.run(&ix);
+    assert_err(&r, Error::TableNotFinal);
+}
+
+#[test]
+fn open_rejects_table_of_other_epoch() {
+    let mut env = Env::new(&small_stakes(), 0);
+    let other = Pubkey::new_unique();
+    env.add_table(other, 1, epoch_stakes::STATUS_FINAL);
+    let msg = message(64, 1);
+    let ix = open_ix(&env.payer, &quorum_pda(64, &msg).0, &other, &msg);
+    let r = env.run(&ix);
+    assert_err(&r, Error::WrongEpoch);
+}
+
+#[test]
+fn open_rejects_table_not_owned_by_epoch_stakes() {
+    let mut env = Env::new(&small_stakes(), 0);
+    let fake = Pubkey::new_unique();
+    env.add_table(fake, 0, epoch_stakes::STATUS_FINAL);
+    env.accounts.get_mut(&fake).unwrap().owner = PROGRAM;
+    let msg = message(64, 1);
+    let ix = open_ix(&env.payer, &quorum_pda(64, &msg).0, &fake, &msg);
+    let r = env.run(&ix);
+    assert_err(&r, Error::WrongTable);
+}
+
+/// The epoch comes from the EpochSchedule sysvar, warmup included.
+#[test]
+fn open_uses_epoch_schedule() {
+    let mut env = Env::new(&small_stakes(), 0);
+    // Without warmup (Mollusk's default, 432,000 slots per epoch):
+    // slot 1,000,000 is in epoch 2.
+    let (t2, t1) = (Pubkey::new_unique(), Pubkey::new_unique());
+    env.add_table(t2, 2, epoch_stakes::STATUS_FINAL);
+    env.add_table(t1, 1, epoch_stakes::STATUS_FINAL);
+    let msg = message(1_000_000, 1);
+    let q = quorum_pda(1_000_000, &msg).0;
+    assert_err(
+        &env.run(&open_ix(&env.payer, &q, &t1, &msg)),
+        Error::WrongEpoch,
+    );
+    env.ok(&open_ix(&env.payer, &q, &t2, &msg));
+    assert_eq!(env.quorum(&q, |q| q.epoch()), 2);
+
+    // With warmup (mainnet's schedule shape): epoch 0 is slots 0..32,
+    // epoch 1 is 32..96, epoch 2 is 96..224; normal epochs from 14.
+    let es = &mut env.m.sysvars_mut().epoch_schedule;
+    es.warmup = true;
+    es.first_normal_epoch = 14;
+    es.first_normal_slot = 524_256;
+    for (slot, epoch, table) in [
+        (64u64, 1u64, t1),
+        (100, 2, t2),
+        (1_000_000, 15, Pubkey::new_unique()),
+    ] {
+        if epoch == 15 {
+            env.add_table(table, 15, epoch_stakes::STATUS_FINAL);
+        }
+        let msg = message(slot, 2);
+        let q = quorum_pda(slot, &msg).0;
+        let wrong = if epoch == 1 { t2 } else { t1 };
+        assert_err(
+            &env.run(&open_ix(&env.payer, &q, &wrong, &msg)),
+            Error::WrongEpoch,
+        );
+        env.ok(&open_ix(&env.payer, &q, &table, &msg));
+        assert_eq!(env.quorum(&q, |q| q.epoch()), epoch, "slot {slot}");
+    }
+}
+
+#[test]
+fn quorum_finalizes_at_sixty_percent() {
+    let stakes = mainnet_stakes();
+    assert_eq!(stakes.len(), 690);
+    let mut env = Env::new(&stakes, 65);
+    let total = env.total();
+    let msg = message(64, 1);
+    let q = env.open(&msg);
+
+    let mut signed = 0u64;
+    let mut final_batch = None;
+    for (b, chunk) in (0..65).collect::<Vec<_>>().chunks(5).enumerate() {
+        let ix = env.verify_ix(&q, &msg, chunk);
+        let r = env.ok(&ix);
+        println!(
+            "verify batch {b:2} (ranks {:2}..={:2}): {} CU",
+            chunk[0],
+            chunk[chunk.len() - 1],
+            r.compute_units_consumed
+        );
+        assert!(r.compute_units_consumed < 1_000_000);
+        let was = meets(signed, total);
+        signed += env.stake_sum(chunk.iter().copied());
+        let now = meets(signed, total);
+        if now && !was {
+            final_batch = Some(b);
+        }
+        env.quorum(&q, |q| {
+            assert_eq!(q.is_final(), now, "batch {b}");
+            assert_eq!(q.signed_stake(), signed);
+            assert_eq!(q.signers() as usize, chunk[chunk.len() - 1] + 1);
+        });
+    }
+    // Mainnet epoch 1123: 58 validators hold 60%, so batch 11 (ranks 55..=59).
+    assert_eq!(final_batch, Some(11));
+    env.quorum(&q, |qq| {
+        assert_eq!(qq.signed_stake(), env.stake_sum(0..65));
+        assert!((0..65).all(|r| qq.has_signed(r)));
+        assert!((65..690).all(|r| !qq.has_signed(r)));
+    });
+    env.latest(|l| {
+        assert_eq!(l.slot(), 64);
+        assert_eq!(l.quorum(), &q.to_bytes());
+        assert_eq!(l.message_hash(), &sha256(&msg));
+    });
+}
+
+#[test]
+fn skips_already_signed() {
+    let mut env = Env::new(&small_stakes(), 4);
+    let msg = message(64, 1);
+    let q = env.open(&msg);
+    env.ok(&env.verify_ix(&q, &msg, &[2, 3]));
+    env.ok(&env.verify_ix(&q, &msg, &[3, 1]));
+    let want = env.stake_sum([1, 2, 3]);
+    env.quorum(&q, |q| {
+        assert_eq!(q.signers(), 3);
+        assert_eq!(q.signed_stake(), want);
+        assert!(q.has_signed(1) && q.has_signed(2) && q.has_signed(3) && !q.has_signed(0));
+    });
+}
+
+#[test]
+fn same_signer_twice_in_one_tx_counts_once() {
+    let mut env = Env::new(&small_stakes(), 4);
+    let msg = message(64, 1);
+    let q = env.open(&msg);
+    env.ok(&env.verify_ix(&q, &msg, &[2, 2]));
+    let want = env.stake_sum([2]);
+    env.quorum(&q, |q| {
+        assert_eq!(q.signers(), 1);
+        assert_eq!(q.signed_stake(), want);
+    });
+}
+
+#[test]
+fn verify_after_final_adds_signers() {
+    let mut env = Env::new(&small_stakes(), 4);
+    let msg = message(64, 1);
+    let q = env.finalize(&msg);
+    env.ok(&env.verify_ix(&q, &msg, &[2, 3]));
+    let want = env.stake_sum(0..4);
+    env.quorum(&q, |q| {
+        assert!(q.is_final());
+        assert_eq!(q.signers(), 4);
+        assert_eq!(q.signed_stake(), want);
+    });
+}
+
+#[test]
+fn rejects_bad_signature() {
+    let mut env = Env::new(&small_stakes(), 2);
+    let msg = message(64, 1);
+    let q = env.open(&msg);
+    let items = vec![
+        (0u16, env.sign(0, &msg)),
+        (1u16, env.sign(1, &message(64, 2))),
+    ];
+    let ix = verify_ix_raw(
+        &q,
+        &env.table,
+        &env.latest,
+        &items,
+        &[env.key(0), env.key(1)],
+    );
+    let r = env.run(&ix);
+    assert_err(&r, Error::BadFalconSignature);
+    env.quorum(&q, |q| {
+        assert_eq!(q.signers(), 0);
+        assert_eq!(q.signed_stake(), 0);
+        assert!(!q.has_signed(0) && !q.has_signed(1));
+    });
+}
+
+#[test]
+fn rejects_rank_out_of_range() {
+    let mut env = Env::new(&small_stakes(), 1);
+    let msg = message(64, 1);
+    let q = env.open(&msg);
+    let items = vec![(8u16, env.sign(0, &msg))];
+    let ix = verify_ix_raw(&q, &env.table, &env.latest, &items, &[env.key(0)]);
+    assert_err(&env.run(&ix), Error::BadRank);
+}
+
+#[test]
+fn rejects_vote_mismatch() {
+    let mut env = Env::new(&small_stakes(), 4);
+    let msg = message(64, 1);
+    let q = env.open(&msg);
+    // Rank 3's key and signature, claimed for rank 2.
+    let items = vec![(2u16, env.sign(3, &msg))];
+    let ix = verify_ix_raw(&q, &env.table, &env.latest, &items, &[env.key(3)]);
+    assert_err(&env.run(&ix), Error::VoteMismatch);
+}
+
+#[test]
+fn rejects_quorum_as_falcon_key() {
+    let mut env = Env::new(&small_stakes(), 1);
+    let msg = message(64, 1);
+    let q = env.open(&msg);
+    let other = env.open(&message(64, 2));
+    let items = vec![(0u16, env.sign(0, &msg))];
+    for fake in [other, q] {
+        let ix = verify_ix_raw(&q, &env.table, &env.latest, &items, &[fake]);
+        assert_err(&env.run(&ix), Error::NotRegistered);
+    }
+}
+
+#[test]
+fn rejects_unregistered_key_account() {
+    let mut env = Env::new(&small_stakes(), 1);
+    let msg = message(64, 1);
+    let q = env.open(&msg);
+    // The right address, but not a program-owned FalconKey.
+    let mut fake = env.accounts[&env.key(0)].clone();
+    fake.owner = Pubkey::new_unique();
+    let key = env.key(0);
+    env.accounts.insert(key, fake);
+    let ix = env.verify_ix(&q, &msg, &[0]);
+    assert_err(&env.run(&ix), Error::NotRegistered);
+}
+
+#[test]
+fn rejects_other_table() {
+    let mut env = Env::new(&small_stakes(), 1);
+    let msg = message(64, 1);
+    let q = env.open(&msg);
+    // Same epoch, same entries, but not the table this quorum recorded.
+    let other = Pubkey::new_unique();
+    env.add_table(other, 0, epoch_stakes::STATUS_FINAL);
+    let items = vec![(0u16, env.sign(0, &msg))];
+    let ix = verify_ix_raw(&q, &other, &env.latest, &items, &[env.key(0)]);
+    assert_err(&env.run(&ix), Error::WrongTable);
+}
+
+#[test]
+fn rejects_six_items() {
+    let mut env = Env::new(&small_stakes(), 6);
+    let msg = message(64, 1);
+    let q = env.open(&msg);
+    let ix = env.verify_ix(&q, &msg, &[0, 1, 2, 3, 4, 5]);
+    assert_err(&env.run(&ix), Error::TooManySignatures);
+}
+
+#[test]
+fn rejects_item_account_count_mismatch() {
+    let mut env = Env::new(&small_stakes(), 2);
+    let msg = message(64, 1);
+    let q = env.open(&msg);
+    let two = vec![(0u16, env.sign(0, &msg)), (1u16, env.sign(1, &msg))];
+    let ix = verify_ix_raw(&q, &env.table, &env.latest, &two, &[env.key(0)]);
+    assert_err(&env.run(&ix), Error::BadInstruction);
+    let ix = verify_ix_raw(
+        &q,
+        &env.table,
+        &env.latest,
+        &two[..1],
+        &[env.key(0), env.key(1)],
+    );
+    assert_err(&env.run(&ix), Error::BadInstruction);
+    // No items at all, and a truncated item.
+    let ix = verify_ix_raw(&q, &env.table, &env.latest, &[], &[]);
+    assert_err(&env.run(&ix), Error::BadInstruction);
+    let mut ix = verify_ix_raw(&q, &env.table, &env.latest, &two[..1], &[env.key(0)]);
+    ix.data.pop();
+    assert_err(&env.run(&ix), Error::BadInstruction);
+}
+
+#[test]
+fn verify_rejects_fake_latest() {
+    let mut env = Env::new(&small_stakes(), 2);
+    let msg = message(64, 1);
+    let q = env.open(&msg);
+    let fake = Pubkey::new_unique();
+    let latest = env.accounts[&env.latest].clone();
+    env.accounts.insert(fake, latest);
+    let items = vec![(0u16, env.sign(0, &msg)), (1u16, env.sign(1, &msg))];
+    let ix = verify_ix_raw(&q, &env.table, &fake, &items, &[env.key(0), env.key(1)]);
+    assert_err(&env.run(&ix), Error::WrongPda);
+}
+
+#[test]
+fn latest_advances_on_finalize() {
+    let mut env = Env::new(&small_stakes(), 2);
+    let m64 = message(64, 1);
+    let q64 = env.finalize(&m64);
+    env.latest(|l| {
+        assert_eq!(l.slot(), 64);
+        assert_eq!(l.quorum(), &q64.to_bytes());
+        assert_eq!(l.message_hash(), &sha256(&m64));
+    });
+    let m128 = message(128, 1);
+    let q128 = env.finalize(&m128);
+    env.latest(|l| {
+        assert_eq!(l.slot(), 128);
+        assert_eq!(l.quorum(), &q128.to_bytes());
+        assert_eq!(l.message_hash(), &sha256(&m128));
+    });
+    // An older slot finalizing later does not move Latest back.
+    let m64b = message(64, 2);
+    env.finalize(&m64b);
+    env.latest(|l| {
+        assert_eq!(l.slot(), 128);
+        assert_eq!(l.quorum(), &q128.to_bytes());
+    });
+}
+
+#[test]
+fn latest_moves_only_on_the_finalizing_batch() {
+    let mut env = Env::new(&small_stakes(), 4);
+    let msg = message(64, 1);
+    let q = env.open(&msg);
+    env.ok(&env.verify_ix(&q, &msg, &[2]));
+    assert_eq!(env.latest(|l| l.slot()), 0);
+    env.ok(&env.verify_ix(&q, &msg, &[0, 1]));
+    assert_eq!(env.latest(|l| l.slot()), 64);
+}
+
+#[test]
+fn close_superseded_returns_rent() {
+    let mut env = Env::new(&small_stakes(), 2);
+    let final64 = env.finalize(&message(64, 1));
+    let open64 = env.open(&message(64, 2)); // never final
+    env.finalize(&message(128, 1));
+    for q in [final64, open64] {
+        let rent = env.accounts[&q].lamports;
+        let before = env.accounts[&env.payer].lamports;
+        let r = env.ok(&close_ix(&q, &env.payer.clone(), &env.latest));
+        println!("close: {} CU", r.compute_units_consumed);
+        assert_eq!(env.accounts[&env.payer].lamports, before + rent);
+        let acc = &env.accounts[&q];
+        assert_eq!(acc.lamports, 0);
+        assert!(acc.data.is_empty());
+        assert_eq!(acc.owner, SYSTEM);
+    }
+}
+
+#[test]
+fn close_rejects_current_latest() {
+    let mut env = Env::new(&small_stakes(), 2);
+    let q = env.finalize(&message(128, 1));
+    let newer_open = env.open(&message(200, 1)); // newer slot, not final
+    for q in [q, newer_open] {
+        let r = env.run(&close_ix(&q, &env.payer.clone(), &env.latest));
+        assert_err(&r, Error::TooEarly);
+    }
+}
+
+#[test]
+fn close_rejects_wrong_opener() {
+    let mut env = Env::new(&small_stakes(), 2);
+    let q = env.finalize(&message(64, 1));
+    env.finalize(&message(128, 1));
+    let thief = Pubkey::new_unique();
+    let r = env.run(&close_ix(&q, &thief, &env.latest));
+    assert_err(&r, Error::WrongOpener);
+}
+
+#[test]
+fn close_rejects_fake_latest() {
+    let mut env = Env::new(&small_stakes(), 2);
+    let q = env.finalize(&message(64, 1));
+    // A program-owned copy of Latest claiming a newer slot, at another address.
+    let fake = Pubkey::new_unique();
+    let mut acc = env.accounts[&env.latest].clone();
+    acc.data[pq_quorum::L_SLOT..pq_quorum::L_SLOT + 8].copy_from_slice(&u64::MAX.to_le_bytes());
+    env.accounts.insert(fake, acc);
+    let r = env.run(&close_ix(&q, &env.payer.clone(), &fake));
+    assert_err(&r, Error::WrongPda);
+}
+
+#[test]
+fn verify_rejects_non_quorum_account() {
+    let mut env = Env::new(&small_stakes(), 1);
+    let msg = message(64, 1);
+    env.open(&msg);
+    // Latest is program-owned but not a Quorum.
+    let items = vec![(0u16, env.sign(0, &msg))];
+    let ix = verify_ix_raw(&env.latest, &env.table, &env.latest, &items, &[env.key(0)]);
+    assert_err(&env.run(&ix), Error::NotOwned);
+}

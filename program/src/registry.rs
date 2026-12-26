@@ -55,7 +55,7 @@ fn prepare_falcon(pk: &[u8]) -> Result<[u8; PREPARED_LEN], Error> {
 /// Creates the system-owned, empty PDA `account` with `space` bytes, owned by
 /// `program_id`. Handles an address someone pre-funded (CreateAccount would
 /// refuse it forever): top up, then allocate and assign.
-fn create_pda(
+pub(crate) fn create_pda(
     payer: &AccountInfo,
     account: &AccountInfo,
     space: usize,
