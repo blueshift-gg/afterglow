@@ -13,12 +13,17 @@ crate-type = ["cdylib", "lib"]
 epoch-stakes = { path = "../../epoch-stakes/crates/epoch-stakes" }
 pq-quorum = { path = "../crates/pq-quorum" }
 pq-quorum-bls = { path = "../crates/bls" }
-pinocchio = "=0.9.3"
-pinocchio-system = "0.4.0"
+pinocchio = { version = "0.12.0", features = ["cpi"] }
+pinocchio-system = "0.7.1"
 solana-falcon512 = "0.2.1"
 
 [target.'cfg(target_os = "solana")'.dependencies]
 solana-define-syscall = "5.4"
+
+# Host builds of the lib (tests) need the off-chain PDA math; on SBF the
+# syscalls are used.
+[target.'cfg(not(target_os = "solana"))'.dependencies]
+solana-address = { version = "2", features = ["curve25519"] }
 
 [dev-dependencies]
 mollusk-svm = "0.18.1"

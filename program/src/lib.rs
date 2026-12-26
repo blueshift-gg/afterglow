@@ -15,10 +15,7 @@ pub mod bls;
 pub mod quorum;
 pub mod registry;
 
-use pinocchio::{
-    account_info::AccountInfo, entrypoint, program_error::ProgramError, pubkey::Pubkey,
-    ProgramResult,
-};
+use pinocchio::{entrypoint, error::ProgramError, AccountView, Address, ProgramResult};
 use pq_quorum::{
     CANCEL_REREGISTER, CLOSE, FINISH_REREGISTER, INIT_LATEST, OPEN, REGISTER, REQUEST_REREGISTER,
     ROTATE, SET_BLS_RECOVERY, VERIFY,
@@ -27,7 +24,7 @@ use pq_quorum::{
 entrypoint!(process);
 
 /// `Vote111111111111111111111111111111111111111`
-pub const VOTE_PROGRAM_ID: Pubkey = [
+pub const VOTE_PROGRAM_ID: [u8; 32] = [
     7, 97, 72, 29, 53, 116, 116, 187, 124, 77, 118, 36, 235, 211, 189, 179, 216, 53, 94, 115, 209,
     16, 67, 252, 13, 163, 83, 128, 0, 0, 0, 0,
 ];
@@ -68,7 +65,7 @@ impl From<Error> for ProgramError {
     }
 }
 
-pub fn process(program_id: &Pubkey, accounts: &[AccountInfo], data: &[u8]) -> ProgramResult {
+pub fn process(program_id: &Address, accounts: &mut [AccountView], data: &[u8]) -> ProgramResult {
     match data.split_first() {
         Some((&REGISTER, rest)) => registry::register(program_id, accounts, rest),
         Some((&ROTATE, rest)) => registry::rotate(program_id, accounts, rest),
