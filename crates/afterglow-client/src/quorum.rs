@@ -62,8 +62,11 @@ pub fn signature_valid(
     let Ok(sig) = Falcon512Signature::try_from_slice(sig) else {
         return false;
     };
-    let Ok(prepared) = Falcon512PreparedPubkey::<false>::try_from_slice(prepared_key) else {
+    // Copy into an aligned key: `try_from_slice` borrows as `[u16; 512]` and
+    // rejects keys at odd addresses, which `[u8; 1024]` on the host may be.
+    let prepared = Falcon512PreparedPubkey::<false>::from_bytes(*prepared_key);
+    if !prepared.validate() {
         return false;
-    };
-    sig.verify_with_prepared(message, prepared)
+    }
+    sig.verify_with_prepared(message, &prepared)
 }

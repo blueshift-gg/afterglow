@@ -237,6 +237,22 @@ fn signature_valid_accepts_real_and_rejects_tampered() {
 }
 
 #[test]
+fn signature_valid_accepts_keys_at_any_alignment() {
+    // `[u8; 1024]` has alignment 1: a key copied out of a Vec or a struct
+    // may sit at an odd address.
+    let (pk, sk) = pqcrypto_falcon::falcon512::keypair();
+    let prepared = prepared_of(&pk);
+    let msg = [3u8; 126];
+    let sig = falcon_sign(&sk, &msg);
+    let mut buf = vec![0u8; 1024 + 1];
+    for off in 0..2 {
+        buf[off..off + 1024].copy_from_slice(&prepared);
+        let key: &[u8; 1024] = buf[off..off + 1024].try_into().unwrap();
+        assert!(signature_valid(key, &msg, &sig), "offset {off}");
+    }
+}
+
+#[test]
 fn plan_batches_drops_invalid_signature_and_still_reaches_quorum() {
     let votes: Vec<Pubkey> = (0..10).map(|_| Pubkey::new_unique()).collect();
     let stakes: Vec<_> = votes.iter().map(|v| (*v, 10u64)).collect();
