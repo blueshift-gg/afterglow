@@ -64,6 +64,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "afterglow-plugin"
+version = "0.1.0"
+dependencies = [
+ "afterglow-core",
+ "agave-geyser-plugin-interface",
+ "libc",
+ "log",
+ "serde",
+ "serde_json",
+ "solana-bls-signatures",
+ "solana-hash",
+]
+
+[[package]]
 name = "afterglow-program"
 version = "0.1.0"
 dependencies = [
@@ -87,6 +101,25 @@ dependencies = [
  "solana-pubkey 4.4.0",
  "solana-signer",
  "solana-svm",
+]
+
+[[package]]
+name = "agave-geyser-plugin-interface"
+version = "8.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "697f615044b06f88a2cead13f4a1e4a23d23b724a0916ac713b9fbda2df46252"
+dependencies = [
+ "log",
+ "solana-bls-signatures",
+ "solana-clock",
+ "solana-hash",
+ "solana-message 6.0.0",
+ "solana-pubkey 4.4.0",
+ "solana-reward-info",
+ "solana-signature",
+ "solana-transaction 6.0.0",
+ "solana-transaction-error",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
@@ -2513,11 +2546,14 @@ dependencies = [
  "anza-blstrs",
  "base64 0.22.1",
  "blst",
+ "cfg_eval",
  "ff 0.13.1",
  "group 0.13.0",
  "pairing",
  "rand 0.8.8",
+ "serde",
  "serde_json",
+ "serde_with",
  "solana-signature",
  "solana-signer",
  "subtle",
@@ -3160,6 +3196,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "solana-reward-info"
+version = "9.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dc178a59eee32d1c8bd364c370dca91bca07713dc0203e964b912261dc74ea06"
+
+[[package]]
 name = "solana-sanitize"
 version = "3.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3482,7 +3524,7 @@ dependencies = [
  "solana-pubkey 4.4.0",
  "solana-sdk-ids",
  "solana-signature",
- "solana-transaction",
+ "solana-transaction 5.1.0",
 ]
 
 [[package]]
@@ -3635,6 +3677,23 @@ dependencies = [
  "solana-instruction 4.0.0",
  "solana-instruction-error 3.1.0",
  "solana-message 5.1.0",
+ "solana-sanitize",
+ "solana-sdk-ids",
+ "solana-signature",
+ "solana-transaction-error",
+]
+
+[[package]]
+name = "solana-transaction"
+version = "6.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "374eb9cc515ba9928405a6e409dc3c7b2d88030f2ed1bd3226bc9b86b9357369"
+dependencies = [
+ "solana-address 2.10.0",
+ "solana-hash",
+ "solana-instruction 4.0.0",
+ "solana-instruction-error 3.1.0",
+ "solana-message 6.0.0",
  "solana-sanitize",
  "solana-sdk-ids",
  "solana-signature",

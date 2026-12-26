@@ -1,0 +1,22 @@
+[package]
+name = "afterglow-plugin"
+description = "Agave geyser plugin: forwards finalized block footers to the local Afterglow sidecar over a Unix socket."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+afterglow-core = { path = "../crates/afterglow-core" }
+agave-geyser-plugin-interface = "=8.0.0"
+libc = "0.2"
+log = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+solana-hash = "4.7.0"
+solana-bls-signatures = "4.0.0"
