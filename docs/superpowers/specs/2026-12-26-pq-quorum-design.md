@@ -15,12 +15,24 @@ Two parts:
 2. **Quorum.** For a given slot and Afterglow message, anyone submits batches
    of validators' Falcon signatures. The program verifies each against the
    signer's registered key, sets the signer's bit in a bitmap indexed by its
-   rank in that epoch's epoch-stakes table, adds its stake, and marks the
-   quorum final at >= 60% of the table's total stake.
+   rank in that epoch's epoch-stakes set, adds its stake, and marks the
+   quorum final at >= 60% of the epoch's total stake.
 
-It builds on the epoch-stakes program (`66KR3f9vBBs1DRG18E6V7pG7zqyN8ZoKJagQasWWrQp5`,
-repo `../epoch-stakes`), which publishes a verified, canonical
-`(vote, stake)` table per epoch sorted by `(stake desc, vote asc)`.
+It builds on the live epoch-stakes program
+(`Stakes3chUwJJn6hX3Ts5oBP9nJCjd6HRRLyFa1mzYH` on devnet and mainnet, repo
+[blueshift-gg/epoch-stakes-program](https://github.com/blueshift-gg/epoch-stakes-program)).
+It keeps two accounts at fixed PDAs, `current` (`["stake", "current"]`,
+`9rWmn3hLqDRk1o336UPsqCi7hsBys2mAdRcDtMPWDQVa`) and `previous`
+(`["stake", "previous"]`, `526DWBGBhZJDnsXDNJGHsroXbtQ9TN82WCNLZN4efk7Y`).
+`update` only writes a complete canonical set (every staked vote account,
+checked with `sol_get_epoch_stake`, sorted by `(stake desc, vote asc)`,
+summing to the cluster total) and rotates `current` into `previous`; if an
+epoch was skipped, `previous` is zeroed (`count == 0`). Layout, no
+discriminator or status: `epoch u64 @0, total_stake u64 @8, count u16 @16,
+supermajority_index u16 @18, ag_slow_index u16 @20 (first i with cumulative
+>= 60%), ag_fast_index u16 @22, stakes [u64; n] @24, addresses [32; n] @24+8n`,
+then zero padding. (An earlier prototype used per-builder table PDAs with a
+"final" status, closable after 3 epochs; that is gone.)
 
 ## Goals
 
@@ -44,12 +56,14 @@ repo `../epoch-stakes`), which publishes a verified, canonical
   program is agnostic; see Cost.
 - Shared nonces, signature grinding, or denser signature encodings. All were
   considered and dropped (see Approaches).
-- Historical epochs: a quorum needs that epoch's epoch-stakes table to exist.
+- Historical epochs: only the epochs held by `current` and `previous` can be
+  opened (and verified) against; older epochs cannot.
 
 ## Anti-goals
 
 - Any trusted party. Every write is checked against onchain state: the vote
-  account's BLS key, the epoch-stakes table, and signatures.
+  account's BLS key, the epoch-stakes `current` / `previous` account, and
+  signatures.
 - A design that fails as soon as a quantum attacker exists. Once a Falcon key is
   registered, a classical signature (BLS) alone must not be able to replace it.
 - Non-standard cryptography. Hash-to-curve is RFC 9380 exactly; Falcon is
@@ -66,7 +80,7 @@ repo `../epoch-stakes`), which publishes a verified, canonical
 - Build for SBPF v3 (`cargo build-sbf --arch v3`, the default). Test with
   Mollusk 0.18.1. Follow epoch-stakes' pins: Agave runtime crates `~4.4`,
   `SBF_OUT_DIR` via `.cargo/config.toml`.
-- Pinocchio, like epoch-stakes.
+- Pinocchio 0.12 and pinocchio-system 0.7.1, like epoch-stakes-program.
 - Falcon verification: `solana-falcon512` (`../solana-falcon512`, published
   crate). Do not modify that repo (it has uncommitted work); depend on the
   published version.
@@ -93,8 +107,8 @@ Decided in conversation:
 - **Where stake comes from.** Considered `sol_get_epoch_stake` directly with a
   registration-index bitmap (fewer bytes, but a quorum must finish inside its
   epoch). With 5 signatures per transaction the byte savings no longer matter,
-  so: **the epoch-stakes table, with each signer's rank sent alongside its
-  signature.** No per-epoch indexing crank.
+  so: **the epoch-stakes set, with each signer's rank sent alongside its
+  signature.** No per-epoch indexing crank of our own.
 - **Registration authority.** Considered Ed25519 from the authorized voter or
   withdrawer (trivial onchain). The user chose **the vote account's BLS key**.
 - **Lookup tables** for the Falcon PDAs: ruled out, incompatible with TXv1.
@@ -248,15 +262,16 @@ Afterglow's attestation message, unchanged (`afterglow-core/src/message.rs`):
 | discriminator | [u8; 8] | |
 | slot | u64 | |
 | epoch | u64 | epoch of `slot` |
-| table | Pubkey | the epoch-stakes table used |
-| total_stake | u64 | from the table |
+| table | Pubkey | the epoch-stakes account (`current` or `previous`) passed at open; informational |
+| total_stake | u64 | from that stake set |
 | signed_stake | u64 | |
 | signers | u32 | count of set bits |
 | status | u8 | 0 open, 1 final |
 | bump | u8 | |
 | opener | Pubkey | paid rent; receives it on close |
 | message | [u8; 126] | |
-| bitmap | [u8; ceil(table.len / 8)] | bit i = table rank i (690 entries -> 87 B) |
+| bitmap_len | u32 | ranks covered (`count` of the set) |
+| bitmap | [u8; ceil(count / 8)] | bit i = rank i of the set (690 entries -> 87 B) |
 
 Several quorums can exist for one slot (different messages). Consumers decide
 what conflicting final quorums mean; with a 60% threshold two can only both
@@ -264,19 +279,21 @@ finalize if more than 20% of stake equivocated.
 
 ### `open`
 
-Accounts: payer (signer, writable), quorum PDA (writable), epoch-stakes table,
-system program. Data: the 126-byte message.
+Accounts: payer (signer, writable), quorum PDA (writable), epoch-stakes
+`current` or `previous`, system program. Data: the 126-byte message.
 
 Checks: message slot == PDA slot; `epoch = epoch_of(slot)` (EpochSchedule);
-the table is a final epoch-stakes table for that epoch (reader crate
-`epoch_stakes::Table::parse_for_epoch`). Any final table for the epoch is
-accepted (they are identical by construction). Copies `total_stake`, records
-the table address, allocates the bitmap.
+the stake account is at `current` or `previous` and owned by the stakes
+program (`WrongTable`), holds `count` entries (`WrongTable` if shorter),
+`count > 0` (`TableNotFinal`, kept from the prototype's "not final") and its
+`epoch == epoch` (`WrongEpoch`). Reader: `pq_quorum::stakes::StakeSet`.
+Copies `total_stake`, records the stake account's address in `table`,
+allocates the bitmap for `count` ranks.
 
 ### `verify`
 
-Accounts: quorum (writable), epoch-stakes table, latest (writable), then up to
-5 `FalconKey` PDAs.
+Accounts: quorum (writable), epoch-stakes `current` or `previous`, latest
+(writable), then up to 5 `FalconKey` PDAs.
 The fee payer is only the transaction's fee payer.
 
 Data: up to 5 × `(rank: u16, signature: [u8; 666])`, in the same order as the
@@ -285,19 +302,23 @@ Data: up to 5 × `(rank: u16, signature: [u8; 666])`, in the same order as the
 For each item:
 
 1. `FalconKey` owned by this program with the right discriminator.
-2. `table.entry(rank).vote == falcon_key.vote` (so the PDA belongs to the
-   validator at that rank).
+2. `rank < count` (`BadRank`) and `addresses[rank] == falcon_key.vote` (so the
+   PDA belongs to the validator at that rank).
 3. If the bit is already set, skip (so a crank racing another crank doesn't
    fail its whole transaction).
 4. Verify the Falcon signature over the stored message with the stored prepared
    key (`verify_with_prepared`). A bad signature fails the transaction.
-5. Set the bit, add `table.entry(rank).stake` to `signed_stake`.
+5. Set the bit, add `stakes[rank]` to `signed_stake`.
 
 After the batch: if `signed_stake * 10_000 >= total_stake * 6_000`, set final.
 Verifying after final is allowed (adds signers, for completeness) or rejected;
 **builder's call**, document it.
 
-Requires `quorum.table` to equal the passed table.
+The stake account must pass the same address/owner/`count > 0` checks as in
+`open`, with `epoch == quorum.epoch` and `total_stake == quorum.total_stake`
+(`WrongTable`). It need not equal `quorum.table`: after the stakes program
+rotates, the same set lives in `previous`. Since only canonical sets are ever
+written, epoch and total pin the set.
 
 Budget per transaction (TXv1): 10 addresses (fee payer, program, quorum, table,
 latest, 5 PDAs) = 320 B; 5 × 668 = 3,340 B of data; ~127 B other; **~3,787 B**.
@@ -340,9 +361,12 @@ opener (w), latest. Registry PDAs and `Latest` are never closed.
 
 ## Reader crate `pq-quorum`
 
-`no_std`, zero-copy, like `epoch-stakes`: `Quorum::parse(owner, data)`,
+`no_std`, zero-copy: `Quorum::parse(owner, data)`,
 `is_final()`, `slot()`, `epoch()`, `message()`, `signed_stake()`,
-`total_stake()`, `has_signed(rank)`, and `FalconKey::parse`. Consumers that
+`total_stake()`, `has_signed(rank)`, and `FalconKey::parse`. `stakes` reads
+the epoch-stakes `current` / `previous` layout (the upstream
+`epoch-stakes-program` crate cannot be a dependency: under `no-entrypoint` its
+`cdylib` fails to link without an allocator or panic handler). Consumers that
 care about the exact block check `message()` themselves.
 
 ## Client crate `pq-quorum-client` (for the sidecar)
@@ -356,7 +380,7 @@ it everything program-specific:
   re-registration message, compute the hash-to-curve hints; serializable so a
   validator can sign offline and anyone can submit;
 - Falcon-signed payloads for rotate, cancel and set_bls_recovery;
-- quorum packing: given an epoch-stakes table and `(vote, signature)` pairs,
+- quorum packing: given an epoch-stakes set and `(vote, signature)` pairs,
   drop unregistered signers, order by rank, batch 5 per verify instruction;
 - TXv1 transaction building (`solana-message` 6 v1 messages) with the
   compute-unit and loaded-data limits set, and a size check (<= 4096 B).
@@ -383,15 +407,16 @@ average.
   Mollusk. It decides whether registration is one transaction or staged.
 - Cross-check BLS verification end to end against `solana-bls-signatures`
   4.1.0 (sign with a derived keypair, verify onchain).
-- Use real mainnet-shaped data in tests: a 690-entry epoch-stakes table built
-  with the epoch-stakes program in Mollusk, Falcon keys from PQClean.
+- Use real mainnet-shaped data in tests: a 690-entry stake set in the
+  epoch-stakes `current` layout, Falcon keys from PQClean.
 - TXv1 (feature `txv1aq4pp281K9um3tnPgkfX8UqtFT6wcVW3hNezGLL`) is active on
   devnet and mainnet. Mollusk has no transaction size limit, so client tests
   must assert every transaction built is <= 4096 bytes.
 - End-to-end run (user decided): a full quorum on a local
   `solana-test-validator`
   where we create the vote accounts (with BLS keys) and stake, so we control
-  100% of stake: registration, an epoch-stakes table, a quorum reaching 60%.
+  100% of stake: registration, the epoch-stakes program cranked locally, a
+  quorum reaching 60%.
   On devnet: deploy and register a vote account we create (BLS key, no stake),
   proving BLS verification and registration on a real cluster. The client crate's example or a
   test script needs helpers to create such vote accounts and to sign Falcon

@@ -166,7 +166,7 @@
         "kind": "accountNode",
         "name": "quorum",
         "docs": [
-          "Stake-weighted Falcon signatures over one Afterglow checkpoint message. Final at >= 60% of the table total."
+          "Stake-weighted Falcon signatures over one Afterglow checkpoint message. Final at >= 60% of the epoch total stake."
         ],
         "data": {
           "kind": "structTypeNode",
@@ -210,7 +210,8 @@
               "kind": "structFieldTypeNode",
               "name": "table",
               "docs": [
-                "The epoch-stakes table used."
+                "The epoch-stakes account (current or previous) passed at open. Informational: verify accepts either",
+                "account while it holds this epoch and totalStake."
               ],
               "type": {
                 "kind": "publicKeyTypeNode"
@@ -295,7 +296,7 @@
               "kind": "structFieldTypeNode",
               "name": "bitmapLen",
               "docs": [
-                "Number of table ranks the bitmap covers (not bytes)."
+                "Number of stake-set ranks the bitmap covers (not bytes)."
               ],
               "type": {
                 "kind": "numberTypeNode",
@@ -307,7 +308,7 @@
               "kind": "structFieldTypeNode",
               "name": "bitmap",
               "docs": [
-                "To the end of the account: ceil(bitmapLen / 8) bytes. Bit i (LSB first within each byte) = table rank i has signed."
+                "To the end of the account: ceil(bitmapLen / 8) bytes. Bit i (LSB first within each byte) = stake-set rank i has signed."
               ],
               "type": {
                 "kind": "bytesTypeNode"
@@ -906,7 +907,8 @@
         "kind": "instructionNode",
         "name": "open",
         "docs": [
-          "Open a quorum for a checkpoint message against a final epoch-stakes table for its epoch.",
+          "Open a quorum for a checkpoint message against the epoch-stakes program's current or previous account,",
+          "whichever holds the epoch of the message slot.",
           "The quorum PDA is [\"quorum\", slot LE, sha256(message)]."
         ],
         "optionalAccountStrategy": "programId",
@@ -935,8 +937,12 @@
             "isSigner": false,
             "isOptional": false,
             "docs": [
-              "Final epoch-stakes table for the message epoch."
-            ]
+              "Epoch-stakes current (9rWmn3hLqDRk1o336UPsqCi7hsBys2mAdRcDtMPWDQVa) or previous (526DWBGBhZJDnsXDNJGHsroXbtQ9TN82WCNLZN4efk7Y) holding the message epoch."
+            ],
+            "defaultValue": {
+              "kind": "publicKeyValueNode",
+              "publicKey": "9rWmn3hLqDRk1o336UPsqCi7hsBys2mAdRcDtMPWDQVa"
+            }
           },
           {
             "kind": "instructionAccountNode",
@@ -1010,7 +1016,10 @@
             "name": "table",
             "isWritable": false,
             "isSigner": false,
-            "isOptional": false
+            "isOptional": false,
+            "docs": [
+              "Epoch-stakes current or previous holding the quorum epoch and total stake (previous after a rotation)."
+            ]
           },
           {
             "kind": "instructionAccountNode",
@@ -1057,7 +1066,7 @@
                     "kind": "structFieldTypeNode",
                     "name": "rank",
                     "docs": [
-                      "Rank in the epoch-stakes table."
+                      "Index in the epoch-stakes set (stake desc, vote asc)."
                     ],
                     "type": {
                       "kind": "numberTypeNode",
@@ -1404,19 +1413,19 @@
         "kind": "errorNode",
         "name": "wrongTable",
         "code": 14,
-        "message": "The epoch-stakes table is wrong for this quorum"
+        "message": "The stake account is not epoch-stakes current/previous, or its total stake differs from the quorum"
       },
       {
         "kind": "errorNode",
         "name": "tableNotFinal",
         "code": 15,
-        "message": "The epoch-stakes table is not final"
+        "message": "The stake account is empty (count == 0)"
       },
       {
         "kind": "errorNode",
         "name": "wrongEpoch",
         "code": 16,
-        "message": "The table is not for the epoch of the slot"
+        "message": "The stake account holds another epoch"
       },
       {
         "kind": "errorNode",
