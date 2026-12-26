@@ -9,7 +9,7 @@ use common::*;
 use mollusk_svm::program::keyed_account_for_system_program;
 use mollusk_svm::result::InstructionResult;
 use mollusk_svm::Mollusk;
-use pq_quorum::FalconKey;
+use afterglow::FalconKey;
 use solana_account::Account;
 use solana_bls_signatures::Keypair as BlsKeypair;
 use solana_falcon512::Falcon512Pubkey;
@@ -70,7 +70,7 @@ impl Env {
 
     /// A correctly signed register ix for `falcon_pk` at the canonical PDA.
     fn register_ix(&self, falcon_pk: &[u8]) -> Instruction {
-        let (sig, hints) = register_auth(&self.bls, &pq_quorum::ID, &self.vote, falcon_pk, 0);
+        let (sig, hints) = register_auth(&self.bls, &afterglow::ID, &self.vote, falcon_pk, 0);
         register_ix(
             &self.payer,
             &self.vote,
@@ -123,13 +123,13 @@ impl Env {
     }
 
     fn rotate_ix_with(&self, sk: &Sk, new_pk: &[u8], counter: u64) -> Instruction {
-        let msg = pq_quorum::rotate_message(
-            &pq_quorum::ID,
+        let msg = afterglow::rotate_message(
+            &afterglow::ID,
             &self.vote.to_bytes(),
             &sha256(new_pk),
             counter,
         );
-        let mut d = vec![pq_quorum::ROTATE];
+        let mut d = vec![afterglow::ROTATE];
         d.extend_from_slice(new_pk);
         d.extend_from_slice(&falcon_sign(sk, &msg));
         self.ix(d, false)
@@ -141,14 +141,14 @@ impl Env {
 
     fn request_ix(&self, bls: &BlsKeypair, new_pk: &[u8]) -> Instruction {
         let hash = sha256(new_pk);
-        let msg = pq_quorum::reregister_message(
-            &pq_quorum::ID,
+        let msg = afterglow::reregister_message(
+            &afterglow::ID,
             &self.vote.to_bytes(),
             &hash,
             self.counter(),
         );
-        let hints = pq_quorum_bls::compute::compute_hints(&msg, pq_quorum::BLS_DST).to_bytes();
-        let mut d = vec![pq_quorum::REQUEST_REREGISTER];
+        let hints = afterglow_bls::compute::compute_hints(&msg, afterglow::BLS_DST).to_bytes();
+        let mut d = vec![afterglow::REQUEST_REREGISTER];
         d.extend_from_slice(&hash);
         d.extend_from_slice(&bls_sign(bls, &msg));
         d.extend_from_slice(&hints);
@@ -157,31 +157,31 @@ impl Env {
 
     fn cancel_ix(&self, sk: &Sk) -> Instruction {
         let pending = self.fk(|k| *k.pending_key_hash().unwrap());
-        let msg = pq_quorum::cancel_message(
-            &pq_quorum::ID,
+        let msg = afterglow::cancel_message(
+            &afterglow::ID,
             &self.vote.to_bytes(),
             &pending,
             self.counter(),
         );
-        let mut d = vec![pq_quorum::CANCEL_REREGISTER];
+        let mut d = vec![afterglow::CANCEL_REREGISTER];
         d.extend_from_slice(&falcon_sign(sk, &msg));
         self.ix(d, false)
     }
 
     fn finish_ix(&self, new_pk: &[u8]) -> Instruction {
-        let mut d = vec![pq_quorum::FINISH_REREGISTER];
+        let mut d = vec![afterglow::FINISH_REREGISTER];
         d.extend_from_slice(new_pk);
         self.ix(d, false)
     }
 
     fn recovery_ix(&self, sk: &Sk, enabled: bool) -> Instruction {
-        let msg = pq_quorum::recovery_message(
-            &pq_quorum::ID,
+        let msg = afterglow::recovery_message(
+            &afterglow::ID,
             &self.vote.to_bytes(),
             enabled,
             self.counter(),
         );
-        let mut d = vec![pq_quorum::SET_BLS_RECOVERY, enabled as u8];
+        let mut d = vec![afterglow::SET_BLS_RECOVERY, enabled as u8];
         d.extend_from_slice(&falcon_sign(sk, &msg));
         self.ix(d, false)
     }
@@ -382,7 +382,7 @@ fn cancel_requires_pending_and_falcon_signature() {
     let (_, other_sk) = falcon_keypair();
     env.register(&pk);
     // No pending: send a cancel with a zeroed pending hash.
-    let mut d = vec![pq_quorum::CANCEL_REREGISTER];
+    let mut d = vec![afterglow::CANCEL_REREGISTER];
     d.extend_from_slice(&[0u8; 666]);
     assert_err(&env.run(&env.ix(d, false)), Error::NoPending);
     assert!(env
@@ -545,7 +545,7 @@ fn registers_with_valid_bls_signature() {
     assert!(fk.bls_recovery());
     assert_eq!(fk.pending_key_hash(), None);
     assert_eq!(fk.pending_epoch(), 0);
-    assert_eq!(acc.data[pq_quorum::FK_BUMP], bump);
+    assert_eq!(acc.data[afterglow::FK_BUMP], bump);
     let prepared = Falcon512Pubkey::<false>::try_from_slice(&pk)
         .unwrap()
         .try_prepare_pubkey()
@@ -555,7 +555,7 @@ fn registers_with_valid_bls_signature() {
         .m
         .sysvars()
         .rent
-        .minimum_balance(pq_quorum::FALCON_KEY_LEN);
+        .minimum_balance(afterglow::FALCON_KEY_LEN);
     assert!(acc.lamports >= rent);
 }
 
@@ -576,7 +576,7 @@ fn registers_into_prefunded_pda() {
                 .m
                 .sysvars()
                 .rent
-                .minimum_balance(pq_quorum::FALCON_KEY_LEN)
+                .minimum_balance(afterglow::FALCON_KEY_LEN)
     );
     FalconKey::parse(&acc.owner.to_bytes(), &acc.data).unwrap();
 }
@@ -586,9 +586,9 @@ fn rejects_signature_over_other_key_hash() {
     let mut env = Env::new();
     let (pk, _) = falcon_keypair();
     let (other, _) = falcon_keypair();
-    let (sig, _) = register_auth(&env.bls, &pq_quorum::ID, &env.vote, &other, 0);
+    let (sig, _) = register_auth(&env.bls, &afterglow::ID, &env.vote, &other, 0);
     // Hints for the message actually checked, so only the signature is wrong.
-    let (_, good_hints) = register_auth(&env.bls, &pq_quorum::ID, &env.vote, &pk, 0);
+    let (_, good_hints) = register_auth(&env.bls, &afterglow::ID, &env.vote, &pk, 0);
     let ix = register_ix(
         &env.payer,
         &env.vote,
@@ -605,7 +605,7 @@ fn rejects_signature_for_other_program_id() {
     let mut env = Env::new();
     let (pk, _) = falcon_keypair();
     let (sig, _) = register_auth(&env.bls, &[7u8; 32], &env.vote, &pk, 0);
-    let (_, hints) = register_auth(&env.bls, &pq_quorum::ID, &env.vote, &pk, 0);
+    let (_, hints) = register_auth(&env.bls, &afterglow::ID, &env.vote, &pk, 0);
     let ix = register_ix(
         &env.payer,
         &env.vote,
@@ -622,7 +622,7 @@ fn rejects_signature_from_other_bls_key() {
     let mut env = Env::new();
     let (pk, _) = falcon_keypair();
     let other = bls_keypair(&Keypair::new());
-    let (sig, hints) = register_auth(&other, &pq_quorum::ID, &env.vote, &pk, 0);
+    let (sig, hints) = register_auth(&other, &afterglow::ID, &env.vote, &pk, 0);
     let ix = register_ix(
         &env.payer,
         &env.vote,
@@ -638,7 +638,7 @@ fn rejects_signature_from_other_bls_key() {
 fn rejects_tampered_hints() {
     let mut env = Env::new();
     let (pk, _) = falcon_keypair();
-    let (sig, mut hints) = register_auth(&env.bls, &pq_quorum::ID, &env.vote, &pk, 0);
+    let (sig, mut hints) = register_auth(&env.bls, &afterglow::ID, &env.vote, &pk, 0);
     hints[95] ^= 1; // low bit of map 0's y.c1: still canonical, now wrong
     let ix = register_ix(
         &env.payer,
@@ -655,7 +655,7 @@ fn rejects_tampered_hints() {
 fn rejects_non_canonical_hints() {
     let mut env = Env::new();
     let (pk, _) = falcon_keypair();
-    let (sig, mut hints) = register_auth(&env.bls, &pq_quorum::ID, &env.vote, &pk, 0);
+    let (sig, mut hints) = register_auth(&env.bls, &afterglow::ID, &env.vote, &pk, 0);
     hints[..48].fill(0xff); // >= p
     let ix = register_ix(
         &env.payer,
@@ -724,14 +724,14 @@ fn rejects_non_canonical_pda() {
         .rev()
         .find_map(|b| {
             Pubkey::create_program_address(
-                &[pq_quorum::FALCON_SEED, env.vote.as_ref(), &[b]],
+                &[afterglow::FALCON_SEED, env.vote.as_ref(), &[b]],
                 &PROGRAM,
             )
             .ok()
         })
         .unwrap();
     let (pk, _) = falcon_keypair();
-    let (sig, hints) = register_auth(&env.bls, &pq_quorum::ID, &env.vote, &pk, 0);
+    let (sig, hints) = register_auth(&env.bls, &afterglow::ID, &env.vote, &pk, 0);
     let ix = register_ix(&env.payer, &env.vote, &other, &pk, &sig, &hints);
     assert_err(&env.run(&ix), Error::WrongPda);
 }

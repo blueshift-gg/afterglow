@@ -2,8 +2,8 @@
 
 use std::collections::{HashMap, HashSet};
 
-use pq_quorum::stakes::StakeSet;
-use pq_quorum::{FALCON_SIG_LEN, MAX_VERIFY, MESSAGE_LEN, PREPARED_LEN, THRESHOLD_BPS};
+use afterglow::stakes::StakeSet;
+use afterglow::{FALCON_SIG_LEN, MAX_VERIFY, MESSAGE_LEN, PREPARED_LEN, THRESHOLD_BPS};
 use solana_falcon512::{Falcon512PreparedPubkey, Falcon512Signature};
 use solana_pubkey::Pubkey;
 

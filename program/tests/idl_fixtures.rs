@@ -23,7 +23,7 @@ fn write_idl_fixtures() {
     let payer = Pubkey::new_unique();
     let table = CURRENT;
     let falcon = falcon_pda(&vote).0;
-    let latest = Pubkey::find_program_address(&[pq_quorum::LATEST_SEED], &PROGRAM).0;
+    let latest = Pubkey::find_program_address(&[afterglow::LATEST_SEED], &PROGRAM).0;
 
     // 11 validators (bitmap of 2 bytes); ours is rank 0 with 70% of the stake.
     let mut entries = vec![(vote, 700u64)];
@@ -57,7 +57,7 @@ fn write_idl_fixtures() {
     };
 
     let (pk, sk) = falcon_keypair();
-    let (sig, hints) = register_auth(&bls, &pq_quorum::ID, &vote, &pk, 0);
+    let (sig, hints) = register_auth(&bls, &afterglow::ID, &vote, &pk, 0);
     run(
         &mut accounts,
         &register_ix(&payer, &vote, &falcon, &pk, &sig, &hints),
@@ -67,7 +67,7 @@ fn write_idl_fixtures() {
         &mut accounts,
         &Instruction::new_with_bytes(
             PROGRAM,
-            &[pq_quorum::INIT_LATEST],
+            &[afterglow::INIT_LATEST],
             vec![
                 AccountMeta::new(payer, true),
                 AccountMeta::new(latest, false),
@@ -84,12 +84,12 @@ fn write_idl_fixtures() {
     msg[62..94].copy_from_slice(&[0xab; 32]);
     msg[94..126].copy_from_slice(&[0xcd; 32]);
     let quorum = Pubkey::find_program_address(
-        &[pq_quorum::QUORUM_SEED, &64u64.to_le_bytes(), &sha256(&msg)],
+        &[afterglow::QUORUM_SEED, &64u64.to_le_bytes(), &sha256(&msg)],
         &PROGRAM,
     )
     .0;
 
-    let mut data = vec![pq_quorum::OPEN];
+    let mut data = vec![afterglow::OPEN];
     data.extend_from_slice(&msg);
     run(
         &mut accounts,
@@ -105,7 +105,7 @@ fn write_idl_fixtures() {
         ),
     );
 
-    let mut data = vec![pq_quorum::VERIFY];
+    let mut data = vec![afterglow::VERIFY];
     data.extend_from_slice(&0u16.to_le_bytes());
     data.extend_from_slice(&falcon_sign(&sk, &msg));
     run(

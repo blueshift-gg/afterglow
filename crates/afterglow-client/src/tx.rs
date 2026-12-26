@@ -20,7 +20,7 @@ pub const ROTATE_CU: u32 = 300_000;
 /// the Falcon-verifying ones too.
 pub const LIGHT_CU: u32 = 300_000;
 
-/// Loaded-accounts-data limit for every pq-quorum transaction. The program's
+/// Loaded-accounts-data limit for every afterglow transaction. The program's
 /// own ProgramData account (about 195 KB) counts against it, on top of the
 /// quorum, stake account (about 30 KB for 690 validators), latest and 5
 /// keys; 128 KiB

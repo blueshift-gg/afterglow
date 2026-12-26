@@ -7,7 +7,7 @@ use pinocchio::{
     AccountView, Address, ProgramResult,
 };
 use pinocchio_system::instructions::{Allocate, Assign, CreateAccount, Transfer};
-use pq_quorum::{
+use afterglow::{
     cancel_message, recovery_message, register_message, reregister_message, rotate_message,
     BLS_SIG_LEN, FALCON_KEY_DISC, FALCON_KEY_LEN, FALCON_PK_LEN, FALCON_SEED, FALCON_SIG_LEN,
     FK_BLS_RECOVERY, FK_BUMP, FK_COUNTER, FK_PENDING_EPOCH, FK_PENDING_HASH, FK_PREPARED,

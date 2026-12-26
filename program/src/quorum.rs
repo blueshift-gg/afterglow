@@ -7,8 +7,8 @@
 //! are no age checks: staleness is handled offchain.
 
 use pinocchio::{cpi::Seed, error::ProgramError, AccountView, Address, ProgramResult};
-use pq_quorum::stakes::{StakeSet, StakesError};
-use pq_quorum::{
+use afterglow::stakes::{StakeSet, StakesError};
+use afterglow::{
     quorum_len, FalconKey, Quorum, FALCON_SIG_LEN, LATEST_DISC, LATEST_LEN, LATEST_SEED, L_BUMP,
     L_MESSAGE_HASH, L_QUORUM, L_SLOT, MAX_VERIFY, MESSAGE_LEN, PREPARED_LEN, QUORUM_DISC,
     QUORUM_SEED, Q_BITMAP, Q_BITMAP_LEN, Q_BUMP, Q_EPOCH, Q_MESSAGE, Q_OPENER, Q_SIGNED, Q_SIGNERS,

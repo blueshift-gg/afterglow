@@ -4,7 +4,7 @@ use crate::{
     registration::*,
     tx,
 };
-use pq_quorum::stakes::StakeSet;
+use afterglow::stakes::StakeSet;
 use solana_bls_signatures::{SignatureCompressed, VerifiableSignature};
 use solana_hash::Hash;
 use solana_instruction::Instruction;
@@ -41,7 +41,7 @@ fn table_bytes(stakes: &[(Pubkey, u64)]) -> Vec<u8> {
 /// The pinned `current` / `previous` addresses are the epoch-stakes PDAs.
 #[test]
 fn stakes_addresses_are_pdas() {
-    use pq_quorum::stakes::*;
+    use afterglow::stakes::*;
     let program = Pubkey::new_from_array(STAKES_PROGRAM_ID);
     for (seed, want) in [
         (STAKES_SEED_CURRENT, STAKES_CURRENT),
@@ -63,13 +63,13 @@ fn register_payload_verifies() {
 
     use sha2::Digest;
     let hash: [u8; 32] = sha2::Sha256::digest(&pk).into();
-    let msg = pq_quorum::register_message(&pq_quorum::ID, &vote.to_bytes(), &hash, 0);
+    let msg = afterglow::register_message(&afterglow::ID, &vote.to_bytes(), &hash, 0);
     let bls = solana_bls_signatures::Keypair::derive_from_signer(&voter, b"alpenglow").unwrap();
     let sig = SignatureCompressed(r.bls_signature);
     sig.verify(&bls.public, &msg).unwrap();
     assert_eq!(
         r.hints,
-        pq_quorum_bls::compute::compute_hints(&msg, pq_quorum::BLS_DST).to_bytes()
+        afterglow_bls::compute::compute_hints(&msg, afterglow::BLS_DST).to_bytes()
     );
 }
 
@@ -264,8 +264,8 @@ fn instruction_layouts_match_program() {
 
     let i = ix::register(&payer, &r);
     assert_eq!(i.data.len(), 1 + 897 + 96 + 576);
-    assert_eq!(i.data[0], pq_quorum::REGISTER);
-    assert_eq!(i.program_id, Pubkey::new_from_array(pq_quorum::ID));
+    assert_eq!(i.data[0], afterglow::REGISTER);
+    assert_eq!(i.program_id, Pubkey::new_from_array(afterglow::ID));
     let keys: Vec<_> = i
         .accounts
         .iter()
@@ -284,7 +284,7 @@ fn instruction_layouts_match_program() {
     let i = ix::rotate(&vote, &pk, &[0u8; 666]);
     assert_eq!(
         (i.data.len(), i.data[0]),
-        (1 + 897 + 666, pq_quorum::ROTATE)
+        (1 + 897 + 666, afterglow::ROTATE)
     );
     assert_eq!(i.accounts.len(), 1);
     assert!(i.accounts[0].is_writable && !i.accounts[0].is_signer);
@@ -292,7 +292,7 @@ fn instruction_layouts_match_program() {
     let i = ix::request_reregister(&r);
     assert_eq!(
         (i.data.len(), i.data[0]),
-        (1 + 32 + 96 + 576, pq_quorum::REQUEST_REREGISTER)
+        (1 + 32 + 96 + 576, afterglow::REQUEST_REREGISTER)
     );
     assert_eq!(i.accounts.len(), 2);
     assert_eq!(i.accounts[1].pubkey, vote);
@@ -301,17 +301,17 @@ fn instruction_layouts_match_program() {
     let i = ix::cancel_reregister(&vote, &[0u8; 666]);
     assert_eq!(
         (i.data.len(), i.data[0]),
-        (1 + 666, pq_quorum::CANCEL_REREGISTER)
+        (1 + 666, afterglow::CANCEL_REREGISTER)
     );
     let i = ix::finish_reregister(&vote, &pk);
     assert_eq!(
         (i.data.len(), i.data[0]),
-        (1 + 897, pq_quorum::FINISH_REREGISTER)
+        (1 + 897, afterglow::FINISH_REREGISTER)
     );
     let i = ix::set_bls_recovery(&vote, true, &[0u8; 666]);
     assert_eq!(
         (i.data.len(), i.data[0]),
-        (1 + 1 + 666, pq_quorum::SET_BLS_RECOVERY)
+        (1 + 1 + 666, afterglow::SET_BLS_RECOVERY)
     );
     assert_eq!(i.data[1], 1);
 
@@ -319,14 +319,14 @@ fn instruction_layouts_match_program() {
     let mut msg = [0u8; 126];
     msg[54..62].copy_from_slice(&77u64.to_le_bytes());
     let i = ix::open(&payer, &table, &msg);
-    assert_eq!((i.data.len(), i.data[0]), (1 + 126, pq_quorum::OPEN));
+    assert_eq!((i.data.len(), i.data[0]), (1 + 126, afterglow::OPEN));
     assert_eq!(i.accounts[1].pubkey, ix::quorum_address(77, &msg));
     assert_eq!(i.accounts.len(), 4);
 
     let q = ix::quorum_address(77, &msg);
     let items = vec![(3u16, vote, [9u8; 666]), (4u16, payer, [8u8; 666])];
     let i = ix::verify(&q, &table, &items);
-    assert_eq!((i.data.len(), i.data[0]), (1 + 2 * 668, pq_quorum::VERIFY));
+    assert_eq!((i.data.len(), i.data[0]), (1 + 2 * 668, afterglow::VERIFY));
     assert_eq!(&i.data[1..3], &3u16.to_le_bytes());
     assert_eq!(i.accounts.len(), 3 + 2);
     assert_eq!(i.accounts[2].pubkey, ix::latest_address());
@@ -335,10 +335,10 @@ fn instruction_layouts_match_program() {
     assert!(!i.accounts[3].is_writable);
 
     let i = ix::close(&q, &payer);
-    assert_eq!((i.data.len(), i.data[0]), (1, pq_quorum::CLOSE));
+    assert_eq!((i.data.len(), i.data[0]), (1, afterglow::CLOSE));
     assert_eq!(i.accounts.len(), 3);
     let i = ix::init_latest(&payer);
-    assert_eq!((i.data.len(), i.data[0]), (1, pq_quorum::INIT_LATEST));
+    assert_eq!((i.data.len(), i.data[0]), (1, afterglow::INIT_LATEST));
     assert_eq!(i.accounts.len(), 3);
 }
 
@@ -354,7 +354,7 @@ fn falcon_payloads_are_padded_666() {
     use pqcrypto_traits::sign::DetachedSignature as _;
     use sha2::Digest;
     let h: [u8; 32] = sha2::Sha256::digest(&new_pk).into();
-    let msg = pq_quorum::rotate_message(&pq_quorum::ID, &vote.to_bytes(), &h, 2);
+    let msg = afterglow::rotate_message(&afterglow::ID, &vote.to_bytes(), &h, 2);
     let end = s.iter().rposition(|b| *b != 0).unwrap() + 1;
     let sig = pqcrypto_falcon::falcon512::DetachedSignature::from_bytes(&s[..end]).unwrap();
     assert!(pqcrypto_falcon::falcon512::verify_detached_signature(&sig, &msg, &pk).is_ok());

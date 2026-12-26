@@ -11,15 +11,15 @@ use solana_keypair::Keypair;
 use solana_program_error::ProgramError;
 use solana_pubkey::Pubkey;
 
-pub use pq_quorum_program::Error;
+pub use afterglow_program::Error;
 
-pub const PROGRAM: Pubkey = Pubkey::new_from_array(pq_quorum::ID);
+pub const PROGRAM: Pubkey = Pubkey::new_from_array(afterglow::ID);
 pub const SYSTEM: Pubkey = Pubkey::new_from_array([0; 32]);
-pub const VOTE_PROGRAM: Pubkey = Pubkey::new_from_array(pq_quorum_program::VOTE_PROGRAM_ID);
+pub const VOTE_PROGRAM: Pubkey = Pubkey::new_from_array(afterglow_program::VOTE_PROGRAM_ID);
 
-pub const CURRENT: Pubkey = Pubkey::new_from_array(pq_quorum::stakes::STAKES_CURRENT);
-pub const PREVIOUS: Pubkey = Pubkey::new_from_array(pq_quorum::stakes::STAKES_PREVIOUS);
-pub const STAKES_PROGRAM: Pubkey = Pubkey::new_from_array(pq_quorum::stakes::STAKES_PROGRAM_ID);
+pub const CURRENT: Pubkey = Pubkey::new_from_array(afterglow::stakes::STAKES_CURRENT);
+pub const PREVIOUS: Pubkey = Pubkey::new_from_array(afterglow::stakes::STAKES_PREVIOUS);
+pub const STAKES_PROGRAM: Pubkey = Pubkey::new_from_array(afterglow::stakes::STAKES_PROGRAM_ID);
 
 /// A `current` / `previous` account in the live epoch-stakes program's
 /// layout (`epoch ‖ total ‖ count ‖ 3 indices ‖ stakes[n] ‖ addresses[n]`),
@@ -64,7 +64,7 @@ pub fn stakes_account(entries: &[(Pubkey, u64)], epoch: u64) -> Account {
 pub const VOTE_V4_LEN: usize = 3762;
 
 pub fn mollusk() -> Mollusk {
-    Mollusk::new(&PROGRAM, "pq_quorum_program")
+    Mollusk::new(&PROGRAM, "afterglow_program")
 }
 
 /// A vote account holding `VoteStateV4` (discriminant 3) with the BLS key
@@ -128,7 +128,7 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
 }
 
 pub fn falcon_pda(vote: &Pubkey) -> (Pubkey, u8) {
-    Pubkey::find_program_address(&[pq_quorum::FALCON_SEED, vote.as_ref()], &PROGRAM)
+    Pubkey::find_program_address(&[afterglow::FALCON_SEED, vote.as_ref()], &PROGRAM)
 }
 
 /// Signature and hints authorizing `falcon_pk` for `vote` at `counter`.
@@ -139,8 +139,8 @@ pub fn register_auth(
     falcon_pk: &[u8],
     counter: u64,
 ) -> ([u8; 96], [u8; 576]) {
-    let msg = pq_quorum::register_message(program, &vote.to_bytes(), &sha256(falcon_pk), counter);
-    let hints = pq_quorum_bls::compute::compute_hints(&msg, pq_quorum::BLS_DST).to_bytes();
+    let msg = afterglow::register_message(program, &vote.to_bytes(), &sha256(falcon_pk), counter);
+    let hints = afterglow_bls::compute::compute_hints(&msg, afterglow::BLS_DST).to_bytes();
     (bls_sign(bls, &msg), hints)
 }
 
@@ -154,7 +154,7 @@ pub fn register_ix(
     bls_sig: &[u8; 96],
     hints: &[u8; 576],
 ) -> Instruction {
-    let mut data = vec![pq_quorum::REGISTER];
+    let mut data = vec![afterglow::REGISTER];
     data.extend_from_slice(falcon_pk);
     data.extend_from_slice(bls_sig);
     data.extend_from_slice(hints);

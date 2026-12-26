@@ -2,11 +2,11 @@
 //!
 //! ```text
 //! # Local quorum. Start the validator first (see README, "Live runs"):
-//! cargo run --release -p pq-quorum-client --example e2e -- local \
+//! cargo run --release -p afterglow-client --example e2e -- local \
 //!     --rpc http://127.0.0.1:18899 --ledger <test-ledger> --dir <scratch>
 //!
 //! # Devnet registration (program already deployed):
-//! cargo run --release -p pq-quorum-client --example e2e -- devnet \
+//! cargo run --release -p afterglow-client --example e2e -- devnet \
 //!     --rpc https://api.devnet.solana.com --dir <scratch> [--payer ~/.config/solana/id.json]
 //! ```
 //!
@@ -28,11 +28,11 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
-use pq_quorum::stakes::{StakeSet, STAKES_CURRENT, STAKES_PREVIOUS};
-use pq_quorum::{
+use afterglow::stakes::{StakeSet, STAKES_CURRENT, STAKES_PREVIOUS};
+use afterglow::{
     FalconKey, Latest, Quorum, FALCON_SIG_LEN, MESSAGE_LEN, PREPARED_LEN, THRESHOLD_BPS,
 };
-use pq_quorum_client::{
+use afterglow_client::{
     ix,
     quorum::{plan_batches, signature_valid},
     registration, tx,
@@ -833,7 +833,7 @@ fn devnet(rpc: &Rpc, payer_path: &Path, dir: &Path) -> Res<()> {
     );
     let (_, prog) = rpc
         .account(&ix::PROGRAM_ID)?
-        .ok_or("pq-quorum is not deployed on this cluster")?;
+        .ok_or("afterglow is not deployed on this cluster")?;
     println!("program {} ({} B account)", ix::PROGRAM_ID, prog.len());
 
     let voter = keypair_in(dir, "devnet-voter")?;

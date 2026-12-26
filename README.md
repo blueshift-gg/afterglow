@@ -1,12 +1,20 @@
-# pq-quorum
+# Afterglow
 
 A Solana program (Pinocchio 0.12, SBPF v3) that proves onchain that at least 60% of
 an epoch's stake signed an Afterglow checkpoint with post-quantum
 (Falcon-512) keys.
 
+Afterglow is four parts. **Program** (`program/`): this onchain verifier of
+stake-weighted Falcon-512 quorums over 64-slot checkpoints, with Falcon keys
+authorized by each vote account's Alpenglow BLS key. **Geyser plugin**: runs in
+the validator and extracts checkpoint data (planned). **Validator sidecar**:
+signs checkpoints with the validator's Falcon key and submits them via
+`afterglow-client` (planned). **Server**: aggregates signatures and serves
+quorum status (planned).
+
 Program id: `9N2YhE1G6m2ZVUj7VTeG1NTEsnQZdgq1zp2pa72xggRc`
 
-Design: [docs/superpowers/specs/2026-12-26-pq-quorum-design.md](docs/superpowers/specs/2026-12-26-pq-quorum-design.md)
+Design: [docs/superpowers/specs/2026-12-26-afterglow-design.md](docs/superpowers/specs/2026-12-26-afterglow-design.md)
 
 ## What it proves and why you can trust it
 
@@ -48,7 +56,7 @@ replace a registered Falcon key immediately. See below.
 | `finish_reregister` | anyone, from `pending_epoch + 2` | Install the key matching the pending hash |
 | `set_bls_recovery` | Falcon signature, current key | Turn BLS recovery off or on; off also clears any pending request |
 
-Every signed message is `"pq-quorum-<action>-v1" ‖ program ‖ vote ‖ … ‖ counter`
+Every signed message is `"afterglow-<action>-v1" ‖ program ‖ vote ‖ … ‖ counter`
 and the per-key `counter` increases on each signed action, so a signature
 cannot be replayed against the same key on the same cluster.
 
@@ -108,7 +116,7 @@ a quorum is 12 verify transactions, about 10.7M CU, plus about 0.003 SOL rent
 until the next quorum supersedes it. At one checkpoint per 64 slots that is
 about 170k CU per block on average.
 
-## Client crate (`client/`, `pq-quorum-client`)
+## Client crate (`crates/afterglow-client/`, `afterglow-client`)
 
 For the sidecar and API; there is no standalone CLI.
 
@@ -119,7 +127,7 @@ For the sidecar and API; there is no standalone CLI.
   validator can sign offline and anyone can submit), and Falcon-signed payloads
   for rotate, cancel and recovery.
 - `quorum::plan_batches`: from an epoch-stakes set
-  (`pq_quorum::stakes::StakeSet::parse_data` over `current` / `previous`
+  (`afterglow::stakes::StakeSet::parse_data` over `current` / `previous`
   data) and `(vote, signature)`
   pairs, drop repeat signers and any pair the `accept(&vote, &sig)` predicate
   rejects, order by rank and batch 5 per `verify` until 60% is reached.
@@ -136,19 +144,19 @@ check the message prefix and version and the genesis hash themselves.
 
 ## Reading a quorum from another program
 
-`crates/pq-quorum` is `no_std` and zero-copy. Pass the account's owner and
+`crates/afterglow` is `no_std` and zero-copy. Pass the account's owner and
 data; it checks owner, discriminator and length.
 
 ```rust
-use pq_quorum::Latest;
+use afterglow::Latest;
 
 let latest = Latest::parse(latest_account.owner(), &latest_data)?;
-// Check latest_account.key() is the PDA ["latest"] under pq_quorum::ID.
+// Check latest_account.key() is the PDA ["latest"] under afterglow::ID.
 let quorum_key = latest.quorum();
 let slot = latest.slot();
 let hash = latest.message_hash();
 
-let q = pq_quorum::Quorum::parse(quorum_account.owner(), &quorum_data)?;
+let q = afterglow::Quorum::parse(quorum_account.owner(), &quorum_data)?;
 assert!(q.is_final());
 // To bind to an exact block, compare q.message() yourself.
 let signed_stake = q.signed_stake();
@@ -158,24 +166,24 @@ let total_stake = q.total_stake();
 `Latest` is created by anyone, so check the account address is the
 `["latest"]` PDA. Use `Quorum::has_signed(rank)` to test an individual
 validator (rank is its index in the epoch-stakes set for `q.epoch()`).
-`pq_quorum::stakes` reads the `current` / `previous` layout (constants,
+`afterglow::stakes` reads the `current` / `previous` layout (constants,
 `StakeSet::parse(address, owner, data)`, `entry(rank)`).
 
 ## IDL
 
-`idl/pq_quorum.json` is a Codama IDL (not Anchor: the quorum bitmap and the
+`idl/afterglow.json` is a Codama IDL (not Anchor: the quorum bitmap and the
 `verify` item list run to the end of their data without a Borsh length). Solana
 Explorer does not render Codama account data today.
 
 ```
 cd idl
 npm install
-npm run build                                   # writes pq_quorum.json
+npm run build                                   # writes afterglow.json
 node check.mjs --fixtures ../target/idl-fixtures  # decode + cross-check raw offsets
 node check.mjs --url <rpc> <address>...           # same, against live accounts
 ```
 
-The fixtures come from `cargo test -p pq-quorum-program --test idl_fixtures`,
+The fixtures come from `cargo test -p afterglow-program --test idl_fixtures`,
 which runs register, init_latest, open and verify in Mollusk. Note the
 `Quorum` bitmap: `bitmapLen` is the number of ranks covered, and `bitmap` is
 the remaining `ceil(bitmapLen / 8)` bytes.
@@ -189,19 +197,19 @@ cargo test --workspace
 
 ## Live runs
 
-`client/examples/e2e.rs` runs the program on real clusters, every program
+`crates/afterglow-client/examples/e2e.rs` runs the program on real clusters, every program
 call in a TXv1 transaction (`tx::build_v1`, sent raw with `sendTransaction`).
 
 ```
 # Local quorum (solana-cli 4.4.1 test validator, all features active at genesis)
 solana-test-validator --slots-per-epoch 64 --ledger <ledger> --rpc-port 18899 \
   --bpf-program Stakes3chUwJJn6hX3Ts5oBP9nJCjd6HRRLyFa1mzYH ../epoch-stakes-program/target/deploy/epoch_stakes_program.so \
-  --bpf-program 9N2YhE1G6m2ZVUj7VTeG1NTEsnQZdgq1zp2pa72xggRc target/deploy/pq_quorum_program.so
-cargo run --release -p pq-quorum-client --example e2e -- local \
+  --bpf-program 9N2YhE1G6m2ZVUj7VTeG1NTEsnQZdgq1zp2pa72xggRc target/deploy/afterglow_program.so
+cargo run --release -p afterglow-client --example e2e -- local \
   --rpc http://127.0.0.1:18899 --ledger <ledger> --dir <scratch>
 
-# Devnet registration (program deployed with deploy/pq_quorum-keypair.json)
-cargo run --release -p pq-quorum-client --example e2e -- devnet --dir <scratch>
+# Devnet registration (program deployed with deploy/afterglow-keypair.json)
+cargo run --release -p afterglow-client --example e2e -- devnet --dir <scratch>
 ```
 
 `local` creates 4 vote accounts with vote program `InitializeAccountV2`

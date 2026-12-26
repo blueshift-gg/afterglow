@@ -1,11 +1,11 @@
 //! BLS signature verification as Alpenglow's `solana-bls-signatures` signs:
 //! public key in G1, signature in G2, `H(m)` = RFC 9380 hash_to_curve with
-//! [`pq_quorum::BLS_DST`]. `H(m)` is checked from client hints
-//! ([`pq_quorum_bls::hash_to_g2_verify`]); everything else uses the
+//! [`afterglow::BLS_DST`]. `H(m)` is checked from client hints
+//! ([`afterglow_bls::hash_to_g2_verify`]); everything else uses the
 //! BLS12-381 syscalls (SIMD-0388).
 
-use pq_quorum_bls::xmd::Sha256;
-use pq_quorum_bls::{hash_to_g2_verify, G2Add, Hints};
+use afterglow_bls::xmd::Sha256;
+use afterglow_bls::{hash_to_g2_verify, G2Add, Hints};
 
 use crate::Error;
 
@@ -173,7 +173,7 @@ pub fn verify_bls(
     hints: &[u8; 576],
 ) -> Result<(), Error> {
     let hints = Hints::from_bytes(hints).ok_or(Error::BadHints)?;
-    let h = hash_to_g2_verify::<SolSha256, SyscallG2Add>(msg, pq_quorum::BLS_DST, &hints)
+    let h = hash_to_g2_verify::<SolSha256, SyscallG2Add>(msg, afterglow::BLS_DST, &hints)
         .ok_or(Error::BadHints)?;
     if is_infinity(pk_compressed[0]) || is_infinity(sig_compressed[0]) {
         return Err(Error::BadBlsSignature);
@@ -190,7 +190,7 @@ pub fn verify_bls(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pq_quorum_bls::Fp;
+    use afterglow_bls::Fp;
 
     #[test]
     fn neg_g1_is_minus_generator() {

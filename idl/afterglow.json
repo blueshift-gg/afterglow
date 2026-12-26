@@ -4,7 +4,7 @@
   "version": "1.9.2",
   "program": {
     "kind": "programNode",
-    "name": "pqQuorum",
+    "name": "afterglow",
     "publicKey": "9N2YhE1G6m2ZVUj7VTeG1NTEsnQZdgq1zp2pa72xggRc",
     "version": "0.1.0",
     "docs": [

@@ -1,4 +1,4 @@
-//! Read `pq-quorum` accounts and build the exact messages its program verifies.
+//! Read `afterglow` accounts and build the exact messages its program verifies.
 //!
 //! The program registers a Falcon-512 key per vote account (authorized by a
 //! BLS signature from the vote account's BLS key) and proves stake-weighted
@@ -9,7 +9,7 @@
 #[cfg(test)]
 extern crate std;
 
-/// Program id of `pq-quorum`: `9N2YhE1G6m2ZVUj7VTeG1NTEsnQZdgq1zp2pa72xggRc`.
+/// Program id of `afterglow`: `9N2YhE1G6m2ZVUj7VTeG1NTEsnQZdgq1zp2pa72xggRc`.
 pub const ID: [u8; 32] = [
     124, 64, 112, 227, 49, 129, 218, 168, 224, 55, 81, 36, 143, 171, 18, 142, 241, 246, 55, 129,
     173, 203, 220, 49, 33, 254, 129, 20, 102, 162, 51, 55,
@@ -163,7 +163,7 @@ pub fn recovery_message(
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
-    /// The account is not owned by the pq-quorum program.
+    /// The account is not owned by the afterglow program.
     WrongOwner,
     BadDiscriminator,
     BadLength,

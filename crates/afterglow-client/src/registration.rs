@@ -1,7 +1,7 @@
 //! Signing of registration payloads (BLS, by the voter) and key-management
 //! payloads (Falcon, by the current key).
 
-use pq_quorum::{
+use afterglow::{
     cancel_message, recovery_message, register_message, reregister_message, rotate_message,
     BLS_DST, FALCON_SIG_LEN,
 };
@@ -13,7 +13,7 @@ use solana_bls_signatures::{Keypair as BlsKeypair, SignatureCompressed};
 use solana_keypair::Keypair;
 use solana_pubkey::Pubkey;
 
-const PROGRAM: [u8; 32] = pq_quorum::ID;
+const PROGRAM: [u8; 32] = afterglow::ID;
 
 /// A Falcon key plus the BLS authorization for it. Binary fields serialize
 /// as hex strings.
@@ -83,7 +83,7 @@ fn bls_authorize(
     msg: &[u8],
 ) -> SignedRegistration {
     let sig = SignatureCompressed::from(bls_keypair(voter).sign(msg)).0;
-    let hints = pq_quorum_bls::compute::compute_hints(msg, BLS_DST).to_bytes();
+    let hints = afterglow_bls::compute::compute_hints(msg, BLS_DST).to_bytes();
     SignedRegistration {
         vote,
         falcon_pubkey: falcon_pubkey.to_vec(),

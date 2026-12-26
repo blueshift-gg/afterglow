@@ -8,7 +8,7 @@ use common::*;
 use mollusk_svm::program::keyed_account_for_system_program;
 use mollusk_svm::result::InstructionResult;
 use mollusk_svm::Mollusk;
-use pq_quorum::{Latest, Quorum};
+use afterglow::{Latest, Quorum};
 use solana_account::Account;
 use solana_falcon512::Falcon512Pubkey;
 use solana_instruction::{AccountMeta, Instruction};
@@ -42,7 +42,7 @@ struct Validator {
 
 /// A registered FalconKey account for `vote`, written directly.
 fn falcon_key_account(vote: &Pubkey, pk: &[u8]) -> Account {
-    use pq_quorum::*;
+    use afterglow::*;
     let prepared = Falcon512Pubkey::<false>::try_from_slice(pk)
         .unwrap()
         .try_prepare_pubkey()
@@ -77,17 +77,17 @@ fn message(slot: u64, block: u8) -> [u8; 126] {
 
 fn quorum_pda(slot: u64, msg: &[u8]) -> (Pubkey, u8) {
     Pubkey::find_program_address(
-        &[pq_quorum::QUORUM_SEED, &slot.to_le_bytes(), &sha256(msg)],
+        &[afterglow::QUORUM_SEED, &slot.to_le_bytes(), &sha256(msg)],
         &PROGRAM,
     )
 }
 
 fn latest_pda() -> (Pubkey, u8) {
-    Pubkey::find_program_address(&[pq_quorum::LATEST_SEED], &PROGRAM)
+    Pubkey::find_program_address(&[afterglow::LATEST_SEED], &PROGRAM)
 }
 
 fn open_ix(payer: &Pubkey, quorum: &Pubkey, table: &Pubkey, msg: &[u8]) -> Instruction {
-    let mut data = vec![pq_quorum::OPEN];
+    let mut data = vec![afterglow::OPEN];
     data.extend_from_slice(msg);
     Instruction::new_with_bytes(
         PROGRAM,
@@ -104,7 +104,7 @@ fn open_ix(payer: &Pubkey, quorum: &Pubkey, table: &Pubkey, msg: &[u8]) -> Instr
 fn init_latest_ix(payer: &Pubkey, latest: &Pubkey) -> Instruction {
     Instruction::new_with_bytes(
         PROGRAM,
-        &[pq_quorum::INIT_LATEST],
+        &[afterglow::INIT_LATEST],
         vec![
             AccountMeta::new(*payer, true),
             AccountMeta::new(*latest, false),
@@ -121,7 +121,7 @@ fn verify_ix_raw(
     items: &[(u16, [u8; 666])],
     keys: &[Pubkey],
 ) -> Instruction {
-    let mut data = vec![pq_quorum::VERIFY];
+    let mut data = vec![afterglow::VERIFY];
     for (rank, sig) in items {
         data.extend_from_slice(&rank.to_le_bytes());
         data.extend_from_slice(sig);
@@ -138,7 +138,7 @@ fn verify_ix_raw(
 fn close_ix(quorum: &Pubkey, opener: &Pubkey, latest: &Pubkey) -> Instruction {
     Instruction::new_with_bytes(
         PROGRAM,
-        &[pq_quorum::CLOSE],
+        &[afterglow::CLOSE],
         vec![
             AccountMeta::new(*quorum, false),
             AccountMeta::new(*opener, false),
@@ -312,7 +312,7 @@ impl Env {
 }
 
 fn meets(signed: u64, total: u64) -> bool {
-    signed as u128 * 10_000 >= total as u128 * pq_quorum::THRESHOLD_BPS as u128
+    signed as u128 * 10_000 >= total as u128 * afterglow::THRESHOLD_BPS as u128
 }
 
 #[test]
@@ -320,8 +320,8 @@ fn init_latest_writes_empty_latest() {
     let env = Env::new(&small_stakes(), 0);
     let acc = &env.accounts[&env.latest];
     assert_eq!(acc.owner, PROGRAM);
-    assert_eq!(acc.data.len(), pq_quorum::LATEST_LEN);
-    assert_eq!(acc.data[pq_quorum::L_BUMP], latest_pda().1);
+    assert_eq!(acc.data.len(), afterglow::LATEST_LEN);
+    assert_eq!(acc.data[afterglow::L_BUMP], latest_pda().1);
     env.latest(|l| {
         assert_eq!(l.slot(), 0);
         assert_eq!(l.quorum(), &[0u8; 32]);
@@ -352,8 +352,8 @@ fn open_writes_quorum() {
     let q = env.open(&msg);
     let acc = &env.accounts[&q];
     assert_eq!(acc.owner, PROGRAM);
-    assert_eq!(acc.data.len(), pq_quorum::quorum_len(8));
-    assert_eq!(acc.data[pq_quorum::Q_BUMP], quorum_pda(64, &msg).1);
+    assert_eq!(acc.data.len(), afterglow::quorum_len(8));
+    assert_eq!(acc.data[afterglow::Q_BUMP], quorum_pda(64, &msg).1);
     let total = env.total();
     let (table, payer) = (env.table, env.payer);
     env.quorum(&q, |q| {
@@ -879,7 +879,7 @@ fn close_rejects_fake_latest() {
     // A program-owned copy of Latest claiming a newer slot, at another address.
     let fake = Pubkey::new_unique();
     let mut acc = env.accounts[&env.latest].clone();
-    acc.data[pq_quorum::L_SLOT..pq_quorum::L_SLOT + 8].copy_from_slice(&u64::MAX.to_le_bytes());
+    acc.data[afterglow::L_SLOT..afterglow::L_SLOT + 8].copy_from_slice(&u64::MAX.to_le_bytes());
     env.accounts.insert(fake, acc);
     let r = env.run(&close_ix(&q, &env.payer.clone(), &fake));
     assert_err(&r, Error::WrongPda);

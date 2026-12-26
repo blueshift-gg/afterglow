@@ -1,4 +1,4 @@
-//! pq-quorum: Falcon-512 keys bound to vote accounts, authorized by the vote
+//! afterglow: Falcon-512 keys bound to vote accounts, authorized by the vote
 //! account's BLS key (Alpenglow, SIMD-0387).
 //!
 //! - `register` binds a Falcon-512 key to a vote account at the PDA
@@ -16,7 +16,7 @@ pub mod quorum;
 pub mod registry;
 
 use pinocchio::{entrypoint, error::ProgramError, AccountView, Address, ProgramResult};
-use pq_quorum::{
+use afterglow::{
     CANCEL_REREGISTER, CLOSE, FINISH_REREGISTER, INIT_LATEST, OPEN, REGISTER, REQUEST_REREGISTER,
     ROTATE, SET_BLS_RECOVERY, VERIFY,
 };

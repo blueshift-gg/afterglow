@@ -1,15 +1,15 @@
-// Decodes pq-quorum accounts with the IDL and cross-checks every field
-// against the raw byte layout (crates/pq-quorum/src/lib.rs offsets).
+// Decodes afterglow accounts with the IDL and cross-checks every field
+// against the raw byte layout (crates/afterglow/src/lib.rs offsets).
 //
 //   node check.mjs --fixtures ../target/idl-fixtures
 //   node check.mjs --url <rpc> <address>...
 //
-// Fixtures come from `cargo test -p pq-quorum-program --test idl_fixtures`.
+// Fixtures come from `cargo test -p afterglow-program --test idl_fixtures`.
 import { readFileSync, existsSync } from 'node:fs';
 import { parseAccountData, parseInstructionData } from '@codama/dynamic-parsers';
 import { getAddressDecoder } from '@solana/kit';
 
-const root = JSON.parse(readFileSync(new URL('./pq_quorum.json', import.meta.url)));
+const root = JSON.parse(readFileSync(new URL('./afterglow.json', import.meta.url)));
 const b58 = (bytes) => getAddressDecoder().decode(bytes);
 const hex = (bytes) => Buffer.from(bytes).toString('hex');
 const bytesOf = (v) => (Array.isArray(v) && v.length === 2 && typeof v[0] === 'string' ? Buffer.from(v[1], v[0] === 'base16' ? 'hex' : v[0]) : Buffer.from(v));

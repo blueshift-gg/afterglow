@@ -1,5 +1,5 @@
 {
-  "name": "pq-quorum-idl",
+  "name": "afterglow-idl",
   "private": true,
   "type": "module",
   "scripts": {

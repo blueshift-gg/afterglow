@@ -1,5 +1,5 @@
-// Builds idl/pq_quorum.json, the Codama IDL for the pq-quorum program.
-// Layouts mirror crates/pq-quorum/src/lib.rs and program/src/{registry,quorum}.rs.
+// Builds idl/afterglow.json, the Codama IDL for the afterglow program.
+// Layouts mirror crates/afterglow/src/lib.rs and program/src/{registry,quorum}.rs.
 //
 //   npm run build
 import { writeFileSync } from 'node:fs';
@@ -42,7 +42,7 @@ const SYSTEM_PROGRAM = '11111111111111111111111111111111';
 const STAKES_CURRENT = '9rWmn3hLqDRk1o336UPsqCi7hsBys2mAdRcDtMPWDQVa';
 const STAKES_PREVIOUS = '526DWBGBhZJDnsXDNJGHsroXbtQ9TN82WCNLZN4efk7Y';
 
-// crates/pq-quorum/src/lib.rs
+// crates/afterglow/src/lib.rs
 const FALCON_KEY_DISC = [0x37, 0x05, 0xb0, 0x38, 0xd5, 0xde, 0xb8, 0x2a];
 const QUORUM_DISC = [0x97, 0x1d, 0xc5, 0x6c, 0xe9, 0x93, 0x5c, 0xe7];
 const LATEST_DISC = [0xee, 0x54, 0x39, 0x5b, 0xde, 0x0a, 0xe5, 0xa7];
@@ -301,7 +301,7 @@ const errors = [
 
 const root = rootNode(
   programNode({
-    name: 'pqQuorum',
+    name: 'afterglow',
     publicKey: PROGRAM_ID,
     version: '0.1.0',
     origin: undefined,
@@ -314,5 +314,5 @@ const root = rootNode(
   }),
 );
 
-writeFileSync(new URL('./pq_quorum.json', import.meta.url), JSON.stringify(root, null, 2) + '\n');
-console.log('wrote idl/pq_quorum.json');
+writeFileSync(new URL('./afterglow.json', import.meta.url), JSON.stringify(root, null, 2) + '\n');
+console.log('wrote idl/afterglow.json');

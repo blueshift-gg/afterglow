@@ -1,6 +1,6 @@
 //! Instruction builders. Layouts mirror `program/src/{registry,quorum}.rs`.
 
-use pq_quorum::{
+use afterglow::{
     BLS_SIG_LEN, CANCEL_REREGISTER, CLOSE, FALCON_PK_LEN, FALCON_SEED, FALCON_SIG_LEN,
     FINISH_REREGISTER, HINTS_LEN, INIT_LATEST, LATEST_SEED, MESSAGE_LEN, OPEN, QUORUM_SEED,
     REGISTER, REQUEST_REREGISTER, ROTATE, SET_BLS_RECOVERY, VERIFY,
@@ -11,7 +11,7 @@ use solana_pubkey::Pubkey;
 
 use crate::registration::SignedRegistration;
 
-pub const PROGRAM_ID: Pubkey = Pubkey::new_from_array(pq_quorum::ID);
+pub const PROGRAM_ID: Pubkey = Pubkey::new_from_array(afterglow::ID);
 pub const SYSTEM_PROGRAM: Pubkey = Pubkey::new_from_array([0; 32]);
 
 /// Byte offset of the little-endian slot inside an Afterglow checkpoint message.
@@ -117,7 +117,7 @@ pub fn set_bls_recovery(vote: &Pubkey, enabled: bool, sig: &[u8; FALCON_SIG_LEN]
 
 /// `[payer s,w; quorum w; table; system]`, `OPEN ‖ message`. `table` is the
 /// epoch-stakes `current` or `previous` account
-/// ([`pq_quorum::stakes::STAKES_CURRENT`] / [`pq_quorum::stakes::STAKES_PREVIOUS`]),
+/// ([`afterglow::stakes::STAKES_CURRENT`] / [`afterglow::stakes::STAKES_PREVIOUS`]),
 /// whichever holds the epoch of the message's slot.
 pub fn open(payer: &Pubkey, table: &Pubkey, message: &[u8; MESSAGE_LEN]) -> Instruction {
     ix(
