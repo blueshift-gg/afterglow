@@ -355,7 +355,14 @@ every block's compute; checkpoints are the realistic cadence.
   4.1.0 (sign with a derived keypair, verify onchain).
 - Use real mainnet-shaped data in tests: a 690-entry epoch-stakes table built
   with the epoch-stakes program in Mollusk, Falcon keys from PQClean.
-- End-to-end run (user decided): a full quorum on a local `solana-test-validator`
+- **TXv1 only (user decided, 2026-12-26).** TXv1 (feature
+  `txv1hPU76QFBVeq3942jJ65e9Em2xbdbCJrzX8sM4U4`) is not active on devnet or
+  mainnet, and `solana-test-validator` 4.4.1 does not enable it. The program
+  and CLI target TXv1 only; no 1232-byte fallback. Until a cluster enables
+  TXv1, everything is proven in Mollusk (which has no transaction size limit,
+  so the CLI's tests must assert every transaction it builds is <= 4096 bytes).
+- Deferred until TXv1 is available somewhere: a full quorum on a local
+  `solana-test-validator`
   where we create the vote accounts (with BLS keys) and stake, so we control
   100% of stake: registration, an epoch-stakes table, a quorum reaching 60%.
   On devnet: deploy and register a vote account we create (BLS key, no stake),
