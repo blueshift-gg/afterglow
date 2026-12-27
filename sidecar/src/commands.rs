@@ -13,7 +13,7 @@ use solana_keypair::Keypair;
 use solana_pubkey::Pubkey;
 
 use crate::config::parse_hash;
-use crate::signer::{prepared_key, FalconKeypair};
+use crate::signer::{load_public, FalconKeypair};
 
 /// `keygen --out <file>`: new Falcon-512 keypair at `<file>` and `<file>.pub`.
 pub fn keygen(out: &Path) -> Result<()> {
@@ -61,8 +61,7 @@ pub async fn register(a: &RegisterArgs) -> Result<()> {
         .server
         .as_deref()
         .context("register: set --server (to submit) or --out (to save)")?;
-    let resp = post_json(server, "/v1/registrations", &reg).await?;
-    println!("registration submitted: {resp}");
+    submitted(&post_json(server, "/v1/registrations", &reg).await?);
     Ok(())
 }
 
@@ -125,22 +124,22 @@ pub struct KeyArgs {
 /// `rotate`: sign the switch to `new_falcon` with the current key.
 pub async fn rotate(a: &KeyArgs, new_falcon: &Path) -> Result<()> {
     let falcon = FalconKeypair::load(&a.falcon)?;
-    let new = FalconKeypair::load(new_falcon)?;
-    prepared_key(&new.public)?;
-    if new.public == falcon.public {
+    let new = load_public(new_falcon)?;
+    if new == falcon.public {
         bail!("--new-falcon is the current key");
     }
     let st = current_key(&a.rpc, &a.vote, &falcon).await?;
-    let sig = sign_rotate(&falcon.secret, &a.vote, &new.public, st.counter);
+    let sig = sign_rotate(&falcon.secret, &a.vote, &new, st.counter);
     let action = KeyAction::Rotate {
-        new_falcon_pubkey: hex::encode(&new.public),
+        new_falcon_pubkey: hex::encode(&new),
         signature: hex::encode(sig),
     };
-    submit_key_action(&a.server, &a.vote, action).await?;
-    println!(
-        "once the rotation lands, point the sidecar's falcon_key at {}",
-        new_falcon.display()
-    );
+    if submit_key_action(&a.server, &a.vote, action).await? {
+        println!(
+            "point the sidecar's falcon_key at {} and restart it",
+            new_falcon.display()
+        );
+    }
     Ok(())
 }
 
@@ -159,7 +158,8 @@ pub async fn set_bls_recovery(a: &KeyArgs, enabled: bool) -> Result<()> {
         enabled,
         signature: hex::encode(sig),
     };
-    submit_key_action(&a.server, &a.vote, action).await
+    submit_key_action(&a.server, &a.vote, action).await?;
+    Ok(())
 }
 
 /// `cancel-reregister`: refuse the pending re-registration with the current
@@ -174,55 +174,121 @@ pub async fn cancel_reregister(a: &KeyArgs) -> Result<()> {
     let action = KeyAction::CancelReregister {
         signature: hex::encode(sig),
     };
-    submit_key_action(&a.server, &a.vote, action).await
+    submit_key_action(&a.server, &a.vote, action).await?;
+    Ok(())
+}
+
+pub struct ReregisterArgs {
+    pub voter: PathBuf,
+    pub vote: Pubkey,
+    pub new_falcon: PathBuf,
+    /// Required unless `out` is set.
+    pub server: Option<String>,
+    /// Where to read the FalconKey counter; required unless `counter` is set.
+    pub rpc: Option<String>,
+    pub counter: Option<u64>,
+    pub out: Option<PathBuf>,
 }
 
 /// `request-reregister`: for a lost Falcon key. The voter's BLS key asks to
-/// install `new_falcon`; `finish-reregister` can do it two epochs later.
-pub async fn request_reregister(
-    voter: &Path,
-    vote: &Pubkey,
-    new_falcon: &Path,
-    server: &str,
-    rpc: &str,
-) -> Result<()> {
-    let voter = read_keypair(voter)?;
-    let new = FalconKeypair::load(new_falcon)?;
-    let st = fetch_falcon_key(rpc, vote).await?;
-    if !st.bls_recovery {
-        bail!("BLS recovery is disabled for {vote}: only the registered Falcon key can change it");
+/// install `new_falcon` (only its `.pub` is read); `finish-reregister` can
+/// do it after two full epochs. With `counter` and `out` it needs no
+/// network, for a voter key kept offline.
+pub async fn request_reregister(a: &ReregisterArgs) -> Result<()> {
+    let voter = read_keypair(&a.voter)?;
+    let new = load_public(&a.new_falcon)?;
+    let counter = match (a.counter, &a.rpc) {
+        (Some(c), _) => c,
+        (None, Some(rpc)) => {
+            let st = fetch_falcon_key(rpc, &a.vote).await?;
+            if !st.bls_recovery {
+                bail!(
+                    "BLS recovery is disabled for {}: only the registered Falcon key can change it",
+                    a.vote
+                );
+            }
+            st.counter
+        }
+        (None, None) => bail!("request-reregister: set --rpc or --counter"),
+    };
+    let reg = sign_reregister(&voter, a.vote, &new, counter);
+    let action = KeyAction::RequestReregister(Box::new(reg));
+    if let Some(out) = &a.out {
+        let body = KeyActionPost {
+            vote: a.vote.to_string(),
+            action,
+        };
+        std::fs::write(out, serde_json::to_vec_pretty(&body)?)
+            .with_context(|| format!("writing {}", out.display()))?;
+        println!(
+            "wrote the request to {}: POST it to <server>/v1/key-actions",
+            out.display()
+        );
+        return Ok(());
     }
-    let reg = sign_reregister(&voter, *vote, &new.public, st.counter);
-    submit_key_action(server, vote, KeyAction::RequestReregister(Box::new(reg))).await?;
-    println!("run finish-reregister with the same --new-falcon two epochs from now");
+    let server = a
+        .server
+        .as_deref()
+        .context("request-reregister: set --server (to submit) or --out (to save)")?;
+    if submit_key_action(server, &a.vote, action).await? {
+        println!("run finish-reregister with the same --new-falcon after two full epochs");
+    }
     Ok(())
 }
 
 /// `finish-reregister`: install the requested key once its delay has passed.
 pub async fn finish_reregister(vote: &Pubkey, new_falcon: &Path, server: &str) -> Result<()> {
-    let new = FalconKeypair::load(new_falcon)?;
     let action = KeyAction::FinishReregister {
-        new_falcon_pubkey: hex::encode(&new.public),
+        new_falcon_pubkey: hex::encode(load_public(new_falcon)?),
     };
-    submit_key_action(server, vote, action).await?;
-    println!("point the sidecar's falcon_key at {}", new_falcon.display());
+    if submit_key_action(server, vote, action).await? {
+        println!(
+            "point the sidecar's falcon_key at {} and restart it",
+            new_falcon.display()
+        );
+    }
     Ok(())
 }
 
-async fn submit_key_action(server: &str, vote: &Pubkey, action: KeyAction) -> Result<()> {
+/// Posts a key action; whether its transaction was confirmed.
+async fn submit_key_action(server: &str, vote: &Pubkey, action: KeyAction) -> Result<bool> {
     let body = KeyActionPost {
         vote: vote.to_string(),
         action,
     };
-    let resp = post_json(server, "/v1/key-actions", &body).await?;
-    println!("key action submitted: {resp}");
-    Ok(())
+    Ok(submitted(
+        &post_json(server, "/v1/key-actions", &body).await?,
+    ))
+}
+
+/// Prints the server's answer to a paid submission; whether the
+/// transaction was confirmed. One that was not may still land or never
+/// will, so nothing that depends on it should be done yet.
+fn submitted(resp: &str) -> bool {
+    let confirmed =
+        serde_json::from_str::<Value>(resp).is_ok_and(|v| v["confirmed"].as_bool() != Some(false));
+    if confirmed {
+        println!("submitted and confirmed: {resp}");
+    } else {
+        println!("sent but NOT confirmed: {resp}\ncheck the signature, and run the command again if it did not land");
+    }
+    confirmed
+}
+
+/// A client that gives up after `secs`: without a limit one stalled
+/// connection hangs a command, or the sidecar's key check, for good.
+fn http(secs: u64) -> reqwest::Client {
+    reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(secs))
+        .build()
+        .expect("http client")
 }
 
 /// POST `body` as JSON to `<server><path>`; the response body on 2xx.
 async fn post_json(server: &str, path: &str, body: &impl serde::Serialize) -> Result<String> {
     let url = format!("{}{path}", server.trim_end_matches('/'));
-    let r = reqwest::Client::new()
+    // The server answers once the transaction is confirmed or given up on.
+    let r = http(90)
         .post(&url)
         .json(body)
         .send()
@@ -257,7 +323,7 @@ pub async fn rpc_call(url: &str, method: &str, params: Value) -> Result<Value> {
     let fail = |e: reqwest::Error| {
         anyhow::anyhow!("{method} via {}: {}", redact_url(url), e.without_url())
     };
-    let v: Value = reqwest::Client::new()
+    let v: Value = http(10)
         .post(url)
         .json(&json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}))
         .send()
@@ -285,6 +351,7 @@ pub async fn fetch_genesis_hash(rpc: &str) -> Result<[u8; 32]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::signer::prepared_key;
     use crate::testutil::serve;
     use axum::{http::StatusCode, routing::post, Json, Router};
     use pqcrypto_traits::sign::{DetachedSignature as _, PublicKey as _};
@@ -485,13 +552,45 @@ mod tests {
             "{e}"
         );
         let metrics = crate::run::Metrics::default();
-        crate::run::check_key(&rpc, &vote, &metrics).await;
+        let ours = prepared_key(&cur_pk).unwrap();
+        crate::run::check_key(&rpc, &vote, &ours, &metrics).await;
         assert_eq!(metrics.pending_reregister.load(Relaxed), 0);
-        request_reregister(&voter_path, &vote, &new, &server, &rpc)
-            .await
-            .unwrap();
+        assert_eq!(metrics.key_mismatch.load(Relaxed), 0);
+        // Another key registered than the one loaded: the alarm is up.
+        crate::run::check_key(&rpc, &vote, &prepared_key(&new_pk).unwrap(), &metrics).await;
+        assert_eq!(metrics.key_mismatch.load(Relaxed), 1);
+        // Naming the new key takes its public half only: the secret need
+        // not be on the host that holds the voter key.
+        std::fs::remove_file(&new).unwrap();
+        let online = ReregisterArgs {
+            voter: voter_path.clone(),
+            vote,
+            new_falcon: new.clone(),
+            server: Some(server.clone()),
+            rpc: Some(rpc.clone()),
+            counter: None,
+            out: None,
+        };
+        request_reregister(&online).await.unwrap();
         finish_reregister(&vote, &new, &server).await.unwrap();
-        let got = posts.lock().unwrap().clone();
+        // Offline: the counter is given and the request goes to a file.
+        let out = dir.path().join("request.json");
+        request_reregister(&ReregisterArgs {
+            server: None,
+            rpc: None,
+            counter: Some(7),
+            out: Some(out.clone()),
+            ..online
+        })
+        .await
+        .unwrap();
+        let mut got = posts.lock().unwrap().clone();
+        assert_eq!(got.len(), 2, "the offline request posts nothing");
+        got.push(serde_json::from_slice(&std::fs::read(&out).unwrap()).unwrap());
+        assert_eq!(
+            serde_json::to_value(&got[2]).unwrap()["vote"],
+            serde_json::to_value(&got[0]).unwrap()["vote"]
+        );
         match &got[0].action {
             KeyAction::RequestReregister(reg) => {
                 assert_eq!((reg.vote, &reg.falcon_pubkey), (vote, &new_pk));
@@ -513,7 +612,7 @@ mod tests {
 
         // One pending: the alarm is up, and the current key can refuse it.
         let (rpc, server, posts) = fake_cluster(vote, &cur_pk, 8, Some(new_hash)).await;
-        crate::run::check_key(&rpc, &vote, &metrics).await;
+        crate::run::check_key(&rpc, &vote, &ours, &metrics).await;
         assert_eq!(metrics.pending_reregister.load(Relaxed), 1);
         cancel_reregister(&KeyArgs {
             server,

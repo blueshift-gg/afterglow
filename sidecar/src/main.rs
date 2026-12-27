@@ -18,6 +18,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand};
 use solana_pubkey::Pubkey;
+use tokio::signal::unix::{signal, SignalKind};
 use tokio::sync::watch;
 
 use crate::config::{parse_hash, Config, SourceSpec};
@@ -69,6 +70,7 @@ enum Cmd {
     Rotate {
         #[command(flatten)]
         key: KeyCmd,
+        /// The new key file; only its `.pub` is read.
         #[arg(long)]
         new_falcon: PathBuf,
     },
@@ -95,18 +97,27 @@ enum Cmd {
         voter: PathBuf,
         #[arg(long)]
         vote: Pubkey,
+        /// The new key file; only its `.pub` is read.
         #[arg(long)]
         new_falcon: PathBuf,
+        /// Server to submit to (required unless --out is given).
+        #[arg(long, required_unless_present = "out")]
+        server: Option<String>,
+        /// JSON-RPC URL, to read the FalconKey counter (or give --counter).
+        #[arg(long, required_unless_present = "counter")]
+        rpc: Option<String>,
+        /// The FalconKey's current counter, for a host with no network.
         #[arg(long)]
-        server: String,
-        /// JSON-RPC URL, to read the FalconKey counter.
+        counter: Option<u64>,
+        /// Write the signed request here instead of posting it.
         #[arg(long)]
-        rpc: String,
+        out: Option<PathBuf>,
     },
     /// Install the requested key once the two epochs have passed.
     FinishReregister {
         #[arg(long)]
         vote: Pubkey,
+        /// The new key file; only its `.pub` is read.
         #[arg(long)]
         new_falcon: PathBuf,
         #[arg(long)]
@@ -178,7 +189,20 @@ async fn main() -> Result<()> {
             new_falcon,
             server,
             rpc,
-        } => commands::request_reregister(&voter, &vote, &new_falcon, &server, &rpc).await,
+            counter,
+            out,
+        } => {
+            commands::request_reregister(&commands::ReregisterArgs {
+                voter,
+                vote,
+                new_falcon,
+                server,
+                rpc,
+                counter,
+                out,
+            })
+            .await
+        }
         Cmd::FinishReregister {
             vote,
             new_falcon,
@@ -211,12 +235,13 @@ async fn run(cfg: Config) -> Result<()> {
         SourceSpec::Rpc(url) => Some(RpcSource::connect(url)?),
         SourceSpec::Socket(_) => None,
     };
+    let registered = falcon.prepared()?;
     let signer = Signer {
         falcon_sk: falcon.secret,
         vote,
         genesis,
     };
-    let mut mark = HighWater::load(&cfg.falcon_key)?;
+    let mut mark = HighWater::load(&cfg.falcon_key, &vote)?;
     let metrics = Arc::new(Metrics::default());
     serve_http(cfg.metrics_bind, metrics.clone()).await?;
     if let Some(rpc) = cfg.rpc.clone() {
@@ -224,9 +249,12 @@ async fn run(cfg: Config) -> Result<()> {
         tokio::spawn(async move {
             loop {
                 // A stalled connection must not end the checks for good.
-                if tokio::time::timeout(KEY_CHECK_EVERY, run::check_key(&rpc, &vote, &metrics))
-                    .await
-                    .is_err()
+                if tokio::time::timeout(
+                    KEY_CHECK_EVERY,
+                    run::check_key(&rpc, &vote, &registered, &metrics),
+                )
+                .await
+                .is_err()
                 {
                     tracing::warn!("checking the FalconKey: timed out");
                 }
@@ -242,14 +270,25 @@ async fn run(cfg: Config) -> Result<()> {
     let mut poster = Poster::new(&cfg.server, tip_rx, metrics.clone());
     tracing::info!(%vote, server = %cfg.server, source = %redacted_source(&cfg.source), "afterglow-sidecar running");
 
+    // SIGTERM is what `systemctl stop` sends.
+    let mut term = signal(SignalKind::terminate()).context("SIGTERM handler")?;
+    let stop = async {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = term.recv() => {}
+        }
+    };
     let result = match (spec, rpc_source) {
-        (_, Some(src)) => run_loop(src, &signer, &mut mark, &mut poster, &tip_tx, &metrics).await,
+        (_, Some(src)) => tokio::select! {
+            r = run_loop(src, &signer, &mut mark, &mut poster, &tip_tx, &metrics) => r,
+            _ = stop => Ok(()),
+        },
         (SourceSpec::Socket(path), None) => {
             let src = SocketSource::bind(&path)?;
             tracing::info!(path = %path.display(), "waiting for afterglow-plugin");
             tokio::select! {
                 r = run_loop(src, &signer, &mut mark, &mut poster, &tip_tx, &metrics) => r,
-                _ = tokio::signal::ctrl_c() => Ok(()),
+                _ = stop => Ok(()),
             }
         }
         (SourceSpec::Rpc(_), None) => unreachable!("connected above"),

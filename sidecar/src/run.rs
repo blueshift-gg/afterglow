@@ -36,6 +36,8 @@ pub struct Metrics {
     pub last_footer_unix_ms: AtomicU64,
     /// 1 while a BLS re-registration is pending on the vote's FalconKey.
     pub pending_reregister: AtomicU64,
+    /// 1 while the vote's FalconKey holds another key than the one loaded.
+    pub key_mismatch: AtomicU64,
 }
 
 impl Metrics {
@@ -96,6 +98,12 @@ impl Metrics {
                 "gauge",
                 "1 while a BLS re-registration of the Falcon key is pending.",
                 &self.pending_reregister,
+            ),
+            (
+                "key_mismatch",
+                "gauge",
+                "1 while the registered Falcon key is not the one this sidecar signs with.",
+                &self.key_mismatch,
             ),
         ] {
             let n = format!("afterglow_sidecar_{name}");
@@ -174,10 +182,23 @@ pub async fn run_loop<S: FooterSource>(
 
 /// Reads `vote`'s FalconKey and raises the alarm while a re-registration is
 /// pending: the BLS key asked to replace the Falcon key, and unless this
-/// validator did that itself, it has two epochs to refuse.
-pub async fn check_key(rpc: &str, vote: &solana_pubkey::Pubkey, metrics: &Metrics) {
+/// validator did that itself, it has two epochs to refuse. Also while the
+/// key registered is not `ours`: a takeover that finished, or a rotation
+/// the config was not updated for; either way nothing we sign counts.
+pub async fn check_key(
+    rpc: &str,
+    vote: &solana_pubkey::Pubkey,
+    ours: &[u8; afterglow::PREPARED_LEN],
+    metrics: &Metrics,
+) {
     match crate::commands::fetch_falcon_key(rpc, vote).await {
         Ok(k) => {
+            let mismatch = k.prepared_key != *ours;
+            metrics.key_mismatch.store(mismatch.into(), Relaxed);
+            if mismatch {
+                tracing::error!(%vote, "the registered Falcon key is not the one in falcon_key: \
+                    attestations signed here are rejected");
+            }
             let pending = k.pending_key_hash.is_some();
             metrics.pending_reregister.store(pending.into(), Relaxed);
             if pending {
@@ -317,7 +338,8 @@ mod tests {
         let n = footers.len() as u64;
         let dir = tempfile::tempdir().unwrap();
         let key = dir.path().join("falcon.key");
-        let mut mark = HighWater::load(&key).unwrap();
+        std::fs::write(&key, b"").unwrap();
+        let mut mark = HighWater::load(&key, &signer.vote).unwrap();
         let err = run_loop(
             FakeSource(footers.into()),
             &signer,
@@ -354,9 +376,12 @@ mod tests {
         assert_eq!(metrics.windows_skipped.load(Relaxed), 0);
         assert_eq!(metrics.last_footer_slot.load(Relaxed), 64 * 3 + 10);
 
+        // A second sidecar on the same key is turned away.
+        assert!(HighWater::load(&key, &signer.vote).is_err());
+        drop(mark);
         // After a restart the same chain, or another block at a slot it
         // signed, is not signed again: the mark on disk remembers.
-        let mut mark = HighWater::load(&key).unwrap();
+        let mut mark = HighWater::load(&key, &signer.vote).unwrap();
         let mut again = chain(0, 64 * 3 + 10);
         again.iter_mut().for_each(|f| f.bank_hash[31] ^= 1);
         let _ = run_loop(
@@ -384,7 +409,9 @@ mod tests {
         };
         tip_tx.send(10_000).unwrap(); // e.g. a newer footer was seen before
         let dir = tempfile::tempdir().unwrap();
-        let mut mark = HighWater::load(&dir.path().join("falcon.key")).unwrap();
+        let key = dir.path().join("falcon.key");
+        std::fs::write(&key, b"").unwrap();
+        let mut mark = HighWater::load(&key, &signer.vote).unwrap();
         let _ = run_loop(
             FakeSource(chain(0, 70).into()),
             &signer,

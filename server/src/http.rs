@@ -64,9 +64,10 @@ impl Reject {
     pub fn status(self) -> StatusCode {
         match self {
             Reject::BadEncoding | Reject::SlotMismatch => StatusCode::BAD_REQUEST,
+            // The server's RPC node may only be behind: sidecars retry 425.
+            Reject::TooNew => StatusCode::TOO_EARLY,
             Reject::WrongGenesis
             | Reject::TooOld
-            | Reject::TooNew
             | Reject::NotNewerThanLatest
             | Reject::BadSignature
             | Reject::TooManyCandidates => StatusCode::UNPROCESSABLE_ENTITY,
@@ -86,7 +87,7 @@ impl Reject {
             Reject::WrongGenesis => "message is for another cluster",
             Reject::SlotMismatch => "message slot differs from `slot`",
             Reject::TooOld => "slot is more than 640 slots behind the tip",
-            Reject::TooNew => "slot is more than 640 slots ahead of the tip",
+            Reject::TooNew => "slot is more than 64 slots ahead of the tip this server sees; retry",
             Reject::NotNewerThanLatest => "slot is not after the onchain Latest",
             Reject::NoStakeSet => "no stake set for this epoch yet; retry later",
             Reject::NotStaked => "vote account is not in the epoch's stake set",
