@@ -31,7 +31,9 @@ pub struct Config {
     /// Cluster genesis hash, base58. Fetched from `rpc` when absent.
     #[serde(default)]
     pub genesis_hash: Option<String>,
-    /// JSON-RPC URL (only needed for `genesis_hash` lookup).
+    /// JSON-RPC URL: looks up `genesis_hash` when that is unset, and watches
+    /// this vote's FalconKey for a pending re-registration. Unset, a
+    /// takeover attempt raises no alarm.
     #[serde(default)]
     pub rpc: Option<String>,
     /// Address for `/health` and `/metrics`.

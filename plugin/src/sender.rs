@@ -136,11 +136,11 @@ fn run_writer(socket: &Path, rx: &Receiver<Frame>, c: &Counters, stop: &AtomicBo
         let Some(stream) = conn.as_mut() else {
             match connect(socket) {
                 Ok(s) => {
-                    log::info!("afterglow: connected to sidecar at {}", socket.display());
+                    if !warned {
+                        log::info!("afterglow: connected to sidecar at {}", socket.display());
+                    }
                     c.connects.fetch_add(1, Ordering::Relaxed);
                     conn = Some(s);
-                    backoff = BACKOFF_MIN;
-                    warned = false;
                 }
                 Err(e) => {
                     // Warn once per outage; retries are silent.
@@ -163,14 +163,23 @@ fn run_writer(socket: &Path, rx: &Receiver<Frame>, c: &Counters, stop: &AtomicBo
             Err(RecvTimeoutError::Disconnected) => return,
         };
         match stream.write_frame(&frame) {
+            // Only a write that went through ends the outage: a sidecar
+            // that accepts and then hangs up must not be retried in a loop.
             Ok(()) => {
                 c.sent.fetch_add(1, Ordering::Relaxed);
+                backoff = BACKOFF_MIN;
+                warned = false;
             }
             Err(e) => {
-                log::warn!("afterglow: write to sidecar failed ({e}); reconnecting");
+                if !warned {
+                    log::warn!("afterglow: write to sidecar failed ({e}); reconnecting");
+                    warned = true;
+                }
                 c.failed_writes.fetch_add(1, Ordering::Relaxed);
                 unsent = Some(frame);
                 conn = None;
+                sleep_unless_stopped(backoff, stop);
+                backoff = (backoff * 2).min(BACKOFF_MAX);
             }
         }
     }
@@ -308,6 +317,24 @@ mod tests {
         let t = Instant::now();
         s.shutdown();
         assert!(t.elapsed() < Duration::from_secs(2), "shutdown hung");
+    }
+
+    /// Refuses a reconnect loop with no pause on a thread inside the
+    /// validator, when the sidecar accepts and then hangs up.
+    #[test]
+    fn backs_off_when_sidecar_hangs_up_after_accepting() {
+        let path = sock_path("hangup");
+        let l = UnixListener::bind(&path).unwrap();
+        thread::spawn(move || l.incoming().for_each(drop));
+        let s = FrameSender::spawn(path, 16).unwrap();
+        let t = Instant::now();
+        while t.elapsed() < Duration::from_millis(500) {
+            s.send(&ff(1));
+            thread::sleep(Duration::from_millis(1));
+        }
+        let connects = s.stats().connects;
+        assert!(connects <= 10, "{connects} reconnects in 500 ms");
+        s.shutdown();
     }
 
     #[test]

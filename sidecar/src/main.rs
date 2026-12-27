@@ -223,10 +223,20 @@ async fn run(cfg: Config) -> Result<()> {
         let metrics = metrics.clone();
         tokio::spawn(async move {
             loop {
-                run::check_key(&rpc, &vote, &metrics).await;
+                // A stalled connection must not end the checks for good.
+                if tokio::time::timeout(KEY_CHECK_EVERY, run::check_key(&rpc, &vote, &metrics))
+                    .await
+                    .is_err()
+                {
+                    tracing::warn!("checking the FalconKey: timed out");
+                }
                 tokio::time::sleep(KEY_CHECK_EVERY).await;
             }
         });
+    } else {
+        tracing::warn!(
+            "no `rpc` configured: a pending re-registration of the Falcon key will not be noticed"
+        );
     }
     let (tip_tx, tip_rx) = watch::channel(0u64);
     let mut poster = Poster::new(&cfg.server, tip_rx, metrics.clone());
