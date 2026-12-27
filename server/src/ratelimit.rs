@@ -15,6 +15,9 @@ struct Bucket {
 /// Idle (refilled) buckets are dropped at most this often.
 pub const PRUNE_EVERY: Duration = Duration::from_secs(60);
 
+/// Buckets kept per limiter (a few MB of addresses).
+const MAX_BUCKETS: usize = 100_000;
+
 struct Buckets<K> {
     map: HashMap<K, Bucket>,
     last_prune: Option<Instant>,
@@ -43,13 +46,20 @@ impl<K: Hash + Eq + Clone> RateLimiter<K> {
     pub fn try_take(&self, key: &K, now: Instant) -> bool {
         let mut b = self.buckets.lock().unwrap();
         let last_prune = *b.last_prune.get_or_insert(now);
-        if now.saturating_duration_since(last_prune) >= PRUNE_EVERY {
+        let idle = now.saturating_duration_since(last_prune);
+        // When full, look for room sooner, but not on every call.
+        if idle >= PRUNE_EVERY || (b.map.len() >= MAX_BUCKETS && idle >= Duration::from_secs(1)) {
             // A full bucket behaves exactly like a missing one.
             let (per_sec, burst) = (self.per_sec, self.burst);
             b.map.retain(|_, x| {
                 x.tokens + now.saturating_duration_since(x.last).as_secs_f64() * per_sec < burst
             });
             b.last_prune = Some(now);
+        }
+        // Full of buckets that are all in use: a new key has to wait, so
+        // a flood of addresses cannot grow the map without bound.
+        if b.map.len() >= MAX_BUCKETS && !b.map.contains_key(key) {
+            return false;
         }
         let bucket = b.map.entry(key.clone()).or_insert(Bucket {
             tokens: self.burst,
@@ -118,6 +128,22 @@ mod tests {
         assert!(!rl.try_take(&id, t2));
         // Other keys are independent.
         assert!(rl.try_take(&2u8, t2));
+    }
+
+    /// Refuses to grow without bound under a flood of new keys, and lets
+    /// new keys in again once buckets go idle.
+    #[test]
+    fn full_map_turns_new_keys_away() {
+        let rl = RateLimiter::new(1, 2);
+        let t0 = Instant::now();
+        for k in 0..MAX_BUCKETS as u32 {
+            assert!(rl.try_take(&k, t0));
+        }
+        assert!(!rl.try_take(&u32::MAX, t0));
+        assert!(rl.try_take(&0, t0), "a known key is still served");
+        assert_eq!(rl.len(), MAX_BUCKETS);
+        assert!(rl.try_take(&u32::MAX, t0 + Duration::from_secs(3)));
+        assert_eq!(rl.len(), 1);
     }
 
     #[test]

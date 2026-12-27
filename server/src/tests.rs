@@ -308,9 +308,8 @@ async fn stale_key_is_refetched_and_old_key_signers_dropped() {
     assert_eq!(e.accept(again_a).await, Err(Reject::BadSignature));
     {
         let g = e.state.lock();
-        let c = &g.candidates[&(TIP, r_key(&a))];
-        assert!(c.signers.is_empty());
-        assert_eq!(c.signed_stake, 0);
+        // It was the candidate's only signer, so the candidate went too.
+        assert!(!g.candidates.contains_key(&(TIP, r_key(&a))));
         assert!(!g.vote_windows.contains_key(&(v.vote, TIP / 64)));
     }
     // The validator's real post (key B) for the same message is stored.
@@ -497,10 +496,7 @@ async fn out_of_order_refetch_with_older_counter_is_ignored() {
         .state
         .apply_fetched(&v.vote, Some(key_entry(c.prepared, 1)));
     assert_eq!(changed.unwrap().prepared, c.prepared);
-    assert_eq!(
-        e.state.lock().candidates[&(TIP, r_key(&attestation(TIP, 1)))].signed_stake,
-        0
-    );
+    assert!(e.state.lock().candidates.is_empty());
 }
 
 #[tokio::test]
@@ -570,6 +566,41 @@ async fn duplicate_post_is_idempotent() {
     let g = e.state.lock();
     let c = g.candidates.values().next().unwrap();
     assert_eq!((c.signers.len(), c.signed_stake), (1, 3));
+}
+
+/// A vote that rotated its key and signs a checkpoint again is checked,
+/// not answered "Duplicate" from the cache, however fresh the cached key.
+#[tokio::test]
+async fn repost_under_a_rotated_key_replaces_the_old_signature() {
+    let mut e = Env::new(&[3, 1]);
+    e.state = State::new(StateConfig {
+        falcon_key_ttl: Duration::from_secs(3600),
+        ..test_config()
+    });
+    let v = &e.vals[0];
+    let a = attestation(TIP, 1);
+    e.accept(post_with(v, &a, &GENESIS, &v.sk)).await.unwrap();
+    let b = val();
+    e.chain
+        .with(|c| c.falcon_keys.insert(v.vote, (b.prepared, 1)));
+    let with_b = post_with(v, &a, &GENESIS, &b.sk);
+    let r = e.accept(with_b.clone()).await.unwrap();
+    assert_eq!((r.duplicate, r.signed_stake), (false, 3));
+    assert!(e.accept(with_b).await.unwrap().duplicate);
+}
+
+/// A FalconKey account is never closed: a node that says the key is gone
+/// is behind, and must not cost the vote its key and signatures.
+#[tokio::test]
+async fn absent_answer_for_a_cached_key_is_ignored() {
+    let e = Env::new(&[3, 1]);
+    let v = &e.vals[0];
+    e.accept(post(v, TIP, 1)).await.unwrap();
+    e.chain.with(|c| c.falcon_keys.remove(&v.vote));
+    let got = e.state.fetch_falcon_key(&e.chain, &v.vote).await.unwrap();
+    assert_eq!(got.map(|k| k.prepared), Some(v.prepared));
+    let g = e.state.lock();
+    assert_eq!(g.candidates.values().next().unwrap().signed_stake, 3);
 }
 
 #[tokio::test]
@@ -1574,8 +1605,10 @@ async fn registration_endpoint_rejects_unstaked_and_second_per_epoch() {
     assert!(!paid.contains_key(&(vote, Auth::Falcon)), "{paid:?}");
 }
 
+/// Refuses a vote that races its own action onchain to make the payer pay
+/// for a failing copy again and again: a failed one uses the allowance up.
 #[tokio::test]
-async fn key_action_endpoint_checks_signatures_and_releases_failed_allowance() {
+async fn key_action_endpoint_checks_signatures_and_failed_ones_use_the_allowance() {
     let e = Env::new(&[3, 1, 1, 1]);
     e.chain.with(|c| c.falcon_keys.remove(&e.vals[2].vote));
     let (r, app, vals) = paid_app(e, Some(payer()));
@@ -1623,7 +1656,8 @@ async fn key_action_endpoint_checks_signatures_and_releases_failed_allowance() {
     )
     .await;
 
-    // A transaction the program rejects does not use up the allowance.
+    // A transaction the program rejects cost the payer its fee: it uses
+    // the allowance up, or a vote could make the payer pay every second.
     let recovery = KeyActionPost {
         vote: vals[1].vote.to_string(),
         action: KeyAction::SetBlsRecovery {
@@ -1642,10 +1676,15 @@ async fn key_action_endpoint_checks_signatures_and_releases_failed_allowance() {
     )
     .await;
     app.chain.with(|c| c.fail_tags.clear());
-    let (s, body) = call(&r, paid_req(path, &recovery)).await;
-    assert_eq!(s, StatusCode::ACCEPTED, "{body}");
+    expect(
+        &r,
+        paid_req(path, &recovery),
+        StatusCode::TOO_MANY_REQUESTS,
+        "EpochLimit",
+    )
+    .await;
 
-    // Nor does one that is never confirmed: the retry goes through.
+    // One that is never confirmed does not: the retry goes through.
     let recovery = KeyActionPost {
         vote: vals[3].vote.to_string(),
         action: KeyAction::SetBlsRecovery {
@@ -1752,10 +1791,6 @@ async fn reregistration_actions_are_checked_offchain() {
         app.chain.with(|c| c.key_meta[&vote].pending),
         Some((pending_hash, 0))
     );
-    // A second request in the epoch of a pending one would bump the
-    // counter under the Falcon key's signatures: refused.
-    expect(&r, paid_req(path, &request(1)), unprocessable, "TooEarly").await;
-
     // Epoch 1: too early to finish; a cancel needs the current key's
     // signature over the pending hash and counter.
     move_to_epoch(&app, &vals, 1);

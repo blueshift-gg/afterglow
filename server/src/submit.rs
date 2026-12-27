@@ -26,7 +26,7 @@ use solana_pubkey::Pubkey;
 use solana_signature::Signature;
 
 use crate::chain::{Chain, FalconKeyInfo};
-use crate::state::{Auth, State};
+use crate::state::{Auth, Inner, State};
 use crate::tx::{send, Payer, Sent};
 use crate::verify::{bls_valid, falcon_valid, prepare_falcon};
 
@@ -173,8 +173,20 @@ async fn check_bls(
     Ok(())
 }
 
+/// Refuses `who` once it has used its allowance for `epoch`. Checked before
+/// the RPC reads and signature checks too, so a refused vote costs nothing.
+fn allowance_left(g: &Inner, who: (Pubkey, Auth), epoch: u64) -> Result<(), PaidReject> {
+    if g.paid.get(&who) == Some(&epoch) {
+        return Err(PaidReject::EpochLimit);
+    }
+    Ok(())
+}
+
 /// Sends `ixs`, using up the `(vote, authorization)` allowance `who` for
-/// `epoch` unless the transaction fails, is not confirmed or cannot be sent.
+/// `epoch` unless the transaction is not confirmed or cannot be sent. One
+/// that fails onchain cost the payer its fee, so it uses the allowance up:
+/// otherwise a vote could race its own action onchain and make the payer
+/// pay for a failing copy every second.
 async fn submit(
     state: &State,
     chain: &impl Chain,
@@ -186,9 +198,7 @@ async fn submit(
 ) -> Result<Submitted, PaidReject> {
     {
         let mut g = state.lock();
-        if g.paid.get(&who) == Some(&epoch) {
-            return Err(PaidReject::EpochLimit);
-        }
+        allowance_left(&g, who, epoch)?;
         g.paid.retain(|_, e| *e >= epoch);
         g.paid.insert(who, epoch);
     }
@@ -216,10 +226,7 @@ async fn submit(
                 confirmed: false,
             })
         }
-        Ok(Sent::Failed(_)) => {
-            release();
-            Err(PaidReject::TransactionFailed)
-        }
+        Ok(Sent::Failed(_)) => Err(PaidReject::TransactionFailed),
         Err(e) => {
             release();
             Err(unavailable(e))
@@ -237,6 +244,8 @@ pub async fn register(
     let payer = payer.ok_or(PaidReject::NoPayer)?;
     checked_falcon_pk(&reg.falcon_pubkey)?;
     let epoch = current_epoch_if_staked(state, chain, &reg.vote).await?;
+    let who = (reg.vote, Auth::Bls);
+    allowance_left(&state.lock(), who, epoch)?;
     if chain
         .falcon_key(&reg.vote)
         .await
@@ -248,7 +257,6 @@ pub async fn register(
     let msg = register_message(&ID, &reg.vote.to_bytes(), &sha256(&reg.falcon_pubkey), 0);
     check_bls(chain, &reg, &msg).await?;
     let i = ix::register(&payer.pubkey(), &reg);
-    let who = (reg.vote, Auth::Bls);
     submit(state, chain, payer, who, epoch, &[i], REGISTER_CU).await
 }
 
@@ -259,6 +267,18 @@ enum Action {
     CancelReregister([u8; FALCON_SIG_LEN]),
     FinishReregister(Vec<u8>),
     RequestReregister(Box<SignedRegistration>),
+}
+
+impl Action {
+    /// Whose allowance the action uses.
+    fn auth(&self) -> Auth {
+        match self {
+            Action::Rotate(..) | Action::SetBlsRecovery(..) | Action::CancelReregister(..) => {
+                Auth::Falcon
+            }
+            Action::FinishReregister(..) | Action::RequestReregister(..) => Auth::Bls,
+        }
+    }
 }
 
 fn parse_action(vote: &Pubkey, a: KeyAction) -> Result<Action, PaidReject> {
@@ -287,14 +307,14 @@ fn parse_action(vote: &Pubkey, a: KeyAction) -> Result<Action, PaidReject> {
 }
 
 /// Checks `action` as the program would against `key`, at `epoch`, and
-/// builds its instruction, CU limit and whose allowance it uses.
+/// builds its instruction and CU limit.
 async fn check_action(
     chain: &impl Chain,
     vote: &Pubkey,
     key: &FalconKeyInfo,
     epoch: u64,
     action: Action,
-) -> Result<(Instruction, u32, Auth), PaidReject> {
+) -> Result<(Instruction, u32), PaidReject> {
     let v = vote.to_bytes();
     let falcon = |msg: &[u8], sig: &[u8; FALCON_SIG_LEN]| {
         if falcon_valid(&key.prepared, msg, sig) {
@@ -307,20 +327,16 @@ async fn check_action(
     Ok(match action {
         Action::Rotate(pk, sig) => {
             falcon(&rotate_message(&ID, &v, &sha256(&pk), key.counter), &sig)?;
-            (ix::rotate(vote, &pk, &sig), ROTATE_CU, Auth::Falcon)
+            (ix::rotate(vote, &pk, &sig), ROTATE_CU)
         }
         Action::SetBlsRecovery(enabled, sig) => {
             falcon(&recovery_message(&ID, &v, enabled, key.counter), &sig)?;
-            (
-                ix::set_bls_recovery(vote, enabled, &sig),
-                LIGHT_CU,
-                Auth::Falcon,
-            )
+            (ix::set_bls_recovery(vote, enabled, &sig), LIGHT_CU)
         }
         Action::CancelReregister(sig) => {
             let (hash, _) = pending?;
             falcon(&cancel_message(&ID, &v, &hash, key.counter), &sig)?;
-            (ix::cancel_reregister(vote, &sig), LIGHT_CU, Auth::Falcon)
+            (ix::cancel_reregister(vote, &sig), LIGHT_CU)
         }
         Action::FinishReregister(pk) => {
             let (hash, requested) = pending?;
@@ -330,7 +346,7 @@ async fn check_action(
             if sha256(&pk) != hash {
                 return Err(PaidReject::PendingMismatch);
             }
-            (ix::finish_reregister(vote, &pk), LIGHT_CU, Auth::Bls)
+            (ix::finish_reregister(vote, &pk), LIGHT_CU)
         }
         Action::RequestReregister(reg) => {
             if !key.bls_recovery {
@@ -342,7 +358,7 @@ async fn check_action(
             }
             let msg = reregister_message(&ID, &v, &sha256(&reg.falcon_pubkey), key.counter);
             check_bls(chain, &reg, &msg).await?;
-            (ix::request_reregister(&reg), REGISTER_CU, Auth::Bls)
+            (ix::request_reregister(&reg), REGISTER_CU)
         }
     })
 }
@@ -359,13 +375,15 @@ pub async fn key_action(
     let vote = Pubkey::from_str(&post.vote).map_err(|_| PaidReject::BadEncoding)?;
     let action = parse_action(&vote, post.action)?;
     let epoch = current_epoch_if_staked(state, chain, &vote).await?;
+    let who = (vote, action.auth());
+    allowance_left(&state.lock(), who, epoch)?;
     let key = chain
         .falcon_key_info(&vote)
         .await
         .map_err(unavailable)?
         .ok_or(PaidReject::NotRegistered)?;
-    let (i, cu, auth) = check_action(chain, &vote, &key, epoch, action).await?;
-    submit(state, chain, payer, (vote, auth), epoch, &[i], cu).await
+    let (i, cu) = check_action(chain, &vote, &key, epoch, action).await?;
+    submit(state, chain, payer, who, epoch, &[i], cu).await
 }
 
 #[cfg(test)]

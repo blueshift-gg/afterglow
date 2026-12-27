@@ -63,22 +63,32 @@ pub async fn tick(state: &State, chain: &impl Chain, payer: Option<&Payer>) -> R
     let me = payer.pubkey();
     let mut closed = 0;
     for (addr, qslot) in due {
-        let ours = match chain.quorum_account(&addr).await? {
-            Some(data) => Quorum::parse(&ID, &data)
-                .is_ok_and(|q| q.opener() == &me.to_bytes() && q.slot() == qslot),
-            None => false,
+        // An RPC failure on one quorum must not keep the rest open.
+        let account = match chain.quorum_account(&addr).await {
+            Ok(a) => a,
+            Err(e) => {
+                tracing::warn!(quorum = %addr, "rpc: {e:#}");
+                continue;
+            }
         };
+        let ours = account.is_some_and(|data| {
+            Quorum::parse(&ID, &data)
+                .is_ok_and(|q| q.opener() == &me.to_bytes() && q.slot() == qslot)
+        });
         if !ours {
             // Already closed (or never landed): nothing to reclaim.
             state.lock().opened.remove(&addr);
             continue;
         }
-        match send(state, chain, payer, &[ix::close(&addr, &me)], LIGHT_CU).await? {
-            Sent::Ok(_) => {
+        match send(state, chain, payer, &[ix::close(&addr, &me)], LIGHT_CU).await {
+            Ok(Sent::Ok(_)) => {
                 state.lock().opened.remove(&addr);
                 closed += 1;
             }
-            Sent::Failed(_) | Sent::Unconfirmed(_) => {
+            other => {
+                if let Err(e) = other {
+                    tracing::warn!(quorum = %addr, "close: {e:#}");
+                }
                 let mut g = state.lock();
                 if let Some(o) = g.opened.get_mut(&addr) {
                     let mut f = o.failures;

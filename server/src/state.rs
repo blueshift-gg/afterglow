@@ -156,7 +156,8 @@ pub struct StateConfig {
     /// How long an absent stake set is remembered before asking again.
     pub missing_stake_set_ttl: Duration,
     /// A cached FalconKey older than this is refetched before use (rate
-    /// permitting), so a rotation takes effect within it.
+    /// permitting). A rotation does not wait for it: a signature the cached
+    /// key rejects makes the server refetch at once.
     pub falcon_key_ttl: Duration,
     /// After a failed TTL refetch, the cached key is used this long before
     /// trying again.
@@ -186,7 +187,9 @@ impl Default for StateConfig {
         Self {
             tip_ttl: Duration::from_millis(400),
             missing_stake_set_ttl: Duration::from_secs(2),
-            falcon_key_ttl: Duration::from_secs(5),
+            // Sidecars post every 64 slots (about 26 s): a shorter TTL is
+            // one `getAccountInfo` for every post.
+            falcon_key_ttl: Duration::from_secs(600),
             refetch_backoff: Duration::from_secs(5),
             vote_fetch_rate: (1, 5),
             refetch_rate: (100, 200),
@@ -214,6 +217,8 @@ pub struct State {
     pub paid_limiter: RateLimiter<()>,
     /// Held by the finalization in flight (there is at most one).
     pub finalizing: tokio::sync::Mutex<()>,
+    /// Held by the tip or stake-set fetch in flight.
+    fetching: tokio::sync::Mutex<()>,
     pub metrics: Metrics,
     /// Test hook run just before an accepted post is stored.
     #[cfg(test)]
@@ -234,6 +239,7 @@ impl State {
             paid_ip_limiter: RateLimiter::new(cfg.paid_ip_rate.0, cfg.paid_ip_rate.1),
             paid_limiter: RateLimiter::new(cfg.paid_rate.0, cfg.paid_rate.1),
             finalizing: tokio::sync::Mutex::new(()),
+            fetching: tokio::sync::Mutex::new(()),
             cfg,
             metrics: Metrics::default(),
             #[cfg(test)]
@@ -264,10 +270,20 @@ impl State {
     /// Current slot and `Latest`, refetched when older than `tip_ttl`. A
     /// slot advance purges expired candidates.
     pub async fn tip(&self, chain: &impl Chain) -> Result<Tip> {
-        if let Some(t) = self.lock().tip {
-            if t.at.elapsed() < self.cfg.tip_ttl {
-                return Ok(t);
-            }
+        let fresh = |t: &Tip| t.at.elapsed() < self.cfg.tip_ttl;
+        let cached = self.lock().tip;
+        if let Some(t) = cached.filter(fresh) {
+            return Ok(t);
+        }
+        // One fetch at a time: the rest use the tip they have, or wait for
+        // the first one, so a burst of posts costs one pair of RPC calls.
+        let _one = match (self.fetching.try_lock(), cached) {
+            (Ok(g), _) => g,
+            (Err(_), Some(t)) => return Ok(t),
+            (Err(_), None) => self.fetching.lock().await,
+        };
+        if let Some(t) = self.lock().tip.filter(fresh) {
+            return Ok(t);
         }
         let slot = chain.slot().await?;
         let latest = chain.latest().await?;
@@ -295,16 +311,22 @@ impl State {
         chain: &impl Chain,
         epoch: u64,
     ) -> Result<Option<Arc<OwnedStakeSet>>> {
-        {
+        // `Some(answer)` while the cache can answer.
+        let cached = || {
             let g = self.lock();
             if let Some(s) = g.stake_sets.get(&epoch) {
-                return Ok(Some(s.clone()));
+                return Some(Some(s.clone()));
             }
-            if let Some(at) = g.missing_stake_sets.get(&epoch) {
-                if at.elapsed() < self.cfg.missing_stake_set_ttl {
-                    return Ok(None);
-                }
-            }
+            let looked = g.missing_stake_sets.get(&epoch)?;
+            (looked.elapsed() < self.cfg.missing_stake_set_ttl).then_some(None)
+        };
+        if let Some(answer) = cached() {
+            return Ok(answer);
+        }
+        // One fetch at a time; whoever waited finds the answer cached.
+        let _one = self.fetching.lock().await;
+        if let Some(answer) = cached() {
+            return Ok(answer);
         }
         let fetched = chain.stake_set(epoch).await?.map(Arc::new);
         let mut g = self.lock();
@@ -353,8 +375,9 @@ impl State {
     }
 
     /// Records a fetched FalconKey and returns the effective cached one. A
-    /// key with a lower counter than the cached one is a stale answer
-    /// (counters only go up) and is ignored; a higher counter or the same
+    /// key with a lower counter than the cached one, or none at all, is a
+    /// stale answer (counters only go up, keys are never closed) and is
+    /// ignored; a higher counter or the same
     /// counter with other bytes is a change: it gets a new generation and
     /// drops the signatures stored under the old one.
     pub fn apply_fetched(&self, vote: &Pubkey, fetched: Option<KeyEntry>) -> Option<KeyEntry> {
@@ -370,13 +393,14 @@ impl State {
             }
         }
         let fetched = match (old, fetched) {
-            (_, None) => {
-                if old.is_some() {
-                    g.falcon_keys.remove(vote);
-                    g.drop_signers(vote, None);
-                }
-                return None;
+            // A FalconKey account is never closed, so "absent" for a key we
+            // hold is a lagging node's answer, like a lower counter.
+            (Some(_), None) => {
+                let k = g.falcon_keys.get_mut(vote).expect("cached");
+                k.refresh_at = Instant::now() + self.cfg.falcon_key_ttl;
+                return Some(*k);
             }
+            (None, None) => return None,
             (Some(o), Some(n)) if o.same_key(&n) => KeyEntry {
                 generation: o.generation,
                 ..n
@@ -391,7 +415,7 @@ impl State {
         };
         g.falcon_keys.insert(*vote, fetched);
         if old.is_some_and(|o| o.generation != fetched.generation) {
-            g.drop_signers(vote, Some(fetched.generation));
+            g.drop_signers(vote, fetched.generation);
         }
         Some(fetched)
     }
@@ -496,14 +520,18 @@ impl Inner {
         }
     }
 
-    /// Removes `vote`'s stored signatures not made under key `generation`
-    /// (all of them if `None`), with their stake and window allowance.
-    fn drop_signers(&mut self, vote: &Pubkey, generation: Option<u64>) {
+    /// Removes `vote`'s stored signatures not made under key `generation`,
+    /// with their stake and window allowance. Finalized candidates keep
+    /// theirs (the chain has them); a pending one left with no signer goes.
+    fn drop_signers(&mut self, vote: &Pubkey, generation: u64) {
         for (key, c) in self.candidates.iter_mut() {
+            if c.status == CheckpointState::Finalized {
+                continue;
+            }
             let before = c.signers.len();
             let mut removed = 0u64;
             c.signers.retain(|_, s| {
-                let stale = s.vote == *vote && Some(s.generation) != generation;
+                let stale = s.vote == *vote && s.generation != generation;
                 if stale {
                     removed += s.stake;
                 }
@@ -519,6 +547,8 @@ impl Inner {
             }
         }
         self.vote_windows.retain(|_, ks| !ks.is_empty());
+        self.candidates
+            .retain(|_, c| c.status != CheckpointState::Pending || !c.signers.is_empty());
     }
 }
 

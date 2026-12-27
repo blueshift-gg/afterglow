@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use anyhow::{bail, Result};
 use clap::Parser;
+use tokio::signal::unix::{signal, SignalKind};
 
 use afterglow_server::chain::{Chain, RpcChain};
 use afterglow_server::config::{parse_hash, read_keypair, Config};
@@ -72,10 +73,6 @@ async fn main() -> Result<()> {
         if let Err(e) = finalizer::ensure_latest(&app.state, &app.chain, payer).await {
             tracing::error!("init_latest: {e:#}");
         }
-        match purger::recover_opened(&app.state, &app.chain, payer).await {
-            Ok(n) => tracing::info!(quorums = n, "found quorums opened by the payer"),
-            Err(e) => tracing::warn!("recovering opened quorums: {e:#}"),
-        }
         let a = app.clone();
         tokio::spawn(async move {
             let payer = a.payer.as_ref().expect("payer");
@@ -87,7 +84,18 @@ async fn main() -> Result<()> {
     }
     let a = app.clone();
     tokio::spawn(async move {
+        // Quorums opened before a restart, asked for until the RPC answers.
+        let mut recovered = a.payer.is_none();
         loop {
+            if let (false, Some(payer)) = (recovered, &a.payer) {
+                match purger::recover_opened(&a.state, &a.chain, payer).await {
+                    Ok(n) => {
+                        tracing::info!(quorums = n, "found quorums opened by the payer");
+                        recovered = true;
+                    }
+                    Err(e) => tracing::warn!("recovering opened quorums: {e:#}"),
+                }
+            }
             if let Err(e) = purger::tick(&a.state, &a.chain, a.payer.as_ref()).await {
                 tracing::warn!("purger: {e:#}");
             }
@@ -102,7 +110,12 @@ async fn main() -> Result<()> {
         router(app).into_make_service_with_connect_info::<SocketAddr>(),
     )
     .with_graceful_shutdown(async {
-        let _ = tokio::signal::ctrl_c().await;
+        // SIGTERM is what `systemctl stop` sends.
+        let mut term = signal(SignalKind::terminate()).expect("SIGTERM handler");
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = term.recv() => {}
+        }
     })
     .await?;
     Ok(())

@@ -145,7 +145,8 @@ async fn check_and_store(
     if slot.saturating_add(MAX_AGE) < tip.slot {
         return Err(Reject::TooOld);
     }
-    if slot > tip.slot.saturating_add(MAX_AGE) {
+    // A checkpoint is a finalized slot: ahead of our tip only by RPC lag.
+    if slot > tip.slot.saturating_add(WINDOW) {
         return Err(Reject::TooNew);
     }
     if tip.latest.is_some_and(|l| slot <= l.slot) {
@@ -181,7 +182,7 @@ async fn check_and_store(
     // Cheap checks before verifying: a repeat, or one candidate too many.
     let key: CandidateKey = (slot, Sha256::digest(message).into());
     let window = slot / WINDOW;
-    if let Some(done) = state.lock().admit(&key, rank, vote, window) {
+    if let Some(done) = state.lock().admit(&key, rank, vote, window, Some(&sig)) {
         return done;
     }
 
@@ -210,7 +211,7 @@ async fn check_and_store(
     if g.cached_generation(&vote) != Some(key_used.generation) {
         return Err(Reject::KeyChanged);
     }
-    if let Some(done) = g.admit(&key, rank, vote, window) {
+    if let Some(done) = g.admit(&key, rank, vote, window, None) {
         return done;
     }
     let ks = g.vote_windows.entry((vote, window)).or_default();
@@ -288,19 +289,24 @@ impl Inner {
     /// `vote` (at `rank`) already signed `key` under its current key (a
     /// duplicate; one under an older key will be replaced), or it already
     /// has `MAX_CANDIDATES_PER_VOTE_WINDOW` other candidates in `window`.
+    ///
+    /// `unverified` is the posted signature while it has not been checked:
+    /// then only the very bytes stored are a duplicate. Other bytes may be
+    /// from a key rotated to since, which the cache learns of when they
+    /// fail to verify, so they must not be answered "duplicate" unchecked.
     fn admit(
         &self,
         key: &CandidateKey,
         rank: u16,
         vote: Pubkey,
         window: u64,
+        unverified: Option<&[u8; FALCON_SIG_LEN]>,
     ) -> Option<Result<Accepted, Reject>> {
         if let Some(c) = self.candidates.get(key) {
             let current = self.cached_generation(&vote);
-            if c.signers
-                .get(&rank)
-                .is_some_and(|s| Some(s.generation) == current)
-            {
+            if c.signers.get(&rank).is_some_and(|s| {
+                Some(s.generation) == current && unverified.is_none_or(|u| s.signature == *u)
+            }) {
                 return Some(Ok(Accepted {
                     duplicate: true,
                     signed_stake: c.signed_stake,

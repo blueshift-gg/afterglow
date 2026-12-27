@@ -83,6 +83,7 @@ pub async fn send(
     let sig = chain.send_v1(tx.clone()).await?;
     let start = Instant::now();
     let mut last_send = start;
+    let mut expired = false;
     loop {
         match chain.confirm(&sig).await {
             Ok(TxStatus::Ok) => return Ok(Sent::Ok(sig)),
@@ -94,16 +95,21 @@ pub async fn send(
             Ok(TxStatus::Pending) => {}
             Err(e) => tracing::warn!("rpc: {e:#}"),
         }
-        let expired = match chain.block_height().await {
+        // Give up one status check after the blockhash expired, so a
+        // transaction in the last valid block is still seen.
+        if expired || start.elapsed() >= payer.confirm_timeout {
+            tracing::warn!(%sig, expired, "transaction not confirmed");
+            return Ok(Sent::Unconfirmed(sig));
+        }
+        expired = match chain.block_height().await {
             Ok(h) => h > last_valid,
             Err(e) => {
                 tracing::warn!("rpc: {e:#}");
                 false
             }
         };
-        if expired || start.elapsed() >= payer.confirm_timeout {
-            tracing::warn!(%sig, expired, "transaction not confirmed");
-            return Ok(Sent::Unconfirmed(sig));
+        if expired {
+            continue;
         }
         tokio::time::sleep(payer.confirm_poll).await;
         if last_send.elapsed() >= payer.resend_every {

@@ -113,7 +113,7 @@ pub trait Chain: Send + Sync + 'static {
         vote: &Pubkey,
     ) -> impl Future<Output = Result<Option<FalconKeyInfo>>> + Send;
     /// The compressed BLS key of vote account `vote`; `None` if it is not a
-    /// V4 vote account with a BLS key.
+    /// vote account with a BLS key.
     fn vote_bls_key(&self, vote: &Pubkey) -> impl Future<Output = Result<Option<[u8; 48]>>> + Send;
     /// The program's `Latest` account; `None` before `init_latest`.
     fn latest(&self) -> impl Future<Output = Result<Option<LatestInfo>>> + Send;
@@ -353,14 +353,19 @@ impl Chain for RpcChain {
             .call("getSignatureStatuses", json!([[sig.to_string()]]))
             .await?;
         Ok(match r.value.first() {
-            Some(Some(st)) if !st["err"].is_null() => TxStatus::Failed,
+            // Only a confirmed status counts, failed or not: a processed one
+            // may be on a fork that is dropped.
             Some(Some(st))
                 if matches!(
                     st["confirmationStatus"].as_str(),
                     Some("confirmed" | "finalized")
                 ) =>
             {
-                TxStatus::Ok
+                if st["err"].is_null() {
+                    TxStatus::Ok
+                } else {
+                    TxStatus::Failed
+                }
             }
             _ => TxStatus::Pending,
         })
@@ -497,6 +502,8 @@ mod tests {
                                     b'3' => json!({"err": {"InstructionError": [0, "Custom"]},
                                         "confirmationStatus": "confirmed"}),
                                     b'4' => json!({"err": null, "confirmationStatus": "processed"}),
+                                    b'6' => json!({"err": {"InstructionError": [0, "Custom"]},
+                                        "confirmationStatus": "processed"}),
                                     _ => Value::Null,
                                 })
                                 .collect();
@@ -631,6 +638,8 @@ mod tests {
             (b'3', TxStatus::Failed),
             (b'4', TxStatus::Pending),
             (b'5', TxStatus::Pending),
+            // Failed on a fork that may be dropped: not failed yet.
+            (b'6', TxStatus::Pending),
         ] {
             assert_eq!(c.confirm(&sig_starting(ch)).await.unwrap(), want);
         }
