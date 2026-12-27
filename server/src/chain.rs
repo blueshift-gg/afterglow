@@ -81,6 +81,21 @@ pub struct FalconKeyInfo {
 /// The vote program.
 pub const VOTE_PROGRAM: Pubkey =
     Pubkey::from_str_const("Vote111111111111111111111111111111111111111");
+/// `Latest` from its account. One created before it carried the message
+/// reads as missing, so the server sends the `init_latest` that grows it,
+/// as it does for one that was never created.
+fn parse_latest(owner: &[u8; 32], data: &[u8]) -> Result<Option<LatestInfo>> {
+    if owner == &afterglow::ID && data.len() == afterglow::L_MESSAGE {
+        return Ok(None);
+    }
+    let l = Latest::parse(owner, data).map_err(|e| anyhow!("bad Latest: {e:?}"))?;
+    Ok(Some(LatestInfo {
+        slot: l.slot(),
+        quorum: Pubkey::new_from_array(*l.quorum()),
+        message_hash: *l.message_hash(),
+    }))
+}
+
 /// What `getSignatureStatuses` says about a sent transaction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TxStatus {
@@ -318,12 +333,7 @@ impl Chain for RpcChain {
         else {
             return Ok(None);
         };
-        let l = Latest::parse(&owner, &data).map_err(|e| anyhow!("bad Latest: {e:?}"))?;
-        Ok(Some(LatestInfo {
-            slot: l.slot(),
-            quorum: Pubkey::new_from_array(*l.quorum()),
-            message_hash: *l.message_hash(),
-        }))
+        parse_latest(&owner, &data)
     }
 
     async fn genesis(&self) -> Result<[u8; 32]> {
@@ -603,6 +613,10 @@ mod tests {
         );
         let l = c.latest().await.unwrap().unwrap();
         assert_eq!((l.slot, l.message_hash), (99, [4; 32]));
+        // A Latest from before the message was added: missing, not an error.
+        let old = vec![0u8; afterglow::L_MESSAGE];
+        assert_eq!(parse_latest(&afterglow::ID, &old).unwrap(), None);
+        assert!(parse_latest(&afterglow::ID, &old[..40]).is_err());
         assert_eq!(
             c.stake_set(5).await.unwrap().unwrap().table,
             Pubkey::new_from_array(STAKES_CURRENT)
