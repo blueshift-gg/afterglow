@@ -85,7 +85,7 @@ pq-quorum work, already built, reviewed and run on devnet; it is renamed.
 ```
 program/                 afterglow-program (was pq-quorum-program)
 crates/afterglow/        reader crate: ids, layouts, messages, StakeSet (was pq-quorum)
-crates/afterglow-bls/    onchain-verifiable RFC 9380 hash-to-G2 (was pq-quorum-bls)
+(solana-bls)            onchain BLS verification, now its own repo: github.com/blueshift-gg/solana-bls
 crates/afterglow-client/ instruction builders, registration payloads, planner, TXv1 (was pq-quorum-client)
 crates/afterglow-core/   shared offchain types: the 126-byte Attestation message, wire API
                          types (attestation/registration JSON), checkpoint rule

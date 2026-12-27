@@ -17,22 +17,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "afterglow-bls"
-version = "0.1.0"
-dependencies = [
- "bls12_381",
- "num-bigint",
- "rand 0.8.8",
- "sha2 0.10.9",
- "sha2 0.9.9",
-]
-
-[[package]]
 name = "afterglow-client"
 version = "0.1.0"
 dependencies = [
  "afterglow",
- "afterglow-bls",
  "base64 0.22.1",
  "bs58",
  "hex",
@@ -41,6 +29,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "solana-bls",
  "solana-bls-signatures",
  "solana-falcon512",
  "solana-hash",
@@ -108,7 +97,6 @@ name = "afterglow-program"
 version = "0.1.0"
 dependencies = [
  "afterglow",
- "afterglow-bls",
  "mollusk-svm",
  "pinocchio",
  "pinocchio-system",
@@ -117,8 +105,8 @@ dependencies = [
  "sha2 0.10.9",
  "solana-account",
  "solana-address 2.10.0",
+ "solana-bls",
  "solana-bls-signatures",
- "solana-define-syscall 5.4.0",
  "solana-falcon512",
  "solana-instruction 4.0.0",
  "solana-keypair",
@@ -134,7 +122,6 @@ name = "afterglow-server"
 version = "0.1.0"
 dependencies = [
  "afterglow",
- "afterglow-bls",
  "afterglow-client",
  "afterglow-core",
  "anyhow",
@@ -150,6 +137,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "solana-bls",
  "solana-bls-signatures",
  "solana-epoch-schedule",
  "solana-falcon512",
@@ -681,20 +669,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "43e7eabd7bc4da18c621ff9b7b3c6709f373bc4894616cdc37a72d4cf98b5e88"
 dependencies = [
  "hybrid-array",
-]
-
-[[package]]
-name = "bls12_381"
-version = "0.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d7bc6d6292be3a19e6379786dac800f551e5865a5bb51ebbe3064ab80433f403"
-dependencies = [
- "digest 0.9.0",
- "ff 0.13.1",
- "group 0.13.0",
- "pairing",
- "rand_core 0.6.4",
- "subtle",
 ]
 
 [[package]]
@@ -3440,6 +3414,15 @@ dependencies = [
  "blake3",
  "solana-define-syscall 4.0.1",
  "solana-hash",
+]
+
+[[package]]
+name = "solana-bls"
+version = "0.1.0"
+source = "git+https://github.com/blueshift-gg/solana-bls?rev=40aa31adde8348837a9dbc68f73057689b0cf919#40aa31adde8348837a9dbc68f73057689b0cf919"
+dependencies = [
+ "sha2 0.10.9",
+ "solana-define-syscall 5.4.0",
 ]
 
 [[package]]

@@ -140,7 +140,7 @@ pub fn register_auth(
     counter: u64,
 ) -> ([u8; 96], [u8; 576]) {
     let msg = afterglow::register_message(program, &vote.to_bytes(), &sha256(falcon_pk), counter);
-    let hints = afterglow_bls::compute::compute_hints(&msg, afterglow::BLS_DST).to_bytes();
+    let hints = solana_bls::compute::compute_hints(&msg, afterglow::BLS_DST).to_bytes();
     (bls_sign(bls, &msg), hints)
 }
 

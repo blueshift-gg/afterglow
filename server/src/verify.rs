@@ -44,7 +44,7 @@ pub fn bls_valid(
     sig: &[u8; BLS_SIG_LEN],
     hints: &[u8; HINTS_LEN],
 ) -> bool {
-    if afterglow_bls::compute::compute_hints(msg, BLS_DST).to_bytes() != *hints {
+    if solana_bls::compute::compute_hints(msg, BLS_DST).to_bytes() != *hints {
         return false;
     }
     VoteBlsKey(PubkeyCompressed(*pk))
