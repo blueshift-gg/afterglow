@@ -1,8 +1,11 @@
 [workspace]
 resolver = "2"
-members = ["loadgen", "crates/afterglow-bls", "crates/afterglow", "crates/afterglow-client", "crates/afterglow-core", "plugin", "program", "server", "sidecar"]
+members = ["loadgen", "crates/afterglow", "crates/afterglow-client", "crates/afterglow-core", "plugin", "program", "server", "sidecar"]
 
 [workspace.package]
 edition = "2021"
 version = "0.1.0"
 license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+solana-bls = { git = "https://github.com/blueshift-gg/solana-bls", rev = "40aa31adde8348837a9dbc68f73057689b0cf919" }

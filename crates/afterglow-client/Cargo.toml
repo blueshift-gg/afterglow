@@ -9,7 +9,7 @@ publish = false
 [dependencies]
 hex = "0.4"
 afterglow = { path = "../afterglow" }
-afterglow-bls = { path = "../afterglow-bls", features = ["std"] }
+solana-bls = { workspace = true, features = ["std"] }
 pqcrypto-falcon = "0.4"
 pqcrypto-traits = "0.3"
 serde = { version = "1", features = ["derive"] }

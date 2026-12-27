@@ -83,7 +83,7 @@ fn bls_authorize(
     msg: &[u8],
 ) -> SignedRegistration {
     let sig = SignatureCompressed::from(bls_keypair(voter).sign(msg)).0;
-    let hints = afterglow_bls::compute::compute_hints(msg, BLS_DST).to_bytes();
+    let hints = solana_bls::compute::compute_hints(msg, BLS_DST).to_bytes();
     SignedRegistration {
         vote,
         falcon_pubkey: falcon_pubkey.to_vec(),

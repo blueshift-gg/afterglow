@@ -147,7 +147,7 @@ impl Env {
             &hash,
             self.counter(),
         );
-        let hints = afterglow_bls::compute::compute_hints(&msg, afterglow::BLS_DST).to_bytes();
+        let hints = solana_bls::compute::compute_hints(&msg, afterglow::BLS_DST).to_bytes();
         let mut d = vec![afterglow::REQUEST_REREGISTER];
         d.extend_from_slice(&hash);
         d.extend_from_slice(&bls_sign(bls, &msg));

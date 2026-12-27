@@ -69,7 +69,7 @@ fn register_payload_verifies() {
     sig.verify(&bls.public, &msg).unwrap();
     assert_eq!(
         r.hints,
-        afterglow_bls::compute::compute_hints(&msg, afterglow::BLS_DST).to_bytes()
+        solana_bls::compute::compute_hints(&msg, afterglow::BLS_DST).to_bytes()
     );
 }
 

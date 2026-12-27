@@ -48,5 +48,5 @@ pub fn bls_valid(
     VoteBlsKey(PubkeyCompressed(*pk))
         .verify_signature(&SignatureCompressed(*sig), msg)
         .is_ok()
-        && afterglow_bls::compute::compute_hints(msg, BLS_DST).to_bytes() == *hints
+        && solana_bls::compute::compute_hints(msg, BLS_DST).to_bytes() == *hints
 }

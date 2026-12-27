@@ -21,11 +21,11 @@ use solana_pubkey::Pubkey;
 use tokio::signal::unix::{signal, SignalKind};
 use tokio::sync::watch;
 
-use crate::config::{parse_hash, Config, SourceSpec};
+use crate::config::{parse_hash, Config};
 use crate::poster::Poster;
 use crate::run::{run_loop, serve_http, Metrics};
 use crate::signer::{FalconKeypair, HighWater, Signer};
-use crate::source::{RpcSource, SocketSource};
+use crate::source::SocketSource;
 
 const DEFAULT_CONFIG: &str = "/etc/afterglow/sidecar.toml";
 /// How often `run` looks at its own FalconKey (when `rpc` is set).
@@ -211,14 +211,6 @@ async fn main() -> Result<()> {
     }
 }
 
-/// `source` for logs: RPC URLs reduced to scheme and host.
-fn redacted_source(source: &str) -> String {
-    match source.split_once(':') {
-        Some(("rpc", url)) => format!("rpc:{}", commands::redact_url(url)),
-        _ => source.to_string(),
-    }
-}
-
 async fn run(cfg: Config) -> Result<()> {
     let vote = cfg.vote_pubkey()?;
     let falcon = FalconKeypair::load(&cfg.falcon_key)?;
@@ -229,19 +221,17 @@ async fn run(cfg: Config) -> Result<()> {
             .context("fetching genesis hash")?,
         (None, None) => unreachable!("checked by Config::load"),
     };
-    // Fail on an unusable source before starting anything else.
-    let spec = cfg.source_spec()?;
-    let rpc_source = match &spec {
-        SourceSpec::Rpc(url) => Some(RpcSource::connect(url)?),
-        SourceSpec::Socket(_) => None,
-    };
     let registered = falcon.prepared()?;
+    // Before the socket: binding replaces a socket file, and the key lock
+    // this takes is what turns a second sidecar away.
+    let mut mark = HighWater::load(&cfg.falcon_key, &vote)?;
+    // Fail on an unusable socket before starting anything else.
+    let src = SocketSource::bind(&cfg.socket)?;
     let signer = Signer {
         falcon_sk: falcon.secret,
         vote,
         genesis,
     };
-    let mut mark = HighWater::load(&cfg.falcon_key, &vote)?;
     let metrics = Arc::new(Metrics::default());
     serve_http(cfg.metrics_bind, metrics.clone()).await?;
     if let Some(rpc) = cfg.rpc.clone() {
@@ -268,30 +258,15 @@ async fn run(cfg: Config) -> Result<()> {
     }
     let (tip_tx, tip_rx) = watch::channel(0u64);
     let mut poster = Poster::new(&cfg.server, tip_rx, metrics.clone());
-    tracing::info!(%vote, server = %cfg.server, source = %redacted_source(&cfg.source), "afterglow-sidecar running");
+    tracing::info!(%vote, server = %cfg.server, "afterglow-sidecar running");
 
+    tracing::info!(path = %cfg.socket.display(), "waiting for afterglow-plugin");
     // SIGTERM is what `systemctl stop` sends.
     let mut term = signal(SignalKind::terminate()).context("SIGTERM handler")?;
-    let stop = async {
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {}
-            _ = term.recv() => {}
-        }
-    };
-    let result = match (spec, rpc_source) {
-        (_, Some(src)) => tokio::select! {
-            r = run_loop(src, &signer, &mut mark, &mut poster, &tip_tx, &metrics) => r,
-            _ = stop => Ok(()),
-        },
-        (SourceSpec::Socket(path), None) => {
-            let src = SocketSource::bind(&path)?;
-            tracing::info!(path = %path.display(), "waiting for afterglow-plugin");
-            tokio::select! {
-                r = run_loop(src, &signer, &mut mark, &mut poster, &tip_tx, &metrics) => r,
-                _ = stop => Ok(()),
-            }
-        }
-        (SourceSpec::Rpc(_), None) => unreachable!("connected above"),
+    let result = tokio::select! {
+        r = run_loop(src, &signer, &mut mark, &mut poster, &tip_tx, &metrics) => r,
+        _ = tokio::signal::ctrl_c() => Ok(()),
+        _ = term.recv() => Ok(()),
     };
     tracing::info!("shutting down");
     result
