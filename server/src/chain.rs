@@ -81,24 +81,6 @@ pub struct FalconKeyInfo {
 /// The vote program.
 pub const VOTE_PROGRAM: Pubkey =
     Pubkey::from_str_const("Vote111111111111111111111111111111111111111");
-/// `VoteStateVersions::V4` discriminant, and where its BLS key option sits
-/// (solana-vote-interface 10.0.0), as the program reads it.
-const VOTE_STATE_V4: u32 = 3;
-const VOTE_BLS_TAG: usize = 144;
-const VOTE_BLS_KEY: usize = 145;
-
-/// The compressed BLS key in vote account data, if it is a V4 vote state
-/// with one.
-pub fn parse_vote_bls_key(data: &[u8]) -> Option<[u8; 48]> {
-    if data.len() < VOTE_BLS_KEY + 48
-        || data[..4] != VOTE_STATE_V4.to_le_bytes()
-        || data[VOTE_BLS_TAG] != 1
-    {
-        return None;
-    }
-    data[VOTE_BLS_KEY..VOTE_BLS_KEY + 48].try_into().ok()
-}
-
 /// What `getSignatureStatuses` says about a sent transaction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TxStatus {
@@ -322,7 +304,9 @@ impl Chain for RpcChain {
 
     async fn vote_bls_key(&self, vote: &Pubkey) -> Result<Option<[u8; 48]>> {
         Ok(match self.account(vote).await? {
-            Some((owner, data)) if owner == VOTE_PROGRAM.to_bytes() => parse_vote_bls_key(&data),
+            Some((owner, data)) if owner == VOTE_PROGRAM.to_bytes() => {
+                afterglow::vote_bls_key(&data).flatten()
+            }
             _ => None,
         })
     }
@@ -630,9 +614,9 @@ mod tests {
         v4[..4].copy_from_slice(&3u32.to_le_bytes());
         v4[144] = 1;
         v4[145..193].fill(5);
-        assert_eq!(parse_vote_bls_key(&v4), Some([5; 48]));
+        assert_eq!(afterglow::vote_bls_key(&v4), Some(Some([5; 48])));
         v4[144] = 0;
-        assert_eq!(parse_vote_bls_key(&v4), None);
+        assert_eq!(afterglow::vote_bls_key(&v4), Some(None));
         assert_eq!(c.vote_bls_key(&vote).await.unwrap(), None);
         assert_eq!(c.balance(&vote).await.unwrap(), 777);
         // The mock keys statuses by the signature's first base58 character.

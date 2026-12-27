@@ -441,7 +441,7 @@ impl FakeState {
                     }
                     _ => {
                         let (hash, epoch) = meta.pending.ok_or("NoPending")?;
-                        if epoch_now < epoch + REREGISTER_DELAY_EPOCHS {
+                        if !reregister_ready(epoch, epoch_now) {
                             return Err("TooEarly");
                         }
                         if sha256(d) != hash {
@@ -472,6 +472,9 @@ impl FakeState {
                 let meta = w.key_meta.get(&vote).copied().unwrap_or_default();
                 if !meta.bls_recovery {
                     return Err("RecoveryDisabled");
+                }
+                if meta.pending.is_some_and(|(_, e)| e == epoch_now) {
+                    return Err("TooEarly");
                 }
                 let hash: [u8; 32] = d[..32].try_into().unwrap();
                 let bls = self.bls_keys.get(&vote).ok_or("NoBlsKey")?;

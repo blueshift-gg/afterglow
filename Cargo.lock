@@ -128,6 +128,7 @@ dependencies = [
  "solana-pubkey 4.4.0",
  "solana-signer",
  "solana-svm",
+ "solana-vote-interface",
 ]
 
 [[package]]

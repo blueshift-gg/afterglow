@@ -212,7 +212,7 @@ impl PaidReject {
             PaidReject::RecoveryDisabled => "BLS recovery is disabled for this vote",
             PaidReject::NoPending => "no re-registration is pending",
             PaidReject::PendingMismatch => "key differs from the pending re-registration",
-            PaidReject::TooEarly => "the re-registration delay has not passed",
+            PaidReject::TooEarly => "too early: a re-registration finishes after two full epochs, and a pending one is replaced from the next epoch",
             PaidReject::TransactionFailed => "the program rejected the transaction",
             PaidReject::RateLimited => "rate limited; retry later",
             PaidReject::EpochLimit => {

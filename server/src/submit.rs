@@ -14,8 +14,8 @@ use std::str::FromStr;
 use std::time::Instant;
 
 use afterglow::{
-    cancel_message, recovery_message, register_message, reregister_message, rotate_message,
-    FALCON_PK_LEN, FALCON_SIG_LEN, ID, REREGISTER_DELAY_EPOCHS,
+    cancel_message, recovery_message, register_message, reregister_message, reregister_ready,
+    rotate_message, FALCON_PK_LEN, FALCON_SIG_LEN, ID,
 };
 use afterglow_client::ix;
 use afterglow_client::registration::SignedRegistration;
@@ -324,7 +324,7 @@ async fn check_action(
         }
         Action::FinishReregister(pk) => {
             let (hash, requested) = pending?;
-            if epoch < requested.saturating_add(REREGISTER_DELAY_EPOCHS) {
+            if !reregister_ready(requested, epoch) {
                 return Err(PaidReject::TooEarly);
             }
             if sha256(&pk) != hash {
@@ -335,6 +335,10 @@ async fn check_action(
         Action::RequestReregister(reg) => {
             if !key.bls_recovery {
                 return Err(PaidReject::RecoveryDisabled);
+            }
+            // The program takes one request per epoch while it is pending.
+            if key.pending.is_some_and(|(_, requested)| requested == epoch) {
+                return Err(PaidReject::TooEarly);
             }
             let msg = reregister_message(&ID, &v, &sha256(&reg.falcon_pubkey), key.counter);
             check_bls(chain, &reg, &msg).await?;

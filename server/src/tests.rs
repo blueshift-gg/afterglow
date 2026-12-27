@@ -1752,6 +1752,9 @@ async fn reregistration_actions_are_checked_offchain() {
         app.chain.with(|c| c.key_meta[&vote].pending),
         Some((pending_hash, 0))
     );
+    // A second request in the epoch of a pending one would bump the
+    // counter under the Falcon key's signatures: refused.
+    expect(&r, paid_req(path, &request(1)), unprocessable, "TooEarly").await;
 
     // Epoch 1: too early to finish; a cancel needs the current key's
     // signature over the pending hash and counter.
@@ -1778,8 +1781,16 @@ async fn reregistration_actions_are_checked_offchain() {
     )
     .await;
 
-    // Epoch 2: only the pending key finishes.
+    // Epoch 3, two full epochs later: only the pending key finishes.
     move_to_epoch(&app, &vals, 2);
+    expect(
+        &r,
+        paid_req(path, &finish(&new_pk)),
+        unprocessable,
+        "TooEarly",
+    )
+    .await;
+    move_to_epoch(&app, &vals, 3);
     let (other_pk, _) = falcon_pubkey();
     expect(
         &r,

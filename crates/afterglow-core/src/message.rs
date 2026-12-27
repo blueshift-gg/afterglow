@@ -1,11 +1,10 @@
 //! The 126-byte attestation message a validator signs with its Falcon key.
 
+use afterglow::{
+    MESSAGE_BANK_HASH as BANK_HASH_AT, MESSAGE_BLOCK_ID as BLOCK_ID_AT,
+    MESSAGE_GENESIS as GENESIS_AT, MESSAGE_SLOT as SLOT_AT,
+};
 pub use afterglow::{MESSAGE_HEADER, MESSAGE_LEN};
-
-const GENESIS_AT: usize = MESSAGE_HEADER.len();
-const SLOT_AT: usize = 54;
-const BLOCK_ID_AT: usize = 62;
-const BANK_HASH_AT: usize = 94;
 
 /// A validator's claim about a slot's block id and bank hash.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

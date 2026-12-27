@@ -158,6 +158,14 @@ const latest = accountNode({
     structFieldTypeNode({ name: 'quorum', type: publicKeyTypeNode() }),
     structFieldTypeNode({ name: 'messageHash', type: fixedBytes(32), docs: ['sha256 of the quorum message.'] }),
     structFieldTypeNode({ name: 'bump', type: u8 }),
+    structFieldTypeNode({
+      name: 'message',
+      type: fixedBytes(126),
+      docs: [
+        'The finalized checkpoint message: "afterglow-attestation" || version 1 || genesisHash[32] || slot u64 LE ||',
+        'blockId[32] || bankHash[32]. All zero before the first quorum. Compare genesisHash with your cluster.',
+      ],
+    }),
   ]),
 });
 
@@ -205,7 +213,8 @@ const instructions = [
   ]),
   ix('requestReregister', 2, [
     "Start a delayed re-registration, authorized by the vote account's current BLS key (fails while blsRecovery is 0).",
-    'Signs "pq-quorum-reregister-v1" || program || vote || newKeyHash || counter. Finishable two epochs later.',
+    'Signs "pq-quorum-reregister-v1" || program || vote || newKeyHash || counter. Bumps the counter.',
+    'Fails with tooEarly while a request made in the current epoch is pending. Finishable after two full epochs.',
   ], [
     instructionAccountNode({ name: 'falconKey', isSigner: false, isWritable: true, defaultValue: falconKeyFromVote }),
     voteAcc(),
@@ -219,7 +228,8 @@ const instructions = [
     '"pq-quorum-cancel-v1" || program || vote || pendingKeyHash || counter.',
   ], [falconKeyAcc()], [bytesArg('signature', FALCON_SIG_LEN)]),
   ix('finishReregister', 4, [
-    'Permissionless once current epoch >= pendingEpoch + 2: installs the key whose sha256 is pendingKeyHash.',
+    'Permissionless once current epoch > pendingEpoch + 2: installs the key whose sha256 is pendingKeyHash',
+    'and bumps the counter.',
   ], [falconKeyAcc()], [bytesArg('newFalconPubkey', FALCON_PK_LEN)]),
   ix('setBlsRecovery', 5, [
     'Enable or disable BLS re-registration. Signed by the current Falcon key over',
@@ -228,6 +238,7 @@ const instructions = [
   ix('open', 6, [
     'Open a quorum for a checkpoint message against the epoch-stakes program\'s current or previous account,',
     'whichever holds the epoch of the message slot.',
+    'The message must be 126 bytes and start with "afterglow-attestation" || version 1.',
     'The quorum PDA is ["quorum", slot LE, sha256(message)].',
   ], [
     payer('Pays rent and receives it back on close.'),
@@ -269,7 +280,7 @@ const instructions = [
     instructionAccountNode({ name: 'opener', isSigner: false, isWritable: true }),
     instructionAccountNode({ name: 'latest', isSigner: false, isWritable: false, defaultValue: latestDefault }),
   ], []),
-  ix('initLatest', 9, ['Create the Latest account. Permissionless, once.'], [
+  ix('initLatest', 9, ['Create the Latest account, or grow one created before it carried the message. Permissionless.'], [
     payer(),
     instructionAccountNode({ name: 'latest', isSigner: false, isWritable: true, defaultValue: latestDefault }),
     sys,

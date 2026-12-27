@@ -60,11 +60,12 @@ pub const fn quorum_len(table_len: usize) -> usize {
 }
 
 // Latest layout.
-pub const LATEST_LEN: usize = 81;
+pub const LATEST_LEN: usize = 207;
 pub const L_SLOT: usize = 8;
 pub const L_QUORUM: usize = 16;
 pub const L_MESSAGE_HASH: usize = 48;
 pub const L_BUMP: usize = 80;
+pub const L_MESSAGE: usize = 81;
 
 // Instruction tags.
 pub const REGISTER: u8 = 0;
@@ -81,13 +82,26 @@ pub const INIT_LATEST: u8 = 9;
 pub const MESSAGE_LEN: usize = 126;
 /// Every attestation message starts with this: the domain tag and version 1.
 pub const MESSAGE_HEADER: [u8; 22] = *b"afterglow-attestation\x01";
+// Where the fields after the header sit in the message.
+pub const MESSAGE_GENESIS: usize = MESSAGE_HEADER.len();
+pub const MESSAGE_SLOT: usize = 54;
+pub const MESSAGE_BLOCK_ID: usize = 62;
+pub const MESSAGE_BANK_HASH: usize = 94;
 pub const FALCON_PK_LEN: usize = 897;
 pub const FALCON_SIG_LEN: usize = 666;
 pub const BLS_SIG_LEN: usize = 96;
 pub const HINTS_LEN: usize = 576;
 pub const MAX_VERIFY: usize = 5;
 pub const THRESHOLD_BPS: u64 = 6000;
+/// Full epochs between a re-registration request and the earliest finish:
+/// a request in epoch `E` can finish from epoch `E + 3`.
 pub const REREGISTER_DELAY_EPOCHS: u64 = 2;
+
+/// Whether a re-registration requested in epoch `requested` may finish in
+/// epoch `now`.
+pub fn reregister_ready(requested: u64, now: u64) -> bool {
+    now > requested.saturating_add(REREGISTER_DELAY_EPOCHS)
+}
 pub const BLS_DST: &[u8] = b"BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_";
 
 fn key_message<const N: usize>(
@@ -345,6 +359,45 @@ impl<'a> Latest<'a> {
 
     pub fn message_hash(&self) -> &'a [u8; 32] {
         arr32(self.0, L_MESSAGE_HASH)
+    }
+
+    /// The finalized checkpoint's 126-byte message; all zero before the
+    /// first quorum. Everything a consumer needs is in this one account,
+    /// so it never has to read a quorum account that may be closed.
+    pub fn message(&self) -> &'a [u8; MESSAGE_LEN] {
+        self.0[L_MESSAGE..L_MESSAGE + MESSAGE_LEN]
+            .try_into()
+            .unwrap()
+    }
+
+    /// The cluster the checkpoint is from. The program does not know its
+    /// cluster, so a consumer must compare this with the genesis hash it
+    /// expects.
+    pub fn genesis_hash(&self) -> &'a [u8; 32] {
+        arr32(self.0, L_MESSAGE + MESSAGE_GENESIS)
+    }
+
+    pub fn block_id(&self) -> &'a [u8; 32] {
+        arr32(self.0, L_MESSAGE + MESSAGE_BLOCK_ID)
+    }
+
+    pub fn bank_hash(&self) -> &'a [u8; 32] {
+        arr32(self.0, L_MESSAGE + MESSAGE_BANK_HASH)
+    }
+}
+
+/// The compressed BLS key in vote account data: `None` if the data is not a
+/// vote state that can hold one, `Some(None)` if it holds none.
+///
+/// Offsets from solana-vote-interface 10.0.0: `VoteStateV4` (discriminant 3)
+/// has an `Option<[u8; 48]>` with its tag at 144; `VoteStateV5` (SIMD-0701,
+/// discriminant 4) has the key itself at 152, all zero when unset.
+pub fn vote_bls_key(data: &[u8]) -> Option<Option<[u8; 48]>> {
+    let key = |at: usize| -> Option<[u8; 48]> { data.get(at..at + 48)?.try_into().ok() };
+    match u32::from_le_bytes(data.get(..4)?.try_into().ok()?) {
+        3 => key(145).map(|k| (data[144] == 1).then_some(k)),
+        4 => key(152).map(|k| (k != [0; 48]).then_some(k)),
+        _ => None,
     }
 }
 
