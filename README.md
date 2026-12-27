@@ -27,7 +27,7 @@ Nothing is trusted. Every write is checked against onchain state:
 
 1. **Key binding.** A validator's Falcon-512 key is stored in a PDA
    `["falcon", vote]`. First registration is authorized by a BLS signature from
-   the BLS key stored in the vote account itself (SIMD-0387, Vote State v4),
+   the BLS key stored in the vote account itself (SIMD-0387, Vote State v4, or v5 of SIMD-0701),
    verified with the BLS12-381 syscalls (SIMD-0388) against RFC 9380
    hash-to-G2. The validator needs nothing beyond the Alpenglow BLS key it
    already has; anyone can submit the transaction.
@@ -148,9 +148,11 @@ It pairs each rooted (finalized) bank with its block footer and writes one
 socket: `slot ‖ parent_slot ‖ bank_hash ‖ has_cert ‖ cert_slot ‖
 cert_block_id`. Callbacks never block the validator: events go onto bounded
 queues and are dropped (and counted) when full. While the sidecar is away,
-up to `max_queue` frames wait and are delivered oldest first when it
-reconnects, starting with the frame whose write failed: a sidecar restart
-loses none.
+the newest `max_queue` frames wait (a full queue drops its oldest) and are
+delivered in order when it reconnects, starting with the frame whose write
+failed: a sidecar restart loses none, and after a long outage the sidecar
+gets live checkpoints, not expired ones. A failed write backs off before
+the next connection.
 
 **Build it for your validator's Agave release.** A geyser plugin is a Rust
 `cdylib` loaded into the validator process and called through a
@@ -207,10 +209,12 @@ socket paths are limited to about 104 bytes (macOS) or 108 (Linux).
 It reads finalized footers, picks each 64-slot window's checkpoint with
 `afterglow_core::CheckpointTracker`, signs the 126-byte attestation with its
 Falcon-512 key once, and POSTs it to `<server>/v1/attestations`. Before
-signing it writes the slot to `<falcon_key>.slot` (fsynced) and never signs
-that slot, or an older one, again: a restart, or a validator that comes back
-on another fork, cannot make it sign two blocks for one slot. Keep that file
-with the key; if it cannot be written the sidecar stops. A 2xx or 409
+signing it writes the slot to `<vote>.slot` beside the key file (fsynced) and
+never signs that slot, or an older one, again: a restart, a rotated key, or
+a validator that comes back on another fork, cannot make it sign two blocks
+for one slot. Keep that file with the key; the directory must be writable,
+or the sidecar does not start. The key file is locked while the sidecar
+runs, so a second sidecar on the same key is refused. A 2xx or 409
 (already stored) counts as accepted. Transport errors, 5xx, 408, 425 and 429
 are retried with backoff until the checkpoint is 640 slots old. Any other 4xx
 is a permanent rejection: it is logged at error level and not retried.
@@ -242,7 +246,8 @@ BLS-authorized transaction (`register`, `request_reregister`, and the
 `finish_reregister` that completes one) and one Falcon-signed key action
 (429 `EpochLimit`), so registering and then disabling BLS recovery in the
 same epoch works, and nothing the BLS key signs can use up the Falcon key's
-allowance.
+allowance. A transaction the program rejects uses the allowance up (the
+payer paid for it); one that was never confirmed does not.
 
 Key commands, all signed by the current Falcon key and submitted through the
 server (they read the `FalconKey` counter over `--rpc` and refuse to sign if
@@ -256,18 +261,31 @@ afterglow-sidecar cancel-reregister    --falcon falcon.key --vote <VOTE> --serve
 ```
 
 A lost Falcon key (only while BLS recovery is enabled) is replaced with the
-voter's BLS key, in two steps two epochs apart:
+voter's BLS key, in two steps two full epochs apart (a request in epoch `E`
+finishes from `E + 3`):
 
 ```sh
 afterglow-sidecar request-reregister --voter voter.json --vote <VOTE> --new-falcon new.key --server <URL> --rpc <RPC>
 afterglow-sidecar finish-reregister  --vote <VOTE> --new-falcon new.key --server <URL>
 ```
 
+`--new-falcon` reads only `new.key.pub`, so the new secret key need not be
+on the host that holds the voter key. For a voter key kept offline, give
+`--counter <n> --out request.json` in place of `--rpc` and `--server`, and
+POST the file to `/v1/key-actions`. While a request is pending the program
+takes no second one in the same epoch: every request bumps the counter the
+Falcon key signs over, and this keeps a stolen BLS key from outrunning
+`disable-bls-recovery`. When the server answers `"confirmed": false` the
+command says so; check the signature before acting on it.
+
 With `rpc` set in its config, `run` reads its own `FalconKey` once a minute
 and, while a re-registration is pending, logs an error and sets
 `afterglow_sidecar_pending_reregister` to 1. Alert on it: unless you
 requested it, someone holds your BLS key, and `disable-bls-recovery` refuses
-them for good.
+them for good. It also sets `afterglow_sidecar_key_mismatch` to 1 while the
+registered key is not the one the sidecar loaded (a takeover that finished,
+or a rotation `falcon_key` was not updated for). Without `rpc` neither
+check runs, and the sidecar warns at startup.
 
 **BLS recovery advice.** Registration starts with BLS recovery enabled, so a
 lost Falcon key can be replaced through the vote account's BLS key (with the
@@ -304,7 +322,7 @@ today; whether to add RPC or Geyser-stream sources is pending a decision.
 
 Metrics (`afterglow_sidecar_*`): `footers_seen`, `windows_signed`, `posts_ok`,
 `posts_failed` (each failed attempt), `posts_rejected`, `posts_expired`,
-`windows_skipped`, `last_footer_slot`, `pending_reregister`. `/health` returns 503 if no footer
+`windows_skipped`, `last_footer_slot`, `pending_reregister`, `key_mismatch`. `/health` returns 503 if no footer
 arrived in 30 s.
 
 ## Server guide
@@ -312,14 +330,16 @@ arrived in 30 s.
 `afterglow-server` collects the sidecars' attestations, checks each against
 the signer's registered Falcon key and the epoch's stake set, keeps
 candidates for 640 slots and, with a payer configured, finalizes them
-onchain: `open`, then every `verify` batch of up to five signatures at once,
-highest stake first, for the newest candidate holding 60% of stake. It
+onchain: `open`, then the `verify` batches of up to five signatures, eight
+transactions at a time, highest stake first, for the newest candidate
+holding 60% of stake. It
 closes the quorums it opened once `Latest` is 640 slots past them (rent back
 to the payer; until then a superseded quorum stays readable), and
 submits registrations and key actions for validators after checking
 everything the program would check. State is in memory: a restart loses
-pending candidates (sidecars keep retrying), and quorums the payer opened are
-found again onchain.
+pending candidates (a sidecar stops retrying an attestation once it got a
+202, so those windows are lost), and quorums the payer opened are found
+again onchain.
 
 ```sh
 cargo build --release -p afterglow-server
@@ -357,7 +377,7 @@ Endpoints (errors are `{"code": "<Code>", "message": "..."}`):
 
 | Endpoint | Answers |
 |---|---|
-| `POST /v1/attestations` `{vote, slot, message, signature}` (hex) | 202 `{signed_stake, total_stake}` stored; 409 already stored; 400 malformed or slot mismatch; 422 wrong cluster, more than 640 slots from the tip, not newer than `Latest`, bad signature, or a third candidate in one window; 404 vote not in the epoch's stake set or not registered; 503 no stake set for the epoch yet, RPC down or key changed mid-check (retry); 429 rate limited |
+| `POST /v1/attestations` `{vote, slot, message, signature}` (hex) | 202 `{signed_stake, total_stake}` stored; 409 already stored; 400 malformed or slot mismatch; 422 wrong cluster, more than 640 slots behind the tip, not newer than `Latest`, bad signature, or a third candidate in one window; 425 more than 64 slots ahead of the tip the server sees (retry); 404 vote not in the epoch's stake set or not registered; 503 no stake set for the epoch yet, RPC down or key changed mid-check (retry); 429 rate limited |
 | `POST /v1/registrations` (`SignedRegistration`, from `register --out`) | 202 `{signature, confirmed}`; 400 malformed; 404 not in the current stake set; 409 already registered; 422 the program would reject it (bad signature or hints, bad key, no BLS key) or did; 429 rate limited or already one with this authorization this epoch; 503 RPC down, no stake set, or no payer |
 | `POST /v1/key-actions` `{vote, action}` (rotate, set/clear BLS recovery, request/cancel/finish re-registration) | as registrations; 404 also for an unregistered vote; 422 also for recovery disabled, nothing pending, wrong pending key, or too early |
 | `GET /v1/latest` | 200 `{slot, quorum, message_hash}` (the onchain `Latest`; slot 0 before the first quorum); 404 `Latest` not initialized; 503 RPC down |
@@ -408,7 +428,7 @@ For the sidecar and API; there is no standalone CLI.
 `open` accepts only a 126-byte message that starts with the Afterglow v1
 header (`afterglow-attestation` and version 1), so a quorum, and `Latest`,
 is always over an attestation. The program cannot see the genesis hash:
-consumers must check it themselves.
+consumers must compare `Latest::genesis_hash()` with their cluster's.
 
 ## Reading a quorum from another program
 
@@ -420,9 +440,12 @@ use afterglow::Latest;
 
 let latest = Latest::parse(latest_account.owner(), &latest_data)?;
 // Check latest_account.key() is the PDA ["latest"] under afterglow::ID.
-let quorum_key = latest.quorum();
+// Everything about the checkpoint is in Latest itself: no second account
+// to read, and none that can be closed under you.
+assert_eq!(latest.genesis_hash(), &MY_CLUSTER_GENESIS);
 let slot = latest.slot();
-let hash = latest.message_hash();
+let (block_id, bank_hash) = (latest.block_id(), latest.bank_hash());
+let quorum_key = latest.quorum();
 
 let q = afterglow::Quorum::parse(quorum_account.owner(), &quorum_data)?;
 assert!(q.is_final());
