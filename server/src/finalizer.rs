@@ -1,7 +1,8 @@
 //! Finalizer: once a candidate newer than `Latest` holds 60% of its epoch's
 //! stake, submits the onchain quorum with the fewest signers (highest stake
-//! first): `open` if the quorum account is missing, then `verify` batches of
-//! up to five.
+//! first): `open` if the quorum account is missing, then every `verify`
+//! batch of up to five at once (the program skips ranks already set, so
+//! their order does not matter).
 //!
 //! One finalization runs at a time, always for the newest eligible
 //! candidate; older ones are abandoned once a newer one finalizes. A failed
@@ -11,7 +12,8 @@
 //! without them (without the whole batch, for this run, if none can be
 //! blamed). Attempts that fail without blame back off exponentially and the
 //! candidate is given up after `finalize_max_failures` of them. `Latest` is
-//! re-read before each batch: a candidate it has reached is abandoned.
+//! re-read before each round of batches: a candidate it has reached is
+//! abandoned.
 
 use std::collections::HashSet;
 use std::sync::atomic::Ordering::Relaxed;
@@ -20,9 +22,10 @@ use std::time::Instant;
 use afterglow::{Quorum, FALCON_SIG_LEN, ID, MAX_VERIFY, MESSAGE_LEN, THRESHOLD_BPS};
 use afterglow_client::ix;
 use afterglow_client::quorum::signature_valid;
-use afterglow_client::tx::{LIGHT_CU, VERIFY_CU};
+use afterglow_client::tx::{verify_cu, LIGHT_CU};
 use afterglow_core::api::CheckpointState;
 use anyhow::{anyhow, bail, Result};
+use futures_util::future::join_all;
 use solana_pubkey::Pubkey;
 
 use crate::chain::{Chain, OwnedStakeSet};
@@ -250,7 +253,7 @@ async fn finalize(
     }
     // Fresh, for the account that holds the epoch now (`current` may have
     // rotated into `previous`).
-    let Some(set) = chain.stake_set(epoch).await? else {
+    let Some(mut set) = chain.stake_set(epoch).await? else {
         return Ok(Outcome::Retry);
     };
     let done = |signers, verify_txs| {
@@ -279,15 +282,14 @@ async fn finalize(
         }
         None => {
             let open = ix::open(&payer.pubkey(), &set.table, message);
+            // Recorded before sending: however the send ends, it may land,
+            // and the purger closes what did (and forgets what did not).
+            state.lock().opened.insert(quorum, Opened::new(slot));
             match send(state, chain, payer, &[open], LIGHT_CU).await? {
-                Sent::Ok(_) => {
-                    state.lock().opened.insert(quorum, Opened::new(slot));
-                }
-                Sent::Unconfirmed(_) => {
-                    // It may land: let the purger close it.
-                    state.lock().opened.insert(quorum, Opened::new(slot));
-                    return Ok(Outcome::Retry);
-                }
+                Sent::Ok(_) => {}
+                Sent::Unconfirmed(_) => return Ok(Outcome::Retry),
+                // Someone else may have opened it first: then it is there.
+                Sent::Failed(_) if chain.quorum_account(&quorum).await?.is_some() => {}
                 Sent::Failed(_) => return Ok(Outcome::Failed),
             }
         }
@@ -317,20 +319,54 @@ async fn finalize(
         if superseded(chain, slot, &quorum).await? {
             return Ok(Outcome::Superseded);
         }
-        let batch = &todo[..todo.len().min(MAX_VERIFY)];
-        let verify = ix::verify(&quorum, &set.table, batch);
-        match send(state, chain, payer, &[verify], VERIFY_CU).await? {
-            Sent::Ok(_) => {
-                onchain.extend(batch.iter().map(|b| b.0));
-                verify_txs += 1;
-            }
-            Sent::Failed(_) => {
-                if drop_offenders(state, chain, &key, message, batch).await == 0 {
-                    excluded.extend(batch.iter().map(|b| b.0));
-                    unblamed = true;
+        let table = set.table;
+        let sends = todo
+            .chunks(MAX_VERIFY)
+            .take(VERIFY_IN_FLIGHT)
+            .map(|batch| async move {
+                let verify = ix::verify(&quorum, &table, batch);
+                let cu = verify_cu(batch.len());
+                (batch, send(state, chain, payer, &[verify], cu).await)
+            });
+        let mut pending = false;
+        let mut failed = Vec::new();
+        for (batch, sent) in join_all(sends).await {
+            match sent {
+                Ok(Sent::Ok(_)) => {
+                    onchain.extend(batch.iter().map(|b| b.0));
+                    verify_txs += 1;
+                }
+                Ok(Sent::Failed(_)) => failed.push(batch),
+                Ok(Sent::Unconfirmed(_)) => pending = true,
+                Err(e) => {
+                    tracing::warn!(slot, "verify: {e:#}");
+                    pending = true;
                 }
             }
-            Sent::Unconfirmed(_) => return Ok(Outcome::Retry),
+        }
+        if !failed.is_empty() {
+            // Before blaming signers: the quorum may be gone (superseded
+            // and closed), or the epoch's stake set may have moved from
+            // `current` to `previous` under the batches in flight.
+            if superseded(chain, slot, &quorum).await? {
+                return Ok(Outcome::Superseded);
+            }
+            let Some(fresh) = chain.stake_set(epoch).await? else {
+                return Ok(Outcome::Retry);
+            };
+            if fresh.table != set.table {
+                set = fresh;
+                continue;
+            }
+        }
+        for batch in failed {
+            if drop_offenders(state, chain, &key, message, batch).await == 0 {
+                excluded.extend(batch.iter().map(|b| b.0));
+                unblamed = true;
+            }
+        }
+        if pending {
+            return Ok(Outcome::Retry);
         }
     }
 
@@ -345,6 +381,11 @@ async fn finalize(
         fallback(unblamed)
     })
 }
+
+/// Verify transactions sent at once. Each write-locks the quorum and
+/// `Latest`, and a block takes 12M CU per writable account: ten of five
+/// signatures. More than fit would only wait and be resent.
+const VERIFY_IN_FLIGHT: usize = 8;
 
 fn parse_quorum(data: &[u8]) -> Result<Quorum<'_>> {
     Quorum::parse(&ID, data).map_err(|e| anyhow!("bad quorum account: {e:?}"))

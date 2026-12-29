@@ -9,7 +9,7 @@ use std::time::Instant;
 use afterglow::{FALCON_SIG_LEN, MESSAGE_LEN};
 use afterglow_client::quorum::signature_valid;
 use afterglow_core::api::{AttestationPost, CheckpointState};
-use afterglow_core::{Attestation, ATTESTATION_DOMAIN, ATTESTATION_VERSION, WINDOW};
+use afterglow_core::{Attestation, MESSAGE_HEADER, WINDOW};
 use sha2::{Digest, Sha256};
 use solana_pubkey::Pubkey;
 
@@ -130,9 +130,7 @@ async fn check_and_store(
     let vote = Pubkey::from_str(&post.vote).map_err(|_| Reject::BadEncoding)?;
     let message: [u8; MESSAGE_LEN] = decode_hex(&post.message)?;
     let sig: [u8; FALCON_SIG_LEN] = decode_hex(&post.signature)?;
-    if &message[..ATTESTATION_DOMAIN.len()] != ATTESTATION_DOMAIN
-        || message[ATTESTATION_DOMAIN.len()] != ATTESTATION_VERSION
-    {
+    if message[..MESSAGE_HEADER.len()] != MESSAGE_HEADER {
         return Err(Reject::BadEncoding);
     }
     let genesis = chain.genesis().await.map_err(unavailable)?;
@@ -147,7 +145,8 @@ async fn check_and_store(
     if slot.saturating_add(MAX_AGE) < tip.slot {
         return Err(Reject::TooOld);
     }
-    if slot > tip.slot.saturating_add(MAX_AGE) {
+    // A checkpoint is a finalized slot: ahead of our tip only by RPC lag.
+    if slot > tip.slot.saturating_add(WINDOW) {
         return Err(Reject::TooNew);
     }
     if tip.latest.is_some_and(|l| slot <= l.slot) {
@@ -183,7 +182,7 @@ async fn check_and_store(
     // Cheap checks before verifying: a repeat, or one candidate too many.
     let key: CandidateKey = (slot, Sha256::digest(message).into());
     let window = slot / WINDOW;
-    if let Some(done) = state.lock().admit(&key, rank, vote, window) {
+    if let Some(done) = state.lock().admit(&key, rank, vote, window, Some(&sig)) {
         return done;
     }
 
@@ -212,11 +211,15 @@ async fn check_and_store(
     if g.cached_generation(&vote) != Some(key_used.generation) {
         return Err(Reject::KeyChanged);
     }
-    if let Some(done) = g.admit(&key, rank, vote, window) {
+    if let Some(done) = g.admit(&key, rank, vote, window, None) {
         return done;
     }
     let ks = g.vote_windows.entry((vote, window)).or_default();
     if !ks.contains(&key) {
+        if ks.iter().any(|k| k.0 == slot) {
+            state.metrics.equivocations.fetch_add(1, Relaxed);
+            tracing::error!(%vote, slot, "equivocation: two messages signed for one slot");
+        }
         ks.push(key);
     }
     let c = g.candidates.entry(key).or_insert_with(|| Candidate {
@@ -286,19 +289,24 @@ impl Inner {
     /// `vote` (at `rank`) already signed `key` under its current key (a
     /// duplicate; one under an older key will be replaced), or it already
     /// has `MAX_CANDIDATES_PER_VOTE_WINDOW` other candidates in `window`.
+    ///
+    /// `unverified` is the posted signature while it has not been checked:
+    /// then only the very bytes stored are a duplicate. Other bytes may be
+    /// from a key rotated to since, which the cache learns of when they
+    /// fail to verify, so they must not be answered "duplicate" unchecked.
     fn admit(
         &self,
         key: &CandidateKey,
         rank: u16,
         vote: Pubkey,
         window: u64,
+        unverified: Option<&[u8; FALCON_SIG_LEN]>,
     ) -> Option<Result<Accepted, Reject>> {
         if let Some(c) = self.candidates.get(key) {
             let current = self.cached_generation(&vote);
-            if c.signers
-                .get(&rank)
-                .is_some_and(|s| Some(s.generation) == current)
-            {
+            if c.signers.get(&rank).is_some_and(|s| {
+                Some(s.generation) == current && unverified.is_none_or(|u| s.signature == *u)
+            }) {
                 return Some(Ok(Accepted {
                     duplicate: true,
                     signed_stake: c.signed_stake,

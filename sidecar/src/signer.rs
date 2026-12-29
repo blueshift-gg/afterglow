@@ -20,11 +20,91 @@ pub struct FalconKeypair {
     pub public: Vec<u8>,
 }
 
+/// The public key beside secret key file `path`, without reading the
+/// secret: all a command needs to name a new key.
+pub fn load_public(path: &Path) -> Result<Vec<u8>> {
+    let pp = public_path(path);
+    let public = std::fs::read(&pp).with_context(|| format!("reading {}", pp.display()))?;
+    prepared_key(&public).with_context(|| format!("{}", pp.display()))?;
+    Ok(public)
+}
+
 /// Path of the public key belonging to secret key file `path`.
 pub fn public_path(path: &Path) -> PathBuf {
     let mut p = path.as_os_str().to_owned();
     p.push(".pub");
     PathBuf::from(p)
+}
+
+/// The newest slot this vote account has signed, kept on disk at
+/// `<vote>.slot` beside the key file so a restart (or a validator that came
+/// back on another fork) can never sign that slot again, or an older one.
+/// It is per vote, not per key: a rotated key must not sign them either.
+pub struct HighWater {
+    path: PathBuf,
+    slot: Option<u64>,
+    /// Locks the key file while the sidecar runs: a second sidecar on the
+    /// same key would sign the same slots.
+    _key: std::fs::File,
+}
+
+impl HighWater {
+    pub fn load(key: &Path, vote: &solana_pubkey::Pubkey) -> Result<Self> {
+        let locked =
+            std::fs::File::open(key).with_context(|| format!("opening {}", key.display()))?;
+        if locked.try_lock().is_err() {
+            bail!("{} is in use by another afterglow-sidecar", key.display());
+        }
+        let path = key.with_file_name(format!("{vote}.slot"));
+        // Fail now, not at the first checkpoint, if the directory is
+        // read-only.
+        let probe = path.with_extension("slot.tmp");
+        std::fs::File::create(&probe)
+            .and_then(|_| std::fs::remove_file(&probe))
+            .with_context(|| {
+                format!(
+                    "{}: the sidecar records each slot it signs beside the key, so that directory must be writable",
+                    probe.display()
+                )
+            })?;
+        let slot = match std::fs::read_to_string(&path) {
+            Ok(s) => Some(
+                s.trim()
+                    .parse()
+                    .with_context(|| format!("{}: not a slot", path.display()))?,
+            ),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+        };
+        Ok(HighWater {
+            path,
+            slot,
+            _key: locked,
+        })
+    }
+
+    /// Records `slot` durably and returns true if it is newer than every
+    /// slot signed before; false, with nothing written, if it is not.
+    /// Call it before signing.
+    pub fn advance(&mut self, slot: u64) -> Result<bool> {
+        use std::io::Write;
+        if self.slot.is_some_and(|s| slot <= s) {
+            return Ok(false);
+        }
+        let tmp = self.path.with_extension("slot.tmp");
+        let write = || -> std::io::Result<()> {
+            let mut f = std::fs::File::create(&tmp)?;
+            f.write_all(slot.to_string().as_bytes())?;
+            f.sync_all()?;
+            std::fs::rename(&tmp, &self.path)?;
+            // The rename is durable once the directory is.
+            let dir = self.path.parent().filter(|d| !d.as_os_str().is_empty());
+            std::fs::File::open(dir.unwrap_or(Path::new(".")))?.sync_all()
+        };
+        write().with_context(|| format!("writing {}", self.path.display()))?;
+        self.slot = Some(slot);
+        Ok(true)
+    }
 }
 
 impl FalconKeypair {

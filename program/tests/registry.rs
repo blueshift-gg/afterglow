@@ -312,13 +312,15 @@ fn reregister_flow_after_two_epochs() {
         assert_eq!(k.pending_key_hash(), Some(&sha256(&pk2)));
         assert_eq!(k.pending_epoch(), 5);
     });
-    env.set_epoch(6);
-    assert_err(&env.run(&env.finish_ix(&pk2)), Error::TooEarly);
+    // Two full epochs: a request at the very end of epoch 5 still waits
+    // through all of 6 and 7.
     env.set_epoch(7);
+    assert_err(&env.run(&env.finish_ix(&pk2)), Error::TooEarly);
+    env.set_epoch(8);
     let r = env.run(&env.finish_ix(&pk2));
     assert!(r.program_result.is_ok(), "{:?}", r.program_result);
     env.fk(|k| {
-        assert_eq!(k.counter(), 2);
+        assert_eq!(k.counter(), 3);
         assert_eq!(k.pending_key_hash(), None);
         assert_eq!(k.prepared_key().to_vec(), Env::prepared(&pk2));
         assert_eq!(k.registered_slot(), env.m.sysvars().clock.slot);
@@ -350,7 +352,7 @@ fn finish_rejects_wrong_key() {
         .run(&env.request_ix(&env.bls, &pk2))
         .program_result
         .is_ok());
-    env.set_epoch(2);
+    env.set_epoch(3);
     assert_err(&env.run(&env.finish_ix(&pk3)), Error::PendingMismatch);
 }
 
@@ -475,6 +477,9 @@ fn recovery_rejects_bad_flag() {
     assert_err(&env.run(&ix), Error::BadInstruction);
 }
 
+/// Refuses a second request in the epoch of a pending one: each request
+/// bumps the counter the Falcon actions sign over, so a stolen BLS key could
+/// otherwise outrun `set_bls_recovery(false)`, `rotate` and `cancel` forever.
 #[test]
 fn request_replaces_older_pending() {
     let mut env = Env::new();
@@ -487,6 +492,8 @@ fn request_replaces_older_pending() {
         .run(&env.request_ix(&env.bls, &pk2))
         .program_result
         .is_ok());
+    assert_err(&env.run(&env.request_ix(&env.bls, &pk3)), Error::TooEarly);
+    env.fk(|k| assert_eq!(k.counter(), 2));
     env.set_epoch(2);
     assert!(env
         .run(&env.request_ix(&env.bls, &pk3))
@@ -496,9 +503,9 @@ fn request_replaces_older_pending() {
         assert_eq!(k.pending_key_hash(), Some(&sha256(&pk3)));
         assert_eq!(k.pending_epoch(), 2);
     });
-    env.set_epoch(3);
-    assert_err(&env.run(&env.finish_ix(&pk3)), Error::TooEarly);
     env.set_epoch(4);
+    assert_err(&env.run(&env.finish_ix(&pk3)), Error::TooEarly);
+    env.set_epoch(5);
     assert_err(&env.run(&env.finish_ix(&pk2)), Error::PendingMismatch);
     assert!(env.run(&env.finish_ix(&pk3)).program_result.is_ok());
 }
@@ -695,6 +702,26 @@ fn rejects_vote_v3_discriminant() {
 #[test]
 fn rejects_missing_bls_key() {
     assert_err(&with_vote_account(|a| a.data[144] = 0), Error::NoBlsKey);
+}
+
+/// A `VoteStateV5` account (SIMD-0701) holds the key itself, where
+/// solana-vote-interface puts it; all zero means none.
+#[test]
+fn registers_with_vote_state_v5() {
+    use solana_vote_interface::state::vote_state_v5::{VoteStateV5, VOTE_STATE_V5_DISCRIMINANT};
+    let at = std::mem::offset_of!(VoteStateV5, bls_pubkey_compressed);
+    let v5 = |a: &mut Account| {
+        let key: [u8; 48] = a.data[145..193].try_into().unwrap();
+        a.data.fill(0);
+        a.data[..4].copy_from_slice(&VOTE_STATE_V5_DISCRIMINANT.to_le_bytes());
+        a.data[at..at + 48].copy_from_slice(&key);
+    };
+    assert!(with_vote_account(v5).program_result.is_ok());
+    let unset = |a: &mut Account| {
+        v5(a);
+        a.data[at..at + 48].fill(0);
+    };
+    assert_err(&with_vote_account(unset), Error::NoBlsKey);
 }
 
 #[test]

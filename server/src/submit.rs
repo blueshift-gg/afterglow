@@ -2,8 +2,9 @@
 //! validators' behalf.
 //!
 //! Paid submissions are only for votes in the current stake set, at most one
-//! per vote per epoch (a failed one gives the allowance back), within a
-//! per-IP and a global rate. Everything the program checks is checked here
+//! BLS-authorized and one Falcon-signed per vote per epoch (one that fails or
+//! is not confirmed gives the allowance back), within a per-IP and a global
+//! rate. Everything the program checks is checked here
 //! first (BLS and Falcon signatures, BLS hints, key state, re-registration
 //! delay), so a request the program would reject costs no fee and cannot
 //! use up the vote's allowance. The global token is taken last, right
@@ -13,8 +14,8 @@ use std::str::FromStr;
 use std::time::Instant;
 
 use afterglow::{
-    cancel_message, recovery_message, register_message, reregister_message, rotate_message,
-    FALCON_PK_LEN, FALCON_SIG_LEN, ID, REREGISTER_DELAY_EPOCHS,
+    cancel_message, recovery_message, register_message, reregister_message, reregister_ready,
+    rotate_message, FALCON_PK_LEN, FALCON_SIG_LEN, ID,
 };
 use afterglow_client::ix;
 use afterglow_client::registration::SignedRegistration;
@@ -25,7 +26,7 @@ use solana_pubkey::Pubkey;
 use solana_signature::Signature;
 
 use crate::chain::{Chain, FalconKeyInfo};
-use crate::state::State;
+use crate::state::{Auth, Inner, State};
 use crate::tx::{send, Payer, Sent};
 use crate::verify::{bls_valid, falcon_valid, prepare_falcon};
 
@@ -57,7 +58,7 @@ pub enum PaidReject {
     /// The program rejected the transaction.
     TransactionFailed,
     RateLimited,
-    /// This vote already had a submission this epoch.
+    /// This vote already had a submission with this authorization this epoch.
     EpochLimit,
     /// No stake set published for the current epoch yet (retry later).
     NoStakeSet,
@@ -172,29 +173,39 @@ async fn check_bls(
     Ok(())
 }
 
-/// Sends `ixs` for `vote`, using up its allowance for `epoch` unless the
-/// transaction fails or cannot be sent.
+/// Refuses `who` once it has used its allowance for `epoch`. Checked before
+/// the RPC reads and signature checks too, so a refused vote costs nothing.
+fn allowance_left(g: &Inner, who: (Pubkey, Auth), epoch: u64) -> Result<(), PaidReject> {
+    if g.paid.get(&who) == Some(&epoch) {
+        return Err(PaidReject::EpochLimit);
+    }
+    Ok(())
+}
+
+/// Sends `ixs`, using up the `(vote, authorization)` allowance `who` for
+/// `epoch` unless the transaction is not confirmed or cannot be sent. One
+/// that fails onchain cost the payer its fee, so it uses the allowance up:
+/// otherwise a vote could race its own action onchain and make the payer
+/// pay for a failing copy every second.
 async fn submit(
     state: &State,
     chain: &impl Chain,
     payer: &Payer,
-    vote: Pubkey,
+    who: (Pubkey, Auth),
     epoch: u64,
     ixs: &[Instruction],
     cu_limit: u32,
 ) -> Result<Submitted, PaidReject> {
     {
         let mut g = state.lock();
-        if g.paid.get(&vote) == Some(&epoch) {
-            return Err(PaidReject::EpochLimit);
-        }
+        allowance_left(&g, who, epoch)?;
         g.paid.retain(|_, e| *e >= epoch);
-        g.paid.insert(vote, epoch);
+        g.paid.insert(who, epoch);
     }
     let release = || {
         let mut g = state.lock();
-        if g.paid.get(&vote) == Some(&epoch) {
-            g.paid.remove(&vote);
+        if g.paid.get(&who) == Some(&epoch) {
+            g.paid.remove(&who);
         }
     };
     if !state.paid_limiter.try_take(&(), Instant::now()) {
@@ -206,14 +217,16 @@ async fn submit(
             signature,
             confirmed: true,
         }),
-        Ok(Sent::Unconfirmed(signature)) => Ok(Submitted {
-            signature,
-            confirmed: false,
-        }),
-        Ok(Sent::Failed(_)) => {
+        // It may never land, so the vote may try again: a retry is checked
+        // against the chain, which refuses it if this one landed after all.
+        Ok(Sent::Unconfirmed(signature)) => {
             release();
-            Err(PaidReject::TransactionFailed)
+            Ok(Submitted {
+                signature,
+                confirmed: false,
+            })
         }
+        Ok(Sent::Failed(_)) => Err(PaidReject::TransactionFailed),
         Err(e) => {
             release();
             Err(unavailable(e))
@@ -231,6 +244,8 @@ pub async fn register(
     let payer = payer.ok_or(PaidReject::NoPayer)?;
     checked_falcon_pk(&reg.falcon_pubkey)?;
     let epoch = current_epoch_if_staked(state, chain, &reg.vote).await?;
+    let who = (reg.vote, Auth::Bls);
+    allowance_left(&state.lock(), who, epoch)?;
     if chain
         .falcon_key(&reg.vote)
         .await
@@ -242,7 +257,7 @@ pub async fn register(
     let msg = register_message(&ID, &reg.vote.to_bytes(), &sha256(&reg.falcon_pubkey), 0);
     check_bls(chain, &reg, &msg).await?;
     let i = ix::register(&payer.pubkey(), &reg);
-    submit(state, chain, payer, reg.vote, epoch, &[i], REGISTER_CU).await
+    submit(state, chain, payer, who, epoch, &[i], REGISTER_CU).await
 }
 
 /// A parsed key action.
@@ -252,6 +267,18 @@ enum Action {
     CancelReregister([u8; FALCON_SIG_LEN]),
     FinishReregister(Vec<u8>),
     RequestReregister(Box<SignedRegistration>),
+}
+
+impl Action {
+    /// Whose allowance the action uses.
+    fn auth(&self) -> Auth {
+        match self {
+            Action::Rotate(..) | Action::SetBlsRecovery(..) | Action::CancelReregister(..) => {
+                Auth::Falcon
+            }
+            Action::FinishReregister(..) | Action::RequestReregister(..) => Auth::Bls,
+        }
+    }
 }
 
 fn parse_action(vote: &Pubkey, a: KeyAction) -> Result<Action, PaidReject> {
@@ -313,7 +340,7 @@ async fn check_action(
         }
         Action::FinishReregister(pk) => {
             let (hash, requested) = pending?;
-            if epoch < requested.saturating_add(REREGISTER_DELAY_EPOCHS) {
+            if !reregister_ready(requested, epoch) {
                 return Err(PaidReject::TooEarly);
             }
             if sha256(&pk) != hash {
@@ -324,6 +351,10 @@ async fn check_action(
         Action::RequestReregister(reg) => {
             if !key.bls_recovery {
                 return Err(PaidReject::RecoveryDisabled);
+            }
+            // The program takes one request per epoch while it is pending.
+            if key.pending.is_some_and(|(_, requested)| requested == epoch) {
+                return Err(PaidReject::TooEarly);
             }
             let msg = reregister_message(&ID, &v, &sha256(&reg.falcon_pubkey), key.counter);
             check_bls(chain, &reg, &msg).await?;
@@ -344,13 +375,15 @@ pub async fn key_action(
     let vote = Pubkey::from_str(&post.vote).map_err(|_| PaidReject::BadEncoding)?;
     let action = parse_action(&vote, post.action)?;
     let epoch = current_epoch_if_staked(state, chain, &vote).await?;
+    let who = (vote, action.auth());
+    allowance_left(&state.lock(), who, epoch)?;
     let key = chain
         .falcon_key_info(&vote)
         .await
         .map_err(unavailable)?
         .ok_or(PaidReject::NotRegistered)?;
     let (i, cu) = check_action(chain, &vote, &key, epoch, action).await?;
-    submit(state, chain, payer, vote, epoch, &[i], cu).await
+    submit(state, chain, payer, who, epoch, &[i], cu).await
 }
 
 #[cfg(test)]

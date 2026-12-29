@@ -60,11 +60,12 @@ function checkQuorum(d, raw) {
 
 function checkLatest(d, raw) {
   const v = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
-  expect('length', raw.length, 81);
+  expect('length', raw.length, 207);
   expect('slot', BigInt(d.slot), v.getBigUint64(8, true));
   expect('quorum', d.quorum, b58(raw.subarray(16, 48)));
   expect('messageHash', hex(bytesOf(d.messageHash)), hex(raw.subarray(48, 80)));
   expect('bump', d.bump, raw[80]);
+  expect('message', hex(bytesOf(d.message)), hex(raw.subarray(81, 207)));
 }
 
 const checks = { falconKey: checkFalconKey, quorum: checkQuorum, latest: checkLatest };

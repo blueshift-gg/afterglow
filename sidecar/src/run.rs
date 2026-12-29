@@ -11,7 +11,7 @@ use axum::{extract::State, http::StatusCode, routing::get, Router};
 use tokio::sync::watch;
 
 use crate::poster::{expired, Poster};
-use crate::signer::Signer;
+use crate::signer::{HighWater, Signer};
 use crate::source::FooterSource;
 
 /// `/health` reports unhealthy if no footer arrived for this long.
@@ -34,6 +34,10 @@ pub struct Metrics {
     pub last_footer_slot: AtomicU64,
     /// Unix time of the last footer, milliseconds; 0 = none yet.
     pub last_footer_unix_ms: AtomicU64,
+    /// 1 while a BLS re-registration is pending on the vote's FalconKey.
+    pub pending_reregister: AtomicU64,
+    /// 1 while the vote's FalconKey holds another key than the one loaded.
+    pub key_mismatch: AtomicU64,
 }
 
 impl Metrics {
@@ -89,6 +93,18 @@ impl Metrics {
                 "Slot of the newest footer.",
                 &self.last_footer_slot,
             ),
+            (
+                "pending_reregister",
+                "gauge",
+                "1 while a BLS re-registration of the Falcon key is pending.",
+                &self.pending_reregister,
+            ),
+            (
+                "key_mismatch",
+                "gauge",
+                "1 while the registered Falcon key is not the one this sidecar signs with.",
+                &self.key_mismatch,
+            ),
         ] {
             let n = format!("afterglow_sidecar_{name}");
             out += &format!(
@@ -112,11 +128,13 @@ fn now_ms() -> u64 {
 }
 
 /// Read footers forever: track checkpoints, sign each new one once and hand
-/// it to the poster. `tip` is advanced to the newest footer slot (the
+/// it to the poster. `mark` is advanced first, and a slot at or below it is
+/// never signed; failing to write it ends the loop. `tip` is advanced to the newest footer slot (the
 /// poster's expiry clock). Returns only if the source fails.
 pub async fn run_loop<S: FooterSource>(
     mut source: S,
     signer: &Signer,
+    mark: &mut HighWater,
     poster: &mut Poster,
     tip: &watch::Sender<u64>,
     metrics: &Metrics,
@@ -150,14 +168,45 @@ pub async fn run_loop<S: FooterSource>(
                 );
                 continue;
             }
-            if poster.is_tracked(a.slot) {
-                continue; // signed earlier in this process
+            if !mark.advance(a.slot)? {
+                tracing::warn!(slot = a.slot, "slot already signed; not signing again");
+                continue;
             }
             let post = signer.sign(&a);
             metrics.windows_signed.fetch_add(1, Relaxed);
             tracing::info!(slot = a.slot, "signed checkpoint");
             poster.post(post);
         }
+    }
+}
+
+/// Reads `vote`'s FalconKey and raises the alarm while a re-registration is
+/// pending: the BLS key asked to replace the Falcon key, and unless this
+/// validator did that itself, it has two epochs to refuse. Also while the
+/// key registered is not `ours`: a takeover that finished, or a rotation
+/// the config was not updated for; either way nothing we sign counts.
+pub async fn check_key(
+    rpc: &str,
+    vote: &solana_pubkey::Pubkey,
+    ours: &[u8; afterglow::PREPARED_LEN],
+    metrics: &Metrics,
+) {
+    match crate::commands::fetch_falcon_key(rpc, vote).await {
+        Ok(k) => {
+            let mismatch = k.prepared_key != *ours;
+            metrics.key_mismatch.store(mismatch.into(), Relaxed);
+            if mismatch {
+                tracing::error!(%vote, "the registered Falcon key is not the one in falcon_key: \
+                    attestations signed here are rejected");
+            }
+            let pending = k.pending_key_hash.is_some();
+            metrics.pending_reregister.store(pending.into(), Relaxed);
+            if pending {
+                tracing::error!(%vote, "a re-registration of the Falcon key is pending; \
+                    if you did not request it, run disable-bls-recovery now");
+            }
+        }
+        Err(e) => tracing::warn!("checking the FalconKey: {e:#}"),
     }
 }
 
@@ -287,9 +336,14 @@ mod tests {
             footers.insert(at + 1, r);
         }
         let n = footers.len() as u64;
+        let dir = tempfile::tempdir().unwrap();
+        let key = dir.path().join("falcon.key");
+        std::fs::write(&key, b"").unwrap();
+        let mut mark = HighWater::load(&key, &signer.vote).unwrap();
         let err = run_loop(
             FakeSource(footers.into()),
             &signer,
+            &mut mark,
             &mut poster,
             &tip_tx,
             &metrics,
@@ -321,6 +375,25 @@ mod tests {
         assert_eq!(metrics.windows_signed.load(Relaxed), 3);
         assert_eq!(metrics.windows_skipped.load(Relaxed), 0);
         assert_eq!(metrics.last_footer_slot.load(Relaxed), 64 * 3 + 10);
+
+        // A second sidecar on the same key is turned away.
+        assert!(HighWater::load(&key, &signer.vote).is_err());
+        drop(mark);
+        // After a restart the same chain, or another block at a slot it
+        // signed, is not signed again: the mark on disk remembers.
+        let mut mark = HighWater::load(&key, &signer.vote).unwrap();
+        let mut again = chain(0, 64 * 3 + 10);
+        again.iter_mut().for_each(|f| f.bank_hash[31] ^= 1);
+        let _ = run_loop(
+            FakeSource(again.into()),
+            &signer,
+            &mut mark,
+            &mut poster,
+            &tip_tx,
+            &metrics,
+        )
+        .await;
+        assert_eq!(metrics.windows_signed.load(Relaxed), 3);
     }
 
     #[tokio::test]
@@ -335,9 +408,14 @@ mod tests {
             genesis: [0; 32],
         };
         tip_tx.send(10_000).unwrap(); // e.g. a newer footer was seen before
+        let dir = tempfile::tempdir().unwrap();
+        let key = dir.path().join("falcon.key");
+        std::fs::write(&key, b"").unwrap();
+        let mut mark = HighWater::load(&key, &signer.vote).unwrap();
         let _ = run_loop(
             FakeSource(chain(0, 70).into()),
             &signer,
+            &mut mark,
             &mut poster,
             &tip_tx,
             &metrics,

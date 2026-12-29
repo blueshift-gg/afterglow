@@ -64,9 +64,10 @@ impl Reject {
     pub fn status(self) -> StatusCode {
         match self {
             Reject::BadEncoding | Reject::SlotMismatch => StatusCode::BAD_REQUEST,
+            // The server's RPC node may only be behind: sidecars retry 425.
+            Reject::TooNew => StatusCode::TOO_EARLY,
             Reject::WrongGenesis
             | Reject::TooOld
-            | Reject::TooNew
             | Reject::NotNewerThanLatest
             | Reject::BadSignature
             | Reject::TooManyCandidates => StatusCode::UNPROCESSABLE_ENTITY,
@@ -86,7 +87,7 @@ impl Reject {
             Reject::WrongGenesis => "message is for another cluster",
             Reject::SlotMismatch => "message slot differs from `slot`",
             Reject::TooOld => "slot is more than 640 slots behind the tip",
-            Reject::TooNew => "slot is more than 640 slots ahead of the tip",
+            Reject::TooNew => "slot is more than 64 slots ahead of the tip this server sees; retry",
             Reject::NotNewerThanLatest => "slot is not after the onchain Latest",
             Reject::NoStakeSet => "no stake set for this epoch yet; retry later",
             Reject::NotStaked => "vote account is not in the epoch's stake set",
@@ -212,7 +213,7 @@ impl PaidReject {
             PaidReject::RecoveryDisabled => "BLS recovery is disabled for this vote",
             PaidReject::NoPending => "no re-registration is pending",
             PaidReject::PendingMismatch => "key differs from the pending re-registration",
-            PaidReject::TooEarly => "the re-registration delay has not passed",
+            PaidReject::TooEarly => "too early: a re-registration finishes after two full epochs, and a pending one is replaced from the next epoch",
             PaidReject::TransactionFailed => "the program rejected the transaction",
             PaidReject::RateLimited => "rate limited; retry later",
             PaidReject::EpochLimit => {

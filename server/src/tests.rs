@@ -21,7 +21,7 @@ use crate::chain::LatestInfo;
 use crate::fake::{stake_set_data, FakeChain};
 use crate::http::{router, App};
 use crate::ingest::{accept, Accepted, Reject};
-use crate::state::{KeyEntry, State, StateConfig, MAX_AGE};
+use crate::state::{Auth, KeyEntry, State, StateConfig, MAX_AGE};
 
 const GENESIS: [u8; 32] = [7; 32];
 const SLOTS_PER_EPOCH: u64 = 10_000;
@@ -308,9 +308,8 @@ async fn stale_key_is_refetched_and_old_key_signers_dropped() {
     assert_eq!(e.accept(again_a).await, Err(Reject::BadSignature));
     {
         let g = e.state.lock();
-        let c = &g.candidates[&(TIP, r_key(&a))];
-        assert!(c.signers.is_empty());
-        assert_eq!(c.signed_stake, 0);
+        // It was the candidate's only signer, so the candidate went too.
+        assert!(!g.candidates.contains_key(&(TIP, r_key(&a))));
         assert!(!g.vote_windows.contains_key(&(v.vote, TIP / 64)));
     }
     // The validator's real post (key B) for the same message is stored.
@@ -376,7 +375,7 @@ async fn same_counter_new_bytes_between_verify_and_store_is_refused() {
     let e = Env::new(&[3, 1]);
     let v = &e.vals[0];
     e.accept(post(v, TIP - 64, 1)).await.unwrap(); // caches key A (counter 0)
-                                                   // finish_reregister installs key C without bumping the counter.
+                                                   // Key C with the same counter (an old finish_reregister).
     let c = val();
     let (vote, c_prepared) = (v.vote, c.prepared);
     e.state.set_before_store(Box::new(move |st: &State| {
@@ -497,10 +496,7 @@ async fn out_of_order_refetch_with_older_counter_is_ignored() {
         .state
         .apply_fetched(&v.vote, Some(key_entry(c.prepared, 1)));
     assert_eq!(changed.unwrap().prepared, c.prepared);
-    assert_eq!(
-        e.state.lock().candidates[&(TIP, r_key(&attestation(TIP, 1)))].signed_stake,
-        0
-    );
+    assert!(e.state.lock().candidates.is_empty());
 }
 
 #[tokio::test]
@@ -572,6 +568,41 @@ async fn duplicate_post_is_idempotent() {
     assert_eq!((c.signers.len(), c.signed_stake), (1, 3));
 }
 
+/// A vote that rotated its key and signs a checkpoint again is checked,
+/// not answered "Duplicate" from the cache, however fresh the cached key.
+#[tokio::test]
+async fn repost_under_a_rotated_key_replaces_the_old_signature() {
+    let mut e = Env::new(&[3, 1]);
+    e.state = State::new(StateConfig {
+        falcon_key_ttl: Duration::from_secs(3600),
+        ..test_config()
+    });
+    let v = &e.vals[0];
+    let a = attestation(TIP, 1);
+    e.accept(post_with(v, &a, &GENESIS, &v.sk)).await.unwrap();
+    let b = val();
+    e.chain
+        .with(|c| c.falcon_keys.insert(v.vote, (b.prepared, 1)));
+    let with_b = post_with(v, &a, &GENESIS, &b.sk);
+    let r = e.accept(with_b.clone()).await.unwrap();
+    assert_eq!((r.duplicate, r.signed_stake), (false, 3));
+    assert!(e.accept(with_b).await.unwrap().duplicate);
+}
+
+/// A FalconKey account is never closed: a node that says the key is gone
+/// is behind, and must not cost the vote its key and signatures.
+#[tokio::test]
+async fn absent_answer_for_a_cached_key_is_ignored() {
+    let e = Env::new(&[3, 1]);
+    let v = &e.vals[0];
+    e.accept(post(v, TIP, 1)).await.unwrap();
+    e.chain.with(|c| c.falcon_keys.remove(&v.vote));
+    let got = e.state.fetch_falcon_key(&e.chain, &v.vote).await.unwrap();
+    assert_eq!(got.map(|k| k.prepared), Some(v.prepared));
+    let g = e.state.lock();
+    assert_eq!(g.candidates.values().next().unwrap().signed_stake, 3);
+}
+
 #[tokio::test]
 async fn two_messages_same_slot_are_separate_candidates() {
     let e = Env::new(&[3, 2, 1]);
@@ -598,6 +629,11 @@ async fn third_candidate_per_vote_per_window_rejected() {
         e.accept(post(v, w + 5, 3)).await,
         Err(Reject::TooManyCandidates)
     );
+    // Two messages for one slot are stored, and counted as equivocation.
+    assert_eq!(e.state.metrics.equivocations.load(Relaxed), 0);
+    e.accept(post(v, w - 64, 1)).await.unwrap();
+    e.accept(post(v, w - 64, 2)).await.unwrap();
+    assert_eq!(e.state.metrics.equivocations.load(Relaxed), 1);
     // Same slot, different message is a third candidate too.
     assert_eq!(
         e.accept(post(v, w, 4)).await,
@@ -832,7 +868,7 @@ async fn http_ignores_xff_from_an_untrusted_peer() {
 // ---------------------------------------------------------------- finalizer
 
 use afterglow::{CLOSE, OPEN, REGISTER, ROTATE, SET_BLS_RECOVERY, VERIFY};
-use afterglow_client::tx::{LIGHT_CU, REGISTER_CU, VERIFY_CU};
+use afterglow_client::tx::{verify_cu, LIGHT_CU, REGISTER_CU};
 use afterglow_core::api::{KeyAction, KeyActionPost, SignedRegistration};
 
 use std::sync::atomic::Ordering::Relaxed;
@@ -894,7 +930,8 @@ async fn finalizes_with_fewest_signers() {
         .iter()
         .all(|t| t.ok && t.payer == p.pubkey() && t.priority_fee == Some(7)));
     assert_eq!(sent[0].cu_limit, Some(LIGHT_CU));
-    assert_eq!(sent[1].cu_limit, Some(VERIFY_CU));
+    assert_eq!(sent[1].cu_limit, Some(verify_cu(5)));
+    assert_eq!(sent[2].cu_limit, Some(verify_cu(1)));
     assert_eq!(sent[1].ixs[0].verify_ranks(), vec![0, 1, 2, 3, 4]);
     assert_eq!(sent[2].ixs[0].verify_ranks(), vec![5]);
 
@@ -962,7 +999,8 @@ async fn bad_signature_batch_is_replanned_without_offender() {
     init_latest(&e);
     e.sign(0..10, TIP, 1).await;
     // Rank 2 rotates onchain after signing: its stored signature now fails
-    // the program, and with it the whole first batch.
+    // the program, and with it the whole first batch. The second batch,
+    // sent with it, lands; the rest is re-planned without rank 2.
     let new = val();
     e.chain
         .with(|c| c.falcon_keys.insert(e.vals[2].vote, (new.prepared, 1)));
@@ -976,8 +1014,8 @@ async fn bad_signature_batch_is_replanned_without_offender() {
     );
     assert!(!sent[1].ok);
     assert_eq!(sent[1].ixs[0].verify_ranks(), vec![0, 1, 2, 3, 4]);
-    assert_eq!(sent[2].ixs[0].verify_ranks(), vec![0, 1, 3, 4, 5]);
-    assert_eq!(sent[3].ixs[0].verify_ranks(), vec![6]);
+    assert_eq!(sent[2].ixs[0].verify_ranks(), vec![5]);
+    assert_eq!(sent[3].ixs[0].verify_ranks(), vec![0, 1, 3, 4, 6]);
     assert_eq!(e.state.metrics.tx_failures.load(Relaxed), 1);
     let g = e.state.lock();
     let c = &g.candidates[&(TIP, r_key(&attestation(TIP, 1)))];
@@ -1007,10 +1045,13 @@ async fn unblamed_verify_failures_keep_signers_and_retry_later() {
         c.fail_tags.insert(VERIFY);
     });
     let p = payer();
-    // The batch fails with every key still valid: it is left out for this
-    // run, and the other half is short of 60%.
+    // Both batches fail with every key still valid: they are left out for
+    // this run, and the other signers are short of 60%.
     assert_eq!(finalizer::tick(&e.state, &e.chain, &p).await, None);
-    assert_eq!(tags(&e.sent()), vec![vec![OPEN], vec![VERIFY]]);
+    assert_eq!(
+        tags(&e.sent()),
+        vec![vec![OPEN], vec![VERIFY], vec![VERIFY]]
+    );
     assert_eq!(
         e.state.checkpoint(TIP).unwrap(),
         CheckpointStatus {
@@ -1041,8 +1082,8 @@ async fn persistent_unblamed_failure_gives_up_after_bounded_sends() {
     for _ in 0..50 {
         assert_eq!(finalizer::tick(&e.state, &e.chain, &p).await, None);
     }
-    // One open, then one failed verify per attempt, five attempts.
-    assert_eq!(e.sent().len(), 1 + 5);
+    // One open, then both batches failing per attempt, five attempts.
+    assert_eq!(e.sent().len(), 1 + 2 * 5);
     assert_eq!(e.state.metrics.finalize_giveups.load(Relaxed), 1);
     assert_eq!(
         e.state.checkpoint(TIP).unwrap().state,
@@ -1156,7 +1197,7 @@ async fn plan_credits_stake_already_onchain() {
         afterglow_client::ix::open(&other.pubkey(), &table, &msg),
         afterglow_client::ix::verify(&quorum, &table, &items),
     ] {
-        let r = crate::tx::send(&e.state, &e.chain, &other, &[ix], VERIFY_CU).await;
+        let r = crate::tx::send(&e.state, &e.chain, &other, &[ix], verify_cu(5)).await;
         assert!(matches!(r, Ok(crate::tx::Sent::Ok(_))), "{r:?}");
     }
     let p = payer();
@@ -1164,6 +1205,52 @@ async fn plan_credits_stake_already_onchain() {
     // Only the 20% still missing: ranks 0 and 1, one transaction.
     assert_eq!((f.verify_txs, f.signers), (1, 6));
     assert_eq!(e.sent().last().unwrap().ixs[0].verify_ranks(), vec![0, 1]);
+}
+
+/// Opens the quorum for `(TIP, block)` from another payer.
+async fn open_as_someone_else(e: &Env, block: u8) {
+    let msg = attestation(TIP, block).message_bytes(&GENESIS);
+    let table = Pubkey::new_from_array(afterglow::stakes::STAKES_CURRENT);
+    let other = payer();
+    let ix = afterglow_client::ix::open(&other.pubkey(), &table, &msg);
+    let r = crate::tx::send(&e.state, &e.chain, &other, &[ix], LIGHT_CU).await;
+    assert!(matches!(r, Ok(crate::tx::Sent::Ok(_))), "{r:?}");
+}
+
+#[tokio::test]
+async fn verify_batches_are_in_flight_together() {
+    let e = Env::new(&[10; 10]);
+    init_latest(&e);
+    e.sign(0..10, TIP, 1).await;
+    open_as_someone_else(&e, 1).await;
+    // Nothing confirms until both verify transactions have been sent.
+    e.chain.with(|c| c.confirm_after_sent = c.sent.len() + 2);
+    let p = Payer {
+        confirm_timeout: Duration::from_millis(200),
+        ..payer()
+    };
+    let f = finalizer::tick(&e.state, &e.chain, &p).await.unwrap();
+    assert_eq!((f.verify_txs, f.signers), (2, 6));
+}
+
+#[tokio::test]
+async fn open_that_loses_a_race_is_not_a_failure() {
+    let e = Env::new(&[10; 10]);
+    init_latest(&e);
+    e.sign(0..10, TIP, 1).await;
+    open_as_someone_else(&e, 1).await;
+    // The finalizer looks before the other open is visible, and sends its own.
+    e.chain.with(|c| c.miss_quorum_reads = 1);
+    let f = finalizer::tick(&e.state, &e.chain, &payer()).await.unwrap();
+    assert_eq!(f.signers, 6);
+    let opens: Vec<bool> = e
+        .sent()
+        .iter()
+        .filter(|t| t.tags() == [OPEN])
+        .map(|t| t.ok)
+        .collect();
+    assert_eq!(opens, vec![true, false]);
+    assert!(e.state.lock().finalize_failures.is_empty());
 }
 
 #[tokio::test]
@@ -1252,6 +1339,10 @@ async fn purger_expires_and_closes_superseded() {
     assert_eq!(state_of(TIP - 100), CheckpointState::Finalized);
     assert_eq!(state_of(TIP), CheckpointState::Finalized);
 
+    // A superseded quorum stays readable for MAX_AGE slots, then is closed.
+    assert_eq!(purger::tick(&e.state, &e.chain, Some(&p)).await.unwrap(), 0);
+    e.chain
+        .with(|c| c.latest.as_mut().unwrap().slot = TIP - 100 + MAX_AGE + 1);
     assert_eq!(purger::tick(&e.state, &e.chain, Some(&p)).await.unwrap(), 1);
     let last = e.sent().pop().unwrap();
     assert_eq!(last.tags(), vec![CLOSE]);
@@ -1294,7 +1385,7 @@ async fn purger_keeps_quorum_newer_than_latest_and_backs_off_failed_closes() {
 
     // Latest moves past it, but closes fail: one attempt, then back-off.
     e.chain.with(|c| {
-        c.latest.as_mut().unwrap().slot = TIP + 1;
+        c.latest.as_mut().unwrap().slot = TIP + MAX_AGE + 1;
         c.fail_tags.insert(CLOSE);
     });
     for _ in 0..3 {
@@ -1337,7 +1428,8 @@ async fn restart_recovers_quorums_the_payer_opened() {
         restarted.lock().opened.get(&a.quorum).map(|o| o.slot),
         Some(TIP - 100)
     );
-    e.chain.with(|c| c.latest.as_mut().unwrap().slot = TIP + 1);
+    e.chain
+        .with(|c| c.latest.as_mut().unwrap().slot = TIP + MAX_AGE);
     assert_eq!(
         purger::tick(&restarted, &e.chain, Some(&p)).await.unwrap(),
         1
@@ -1479,7 +1571,8 @@ async fn registration_endpoint_rejects_unstaked_and_second_per_epoch() {
         Some(crate::chain::TxStatus::Ok)
     );
 
-    // One registration or key action per vote per epoch.
+    // One BLS-authorized and one Falcon-signed submission per vote per
+    // epoch: registering does not use up the Falcon key's allowance.
     let (new_pk, new_sk) = falcon_pubkey();
     let rotate = |sk: &SecretKey, counter| KeyActionPost {
         vote: vote.to_string(),
@@ -1489,19 +1582,18 @@ async fn registration_endpoint_rejects_unstaked_and_second_per_epoch() {
         },
     };
     let ka = "/v1/key-actions";
+    let (s, body) = call(&r, paid_req(ka, &rotate(&sk, 1))).await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{body}");
     expect(
         &r,
-        paid_req(ka, &rotate(&sk, 1)),
+        paid_req(ka, &rotate(&new_sk, 2)),
         StatusCode::TOO_MANY_REQUESTS,
         "EpochLimit",
     )
     .await;
-    move_to_epoch(&app, &vals, 1);
-    let (s, body) = call(&r, paid_req(ka, &rotate(&sk, 1))).await;
-    assert_eq!(s, StatusCode::ACCEPTED, "{body}");
     // That spent the second global token: the next valid one is refused,
     // and keeps its allowance.
-    move_to_epoch(&app, &vals, 2);
+    move_to_epoch(&app, &vals, 1);
     expect(
         &r,
         paid_req(ka, &rotate(&new_sk, 2)),
@@ -1509,12 +1601,15 @@ async fn registration_endpoint_rejects_unstaked_and_second_per_epoch() {
         "RateLimited",
     )
     .await;
-    assert!(!app.state.lock().paid.contains_key(&vote));
+    let paid = app.state.lock().paid.clone();
+    assert!(!paid.contains_key(&(vote, Auth::Falcon)), "{paid:?}");
 }
 
+/// Refuses a vote that races its own action onchain to make the payer pay
+/// for a failing copy again and again: a failed one uses the allowance up.
 #[tokio::test]
-async fn key_action_endpoint_checks_signatures_and_releases_failed_allowance() {
-    let e = Env::new(&[3, 1, 1]);
+async fn key_action_endpoint_checks_signatures_and_failed_ones_use_the_allowance() {
+    let e = Env::new(&[3, 1, 1, 1]);
     e.chain.with(|c| c.falcon_keys.remove(&e.vals[2].vote));
     let (r, app, vals) = paid_app(e, Some(payer()));
     let path = "/v1/key-actions";
@@ -1561,7 +1656,8 @@ async fn key_action_endpoint_checks_signatures_and_releases_failed_allowance() {
     )
     .await;
 
-    // A transaction the program rejects does not use up the allowance.
+    // A transaction the program rejects cost the payer its fee: it uses
+    // the allowance up, or a vote could make the payer pay every second.
     let recovery = KeyActionPost {
         vote: vals[1].vote.to_string(),
         action: KeyAction::SetBlsRecovery {
@@ -1580,8 +1676,40 @@ async fn key_action_endpoint_checks_signatures_and_releases_failed_allowance() {
     )
     .await;
     app.chain.with(|c| c.fail_tags.clear());
+    expect(
+        &r,
+        paid_req(path, &recovery),
+        StatusCode::TOO_MANY_REQUESTS,
+        "EpochLimit",
+    )
+    .await;
+
+    // One that is never confirmed does not: the retry goes through.
+    let recovery = KeyActionPost {
+        vote: vals[3].vote.to_string(),
+        action: KeyAction::SetBlsRecovery {
+            enabled: false,
+            signature: hex::encode(sign_recovery(&vals[3].sk, &vals[3].vote, false, 0)),
+        },
+    };
+    app.chain.with(|c| {
+        c.drop_sends = usize::MAX;
+        c.blocks_per_call = 1;
+        c.blockhash_valid_for = 3;
+    });
     let (s, body) = call(&r, paid_req(path, &recovery)).await;
-    assert_eq!(s, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(
+        (s, &body["confirmed"]),
+        (StatusCode::ACCEPTED, &false.into()),
+        "{body}"
+    );
+    app.chain.with(|c| c.drop_sends = 0);
+    let (s, body) = call(&r, paid_req(path, &recovery)).await;
+    assert_eq!(
+        (s, &body["confirmed"]),
+        (StatusCode::ACCEPTED, &true.into()),
+        "{body}"
+    );
 
     // Malformed fields.
     let mut short = rotate(&vals[1], &vals[1].sk, 0);
@@ -1663,7 +1791,6 @@ async fn reregistration_actions_are_checked_offchain() {
         app.chain.with(|c| c.key_meta[&vote].pending),
         Some((pending_hash, 0))
     );
-
     // Epoch 1: too early to finish; a cancel needs the current key's
     // signature over the pending hash and counter.
     move_to_epoch(&app, &vals, 1);
@@ -1689,8 +1816,16 @@ async fn reregistration_actions_are_checked_offchain() {
     )
     .await;
 
-    // Epoch 2: only the pending key finishes.
+    // Epoch 3, two full epochs later: only the pending key finishes.
     move_to_epoch(&app, &vals, 2);
+    expect(
+        &r,
+        paid_req(path, &finish(&new_pk)),
+        unprocessable,
+        "TooEarly",
+    )
+    .await;
+    move_to_epoch(&app, &vals, 3);
     let (other_pk, _) = falcon_pubkey();
     expect(
         &r,
@@ -1703,7 +1838,7 @@ async fn reregistration_actions_are_checked_offchain() {
     assert_eq!(s, StatusCode::ACCEPTED, "{body}");
     let (prepared, counter) = app.chain.with(|c| c.falcon_keys[&vote]);
     assert_eq!(prepared, crate::verify::prepare_falcon(&new_pk).unwrap());
-    assert_eq!(counter, 1);
+    assert_eq!(counter, 2);
     assert!(app.chain.with(|c| c.sent.iter().all(|t| t.ok)));
 }
 

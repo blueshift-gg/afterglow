@@ -7,4 +7,4 @@ pub mod checkpoint;
 pub mod message;
 
 pub use checkpoint::{CheckpointTracker, FinalizedFooter, WINDOW};
-pub use message::{Attestation, ATTESTATION_DOMAIN, ATTESTATION_VERSION, MESSAGE_LEN};
+pub use message::{Attestation, MESSAGE_HEADER, MESSAGE_LEN};

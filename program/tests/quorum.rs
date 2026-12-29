@@ -329,6 +329,23 @@ fn init_latest_writes_empty_latest() {
     });
 }
 
+/// A `Latest` from before it carried the message grows in place and keeps
+/// what it recorded.
+#[test]
+fn init_latest_grows_an_old_latest() {
+    let mut env = Env::new(&small_stakes(), 0);
+    let old = env.accounts.get_mut(&env.latest).unwrap();
+    old.data.truncate(afterglow::L_MESSAGE);
+    old.data[afterglow::L_SLOT] = 64;
+    let ix = init_latest_ix(&env.payer, &env.latest);
+    env.ok(&ix);
+    assert_eq!(env.accounts[&env.latest].data.len(), afterglow::LATEST_LEN);
+    env.latest(|l| {
+        assert_eq!(l.slot(), 64);
+        assert_eq!(l.message(), &[0u8; 126]);
+    });
+}
+
 #[test]
 fn init_latest_twice_fails() {
     let mut env = Env::new(&small_stakes(), 0);
@@ -391,6 +408,19 @@ fn open_rejects_slot_mismatch() {
     assert_err(&r, Error::WrongPda);
 }
 
+/// Refuses a quorum over anything but an Afterglow v1 attestation, so
+/// `Latest` can never point at another kind of signed message.
+#[test]
+fn open_rejects_other_message_kinds() {
+    let mut env = Env::new(&small_stakes(), 0);
+    for at in [0, 21] {
+        let mut msg = message(64, 1);
+        msg[at] ^= 1;
+        let ix = open_ix(&env.payer, &quorum_pda(64, &msg).0, &env.table, &msg);
+        assert_err(&env.run(&ix), Error::BadInstruction);
+    }
+}
+
 /// A zeroed `previous` (an epoch was skipped) has `count == 0`, and its
 /// epoch 0 would otherwise match slot 64.
 #[test]
@@ -401,6 +431,16 @@ fn open_rejects_empty_stakes() {
     let ix = open_ix(&env.payer, &quorum_pda(64, &msg).0, &PREVIOUS, &msg);
     let r = env.run(&ix);
     assert_err(&r, Error::TableNotFinal);
+}
+
+/// Refuses a table with no stake: zero signers would meet 60% of zero.
+#[test]
+fn open_rejects_zero_total_stake() {
+    let mut env = Env::new(&small_stakes(), 0);
+    env.accounts.get_mut(&CURRENT).unwrap().data[8..16].fill(0);
+    let msg = message(64, 1);
+    let ix = open_ix(&env.payer, &quorum_pda(64, &msg).0, &CURRENT, &msg);
+    assert_err(&env.run(&ix), Error::TableNotFinal);
 }
 
 #[test]
@@ -617,6 +657,11 @@ fn quorum_finalizes_at_sixty_percent() {
         assert_eq!(l.slot(), 64);
         assert_eq!(l.quorum(), &q.to_bytes());
         assert_eq!(l.message_hash(), &sha256(&msg));
+        // The checkpoint itself, readable without the quorum account.
+        assert_eq!(l.message()[..], msg[..]);
+        assert_eq!(l.genesis_hash()[..], msg[22..54]);
+        assert_eq!(l.block_id()[..], msg[62..94]);
+        assert_eq!(l.bank_hash()[..], msg[94..126]);
     });
 }
 

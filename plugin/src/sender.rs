@@ -1,20 +1,22 @@
 //! Frame writer: a bounded queue drained by one thread that connects (and
 //! reconnects) to the sidecar's Unix socket and writes 89-byte frames.
 //!
-//! [`FrameSender::send`] never blocks: it `try_send`s and counts a drop when
-//! the queue is full. While the sidecar is absent, frames queue up to the
-//! capacity and newer ones are dropped; they are delivered oldest-first once
-//! it comes back. A frame whose write fails is lost (the connection is
-//! dropped and re-dialed); the sidecar detects the hole from `parent_slot`.
+//! [`FrameSender::send`] never waits for the sidecar. While the sidecar is
+//! absent, frames queue up to the capacity; a full queue drops its oldest
+//! frame (and counts it) to take the new one, so what is delivered once the
+//! sidecar comes back is the newest run of frames, not checkpoints long
+//! expired. A frame whose write fails is kept and written again on the
+//! next connection (the sidecar discards the partial frame of a connection
+//! that ended), so a sidecar restart loses nothing.
 
 use std::{
+    collections::VecDeque,
     io,
     os::unix::net::UnixStream,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError},
-        Arc,
+        Arc, Condvar, Mutex,
     },
     thread::{self, JoinHandle},
     time::Duration,
@@ -28,16 +30,23 @@ pub type Frame = [u8; FRAME_LEN];
 pub struct SenderStats {
     /// Frames written to the socket.
     pub sent: u64,
-    /// Frames dropped because the queue was full (or the writer gone).
+    /// Frames dropped, oldest first, because the queue was full.
     pub dropped: u64,
-    /// Frames lost to a failed write.
-    pub lost: u64,
+    /// Writes that failed; the frame is written again after reconnecting.
+    pub failed_writes: u64,
     /// Successful connections to the sidecar.
     pub connects: u64,
 }
 
+/// The frames waiting for the writer, oldest first, and its wake-up.
+struct Queue {
+    frames: Mutex<VecDeque<Frame>>,
+    ready: Condvar,
+    capacity: usize,
+}
+
 pub struct FrameSender {
-    tx: Option<SyncSender<Frame>>,
+    queue: Arc<Queue>,
     counters: Arc<Counters>,
     stop: Arc<AtomicBool>,
     writer: Option<JoinHandle<()>>,
@@ -52,37 +61,40 @@ const BACKOFF_MAX: Duration = Duration::from_secs(2);
 
 impl FrameSender {
     pub fn spawn(socket: PathBuf, capacity: usize) -> io::Result<Self> {
-        let (tx, rx) = mpsc::sync_channel(capacity.max(1));
+        let queue = Arc::new(Queue {
+            frames: Mutex::new(VecDeque::new()),
+            ready: Condvar::new(),
+            capacity: capacity.max(1),
+        });
         let counters = Arc::new(Counters::default());
         let stop = Arc::new(AtomicBool::new(false));
         let writer = {
-            let (counters, stop) = (counters.clone(), stop.clone());
+            let (queue, counters, stop) = (queue.clone(), counters.clone(), stop.clone());
             thread::Builder::new()
                 .name("afterglowWriter".into())
-                .spawn(move || run_writer(&socket, &rx, &counters, &stop))?
+                .spawn(move || run_writer(&socket, &queue, &counters, &stop))?
         };
         Ok(Self {
-            tx: Some(tx),
+            queue,
             counters,
             stop,
             writer: Some(writer),
         })
     }
 
-    /// Enqueue a footer for the sidecar. Never blocks; returns `false` (and
-    /// counts a drop) if the queue is full.
+    /// Enqueue a footer for the sidecar. Never waits for it; returns
+    /// `false` (and counts a drop) if the queue was full and gave up its
+    /// oldest frame for this one.
     pub fn send(&self, f: &FinalizedFooter) -> bool {
-        let ok = self
-            .tx
-            .as_ref()
-            .is_some_and(|tx| match tx.try_send(encode_frame(f)) {
-                Ok(()) => true,
-                Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => false,
-            });
-        if !ok {
+        let mut frames = self.queue.frames.lock().unwrap();
+        let room = frames.len() < self.queue.capacity;
+        if !room {
+            frames.pop_front();
             self.counters.dropped.fetch_add(1, Ordering::Relaxed);
         }
-        ok
+        frames.push_back(encode_frame(f));
+        self.queue.ready.notify_one();
+        room
     }
 
     pub fn stats(&self) -> SenderStats {
@@ -90,7 +102,7 @@ impl FrameSender {
         SenderStats {
             sent: c.sent.load(Ordering::Relaxed),
             dropped: c.dropped.load(Ordering::Relaxed),
-            lost: c.lost.load(Ordering::Relaxed),
+            failed_writes: c.failed_writes.load(Ordering::Relaxed),
             connects: c.connects.load(Ordering::Relaxed),
         }
     }
@@ -102,7 +114,7 @@ impl FrameSender {
 
     fn stop_and_join(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
-        drop(self.tx.take());
+        self.queue.ready.notify_one();
         if let Some(h) = self.writer.take() {
             if h.join().is_err() {
                 log::error!("afterglow: writer thread panicked");
@@ -121,23 +133,25 @@ impl Drop for FrameSender {
 struct Counters {
     sent: AtomicU64,
     dropped: AtomicU64,
-    lost: AtomicU64,
+    failed_writes: AtomicU64,
     connects: AtomicU64,
 }
 
-fn run_writer(socket: &Path, rx: &Receiver<Frame>, c: &Counters, stop: &AtomicBool) {
+fn run_writer(socket: &Path, queue: &Queue, c: &Counters, stop: &AtomicBool) {
     let mut conn: Option<UnixStream> = None;
     let mut backoff = BACKOFF_MIN;
     let mut warned = false;
+    // The frame whose write failed, to write first on the next connection.
+    let mut unsent: Option<Frame> = None;
     while !stop.load(Ordering::Relaxed) {
         let Some(stream) = conn.as_mut() else {
             match connect(socket) {
                 Ok(s) => {
-                    log::info!("afterglow: connected to sidecar at {}", socket.display());
+                    if !warned {
+                        log::info!("afterglow: connected to sidecar at {}", socket.display());
+                    }
                     c.connects.fetch_add(1, Ordering::Relaxed);
                     conn = Some(s);
-                    backoff = BACKOFF_MIN;
-                    warned = false;
                 }
                 Err(e) => {
                     // Warn once per outage; retries are silent.
@@ -154,19 +168,33 @@ fn run_writer(socket: &Path, rx: &Receiver<Frame>, c: &Counters, stop: &AtomicBo
             }
             continue;
         };
-        match rx.recv_timeout(TICK) {
-            Ok(frame) => match stream.write_frame(&frame) {
-                Ok(()) => {
-                    c.sent.fetch_add(1, Ordering::Relaxed);
-                }
-                Err(e) => {
+        let Some(frame) = unsent.take().or_else(|| {
+            let frames = queue.frames.lock().unwrap();
+            let wait = |f: &mut VecDeque<Frame>| f.is_empty() && !stop.load(Ordering::Relaxed);
+            let (mut frames, _) = queue.ready.wait_timeout_while(frames, TICK, wait).unwrap();
+            frames.pop_front()
+        }) else {
+            continue;
+        };
+        match stream.write_frame(&frame) {
+            // Only a write that went through ends the outage: a sidecar
+            // that accepts and then hangs up must not be retried in a loop.
+            Ok(()) => {
+                c.sent.fetch_add(1, Ordering::Relaxed);
+                backoff = BACKOFF_MIN;
+                warned = false;
+            }
+            Err(e) => {
+                if !warned {
                     log::warn!("afterglow: write to sidecar failed ({e}); reconnecting");
-                    c.lost.fetch_add(1, Ordering::Relaxed);
-                    conn = None;
+                    warned = true;
                 }
-            },
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => return,
+                c.failed_writes.fetch_add(1, Ordering::Relaxed);
+                unsent = Some(frame);
+                conn = None;
+                sleep_unless_stopped(backoff, stop);
+                backoff = (backoff * 2).min(BACKOFF_MAX);
+            }
         }
     }
 }
@@ -290,7 +318,7 @@ mod tests {
     #[test]
     fn drops_frames_when_sidecar_absent() {
         let path = sock_path("absent");
-        let s = FrameSender::spawn(path, 4).unwrap();
+        let s = FrameSender::spawn(path.clone(), 4).unwrap();
         let t = Instant::now();
         for slot in 1..=100 {
             s.send(&ff(slot));
@@ -300,9 +328,32 @@ mod tests {
         assert_eq!(st.sent, 0);
         assert_eq!(st.connects, 0);
         assert_eq!(st.dropped, 96, "queue is bounded at 4");
+        // What the sidecar gets when it comes back is the newest frames.
+        let l = UnixListener::bind(&path).unwrap();
+        let (mut c, _) = l.accept().unwrap();
+        let got: Vec<u64> = (0..4).map(|_| read_frame(&mut c).slot).collect();
+        assert_eq!(got, [97, 98, 99, 100]);
         let t = Instant::now();
         s.shutdown();
         assert!(t.elapsed() < Duration::from_secs(2), "shutdown hung");
+    }
+
+    /// Refuses a reconnect loop with no pause on a thread inside the
+    /// validator, when the sidecar accepts and then hangs up.
+    #[test]
+    fn backs_off_when_sidecar_hangs_up_after_accepting() {
+        let path = sock_path("hangup");
+        let l = UnixListener::bind(&path).unwrap();
+        thread::spawn(move || l.incoming().for_each(drop));
+        let s = FrameSender::spawn(path, 16).unwrap();
+        let t = Instant::now();
+        while t.elapsed() < Duration::from_millis(500) {
+            s.send(&ff(1));
+            thread::sleep(Duration::from_millis(1));
+        }
+        let connects = s.stats().connects;
+        assert!(connects <= 10, "{connects} reconnects in 500 ms");
+        s.shutdown();
     }
 
     #[test]
@@ -336,8 +387,8 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         let l = UnixListener::bind(&path).unwrap();
 
-        // Keep sending; frames written into the dead connection are lost,
-        // later ones reach the new listener.
+        // Keep sending; the frame whose write hit the dead connection is
+        // written again to the new one, so nothing is missing.
         let done = Arc::new(AtomicBool::new(false));
         let feeder = {
             let (s, done) = (s.clone(), done.clone());
@@ -356,7 +407,7 @@ mod tests {
         let second = read_frame(&mut c);
         done.store(true, Ordering::Relaxed);
         feeder.join().unwrap();
-        assert!(first.slot >= 2);
+        assert_eq!(first.slot, 2, "the frame that failed is resent");
         assert_eq!(second.slot, first.slot + 1, "in order after reconnect");
         assert!(s.stats().connects >= 2);
         Arc::try_unwrap(s).ok().unwrap().shutdown();

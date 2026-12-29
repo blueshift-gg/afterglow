@@ -10,6 +10,8 @@ pub struct Metrics {
     pub attestations_accepted: AtomicU64,
     /// Rejections, indexed by `Reject as usize`.
     pub rejected: [AtomicU64; Reject::ALL.len()],
+    /// Votes that signed a second message for a slot they had signed.
+    pub equivocations: AtomicU64,
     /// Signature checks that failed with the cached key and triggered a
     /// FalconKey refetch.
     pub falcon_key_refetches: AtomicU64,
@@ -67,6 +69,7 @@ impl Metrics {
             self.falcon_key_refetches.load(Relaxed)
         );
         for (name, kind, v) in [
+            ("equivocations_total", "counter", &self.equivocations),
             ("finalized_total", "counter", &self.finalized),
             ("finalize_giveups_total", "counter", &self.finalize_giveups),
             ("tx_failures_total", "counter", &self.tx_failures),

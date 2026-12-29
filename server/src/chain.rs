@@ -81,22 +81,19 @@ pub struct FalconKeyInfo {
 /// The vote program.
 pub const VOTE_PROGRAM: Pubkey =
     Pubkey::from_str_const("Vote111111111111111111111111111111111111111");
-/// `VoteStateVersions::V4` discriminant, and where its BLS key option sits
-/// (solana-vote-interface 10.0.0), as the program reads it.
-const VOTE_STATE_V4: u32 = 3;
-const VOTE_BLS_TAG: usize = 144;
-const VOTE_BLS_KEY: usize = 145;
-
-/// The compressed BLS key in vote account data, if it is a V4 vote state
-/// with one.
-pub fn parse_vote_bls_key(data: &[u8]) -> Option<[u8; 48]> {
-    if data.len() < VOTE_BLS_KEY + 48
-        || data[..4] != VOTE_STATE_V4.to_le_bytes()
-        || data[VOTE_BLS_TAG] != 1
-    {
-        return None;
+/// `Latest` from its account. One created before it carried the message
+/// reads as missing, so the server sends the `init_latest` that grows it,
+/// as it does for one that was never created.
+fn parse_latest(owner: &[u8; 32], data: &[u8]) -> Result<Option<LatestInfo>> {
+    if owner == &afterglow::ID && data.len() == afterglow::L_MESSAGE {
+        return Ok(None);
     }
-    data[VOTE_BLS_KEY..VOTE_BLS_KEY + 48].try_into().ok()
+    let l = Latest::parse(owner, data).map_err(|e| anyhow!("bad Latest: {e:?}"))?;
+    Ok(Some(LatestInfo {
+        slot: l.slot(),
+        quorum: Pubkey::new_from_array(*l.quorum()),
+        message_hash: *l.message_hash(),
+    }))
 }
 
 /// What `getSignatureStatuses` says about a sent transaction.
@@ -131,7 +128,7 @@ pub trait Chain: Send + Sync + 'static {
         vote: &Pubkey,
     ) -> impl Future<Output = Result<Option<FalconKeyInfo>>> + Send;
     /// The compressed BLS key of vote account `vote`; `None` if it is not a
-    /// V4 vote account with a BLS key.
+    /// vote account with a BLS key.
     fn vote_bls_key(&self, vote: &Pubkey) -> impl Future<Output = Result<Option<[u8; 48]>>> + Send;
     /// The program's `Latest` account; `None` before `init_latest`.
     fn latest(&self) -> impl Future<Output = Result<Option<LatestInfo>>> + Send;
@@ -322,7 +319,9 @@ impl Chain for RpcChain {
 
     async fn vote_bls_key(&self, vote: &Pubkey) -> Result<Option<[u8; 48]>> {
         Ok(match self.account(vote).await? {
-            Some((owner, data)) if owner == VOTE_PROGRAM.to_bytes() => parse_vote_bls_key(&data),
+            Some((owner, data)) if owner == VOTE_PROGRAM.to_bytes() => {
+                afterglow::vote_bls_key(&data).flatten()
+            }
             _ => None,
         })
     }
@@ -334,12 +333,7 @@ impl Chain for RpcChain {
         else {
             return Ok(None);
         };
-        let l = Latest::parse(&owner, &data).map_err(|e| anyhow!("bad Latest: {e:?}"))?;
-        Ok(Some(LatestInfo {
-            slot: l.slot(),
-            quorum: Pubkey::new_from_array(*l.quorum()),
-            message_hash: *l.message_hash(),
-        }))
+        parse_latest(&owner, &data)
     }
 
     async fn genesis(&self) -> Result<[u8; 32]> {
@@ -369,14 +363,19 @@ impl Chain for RpcChain {
             .call("getSignatureStatuses", json!([[sig.to_string()]]))
             .await?;
         Ok(match r.value.first() {
-            Some(Some(st)) if !st["err"].is_null() => TxStatus::Failed,
+            // Only a confirmed status counts, failed or not: a processed one
+            // may be on a fork that is dropped.
             Some(Some(st))
                 if matches!(
                     st["confirmationStatus"].as_str(),
                     Some("confirmed" | "finalized")
                 ) =>
             {
-                TxStatus::Ok
+                if st["err"].is_null() {
+                    TxStatus::Ok
+                } else {
+                    TxStatus::Failed
+                }
             }
             _ => TxStatus::Pending,
         })
@@ -513,6 +512,8 @@ mod tests {
                                     b'3' => json!({"err": {"InstructionError": [0, "Custom"]},
                                         "confirmationStatus": "confirmed"}),
                                     b'4' => json!({"err": null, "confirmationStatus": "processed"}),
+                                    b'6' => json!({"err": {"InstructionError": [0, "Custom"]},
+                                        "confirmationStatus": "processed"}),
                                     _ => Value::Null,
                                 })
                                 .collect();
@@ -612,6 +613,10 @@ mod tests {
         );
         let l = c.latest().await.unwrap().unwrap();
         assert_eq!((l.slot, l.message_hash), (99, [4; 32]));
+        // A Latest from before the message was added: missing, not an error.
+        let old = vec![0u8; afterglow::L_MESSAGE];
+        assert_eq!(parse_latest(&afterglow::ID, &old).unwrap(), None);
+        assert!(parse_latest(&afterglow::ID, &old[..40]).is_err());
         assert_eq!(
             c.stake_set(5).await.unwrap().unwrap().table,
             Pubkey::new_from_array(STAKES_CURRENT)
@@ -630,9 +635,9 @@ mod tests {
         v4[..4].copy_from_slice(&3u32.to_le_bytes());
         v4[144] = 1;
         v4[145..193].fill(5);
-        assert_eq!(parse_vote_bls_key(&v4), Some([5; 48]));
+        assert_eq!(afterglow::vote_bls_key(&v4), Some(Some([5; 48])));
         v4[144] = 0;
-        assert_eq!(parse_vote_bls_key(&v4), None);
+        assert_eq!(afterglow::vote_bls_key(&v4), Some(None));
         assert_eq!(c.vote_bls_key(&vote).await.unwrap(), None);
         assert_eq!(c.balance(&vote).await.unwrap(), 777);
         // The mock keys statuses by the signature's first base58 character.
@@ -647,6 +652,8 @@ mod tests {
             (b'3', TxStatus::Failed),
             (b'4', TxStatus::Pending),
             (b'5', TxStatus::Pending),
+            // Failed on a fork that may be dropped: not failed yet.
+            (b'6', TxStatus::Pending),
         ] {
             assert_eq!(c.confirm(&sig_starting(ch)).await.unwrap(), want);
         }

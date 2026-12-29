@@ -106,9 +106,17 @@ impl FooterSource for SocketSource {
                 biased;
                 r = conn.read(&mut self.buf[self.filled..]) => r,
                 a = self.listener.accept() => {
-                    if let Ok((intruder, _)) = a {
-                        drop(intruder);
-                        tracing::warn!("refused a second connection while the plugin is connected");
+                    match a {
+                        Ok((intruder, _)) => {
+                            drop(intruder);
+                            tracing::warn!("refused a second connection while the plugin is connected");
+                        }
+                        // Out of file descriptors, say: the listener stays
+                        // ready, so pause instead of spinning on it.
+                        Err(e) => {
+                            tracing::warn!("accept: {e}");
+                            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                        }
                     }
                     continue;
                 }

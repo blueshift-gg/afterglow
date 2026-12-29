@@ -1,6 +1,8 @@
 //! Purger: drops candidates older than `MAX_AGE` slots and closes the quorum
-//! accounts this server opened once a newer checkpoint is `Latest` (the
-//! program's condition for `close`), returning their rent to the payer.
+//! accounts this server opened once `Latest` is `MAX_AGE` slots past them,
+//! returning their rent to the payer. (The program allows `close` as soon
+//! as `Latest` is newer; waiting keeps a quorum readable for anyone who
+//! read `Latest` just before it moved on.)
 //! Failed closes back off exponentially. At startup, [`recover_opened`]
 //! finds the quorums the payer opened before a restart.
 
@@ -13,7 +15,7 @@ use afterglow_client::tx::LIGHT_CU;
 use anyhow::Result;
 
 use crate::chain::Chain;
-use crate::state::{Opened, State};
+use crate::state::{Opened, State, MAX_AGE};
 use crate::tx::{send, Payer, Sent};
 
 /// Rebuilds the list of quorums the payer opened from the chain; returns
@@ -55,28 +57,38 @@ pub async fn tick(state: &State, chain: &impl Chain, payer: Option<&Payer>) -> R
         .lock()
         .opened
         .iter()
-        .filter(|(_, o)| o.slot < latest.slot && o.failures.ready(now))
+        .filter(|(_, o)| o.slot.saturating_add(MAX_AGE) < latest.slot && o.failures.ready(now))
         .map(|(a, o)| (*a, o.slot))
         .collect();
     let me = payer.pubkey();
     let mut closed = 0;
     for (addr, qslot) in due {
-        let ours = match chain.quorum_account(&addr).await? {
-            Some(data) => Quorum::parse(&ID, &data)
-                .is_ok_and(|q| q.opener() == &me.to_bytes() && q.slot() == qslot),
-            None => false,
+        // An RPC failure on one quorum must not keep the rest open.
+        let account = match chain.quorum_account(&addr).await {
+            Ok(a) => a,
+            Err(e) => {
+                tracing::warn!(quorum = %addr, "rpc: {e:#}");
+                continue;
+            }
         };
+        let ours = account.is_some_and(|data| {
+            Quorum::parse(&ID, &data)
+                .is_ok_and(|q| q.opener() == &me.to_bytes() && q.slot() == qslot)
+        });
         if !ours {
             // Already closed (or never landed): nothing to reclaim.
             state.lock().opened.remove(&addr);
             continue;
         }
-        match send(state, chain, payer, &[ix::close(&addr, &me)], LIGHT_CU).await? {
-            Sent::Ok(_) => {
+        match send(state, chain, payer, &[ix::close(&addr, &me)], LIGHT_CU).await {
+            Ok(Sent::Ok(_)) => {
                 state.lock().opened.remove(&addr);
                 closed += 1;
             }
-            Sent::Failed(_) | Sent::Unconfirmed(_) => {
+            other => {
+                if let Err(e) = other {
+                    tracing::warn!(quorum = %addr, "close: {e:#}");
+                }
                 let mut g = state.lock();
                 if let Some(o) = g.opened.get_mut(&addr) {
                     let mut f = o.failures;

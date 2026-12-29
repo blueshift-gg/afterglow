@@ -8,21 +8,14 @@ use pinocchio::{
 };
 use pinocchio_system::instructions::{Allocate, Assign, CreateAccount, Transfer};
 use afterglow::{
-    cancel_message, recovery_message, register_message, reregister_message, rotate_message,
-    BLS_SIG_LEN, FALCON_KEY_DISC, FALCON_KEY_LEN, FALCON_PK_LEN, FALCON_SEED, FALCON_SIG_LEN,
-    FK_BLS_RECOVERY, FK_BUMP, FK_COUNTER, FK_PENDING_EPOCH, FK_PENDING_HASH, FK_PREPARED,
-    FK_REGISTERED_SLOT, FK_VOTE, HINTS_LEN, PREPARED_LEN, REREGISTER_DELAY_EPOCHS,
+    cancel_message, recovery_message, register_message, reregister_message, reregister_ready,
+    rotate_message, BLS_SIG_LEN, FALCON_KEY_DISC, FALCON_KEY_LEN, FALCON_PK_LEN, FALCON_SEED,
+    FALCON_SIG_LEN, FK_BLS_RECOVERY, FK_BUMP, FK_COUNTER, FK_PENDING_EPOCH, FK_PENDING_HASH,
+    FK_PREPARED, FK_REGISTERED_SLOT, FK_VOTE, HINTS_LEN, PREPARED_LEN,
 };
 use solana_falcon512::{Falcon512PreparedPubkey, Falcon512Pubkey, Falcon512Signature};
 
 use crate::{bls, Error, VOTE_PROGRAM_ID};
-
-/// `VoteStateV4` discriminant.
-const VOTE_STATE_V4: u32 = 3;
-/// Offset of the `Option<[u8; 48]>` BLS key tag in `VoteStateV4`
-/// (solana-vote-interface 10.0.0); the key follows it.
-const VOTE_BLS_TAG: usize = 144;
-const VOTE_BLS_KEY: usize = 145;
 
 /// The vote account's compressed BLS public key.
 fn vote_bls_key(vote: &AccountView) -> Result<[u8; 48], Error> {
@@ -30,13 +23,9 @@ fn vote_bls_key(vote: &AccountView) -> Result<[u8; 48], Error> {
         return Err(Error::NotVoteAccount);
     }
     let d = vote.try_borrow().map_err(|_| Error::NotVoteAccount)?;
-    if d.len() < VOTE_BLS_KEY + 48 || d[..4] != VOTE_STATE_V4.to_le_bytes() {
-        return Err(Error::NotVoteAccount);
-    }
-    if d[VOTE_BLS_TAG] != 1 {
-        return Err(Error::NoBlsKey);
-    }
-    Ok(d[VOTE_BLS_KEY..VOTE_BLS_KEY + 48].try_into().unwrap())
+    afterglow::vote_bls_key(&d)
+        .ok_or(Error::NotVoteAccount)?
+        .ok_or(Error::NoBlsKey)
 }
 
 /// The Falcon key in prepared (NTT) form, as stored.
@@ -261,14 +250,25 @@ pub fn request_reregister(
     if vote.address().as_array() != &stored_vote {
         return Err(Error::VoteMismatch.into());
     }
-    if falcon_key.try_borrow()?[FK_BLS_RECOVERY] == 0 {
-        return Err(Error::RecoveryDisabled.into());
+    let epoch = Clock::get()?.epoch;
+    {
+        let d = falcon_key.try_borrow()?;
+        if d[FK_BLS_RECOVERY] == 0 {
+            return Err(Error::RecoveryDisabled.into());
+        }
+        // One request per epoch while it is pending. Each request bumps the
+        // counter the Falcon actions sign over, so without this whoever
+        // holds the BLS key could outrun every one of them, forever.
+        if d[FK_PENDING_HASH..FK_PENDING_HASH + 32] != [0u8; 32]
+            && le_u64(&d, FK_PENDING_EPOCH) == epoch
+        {
+            return Err(Error::TooEarly.into());
+        }
     }
     let bls_pk = vote_bls_key(vote)?;
     let msg = reregister_message(program_id.as_array(), &stored_vote, hash, counter);
     bls::verify_bls(&bls_pk, &msg, sig, hints)?;
 
-    let epoch = Clock::get()?.epoch;
     let mut d = falcon_key.try_borrow_mut()?;
     d[FK_PENDING_HASH..FK_PENDING_HASH + 32].copy_from_slice(hash);
     d[FK_PENDING_EPOCH..FK_PENDING_EPOCH + 8].copy_from_slice(&epoch.to_le_bytes());
@@ -310,7 +310,8 @@ pub fn cancel_reregister(
 }
 
 /// Accounts: falcon_key (writable). Data: `new_pk[897]`. Permissionless once
-/// the delay has passed; the key must match the pending hash.
+/// the delay has passed; the key must match the pending hash. Bumps the
+/// counter like every other key change, so it names one key for good.
 pub fn finish_reregister(
     program_id: &Address,
     accounts: &mut [AccountView],
@@ -322,10 +323,10 @@ pub fn finish_reregister(
     if data.len() != FALCON_PK_LEN {
         return Err(Error::BadInstruction.into());
     }
-    load_key(program_id, falcon_key)?;
+    let (_, counter) = load_key(program_id, falcon_key)?;
     let pending = pending_hash(falcon_key)?;
     let pending_epoch = le_u64(&falcon_key.try_borrow()?, FK_PENDING_EPOCH);
-    if Clock::get()?.epoch < pending_epoch.saturating_add(REREGISTER_DELAY_EPOCHS) {
+    if !reregister_ready(pending_epoch, Clock::get()?.epoch) {
         return Err(Error::TooEarly.into());
     }
     if bls::sha256(&[data]) != pending {
@@ -333,7 +334,9 @@ pub fn finish_reregister(
     }
     let prepared = prepare_falcon(data)?;
     let mut d = falcon_key.try_borrow_mut()?;
-    install_key(&mut d, &prepared)
+    install_key(&mut d, &prepared)?;
+    bump_counter(&mut d, counter);
+    Ok(())
 }
 
 /// Accounts: falcon_key (writable). Data: `enabled u8 ‖ falcon_sig[666]`.

@@ -6,13 +6,19 @@
 //! epoch; bit `i` of a quorum's bitmap is rank `i` of that stake set. There
 //! are no age checks: staleness is handled offchain.
 
-use pinocchio::{cpi::Seed, error::ProgramError, AccountView, Address, ProgramResult};
+use pinocchio::{
+    cpi::Seed,
+    error::ProgramError,
+    sysvars::{rent::Rent, Sysvar},
+    AccountView, Address, ProgramResult, Resize,
+};
+use pinocchio_system::instructions::Transfer;
 use afterglow::stakes::{StakeSet, StakesError};
 use afterglow::{
     quorum_len, FalconKey, Quorum, FALCON_SIG_LEN, LATEST_DISC, LATEST_LEN, LATEST_SEED, L_BUMP,
-    L_MESSAGE_HASH, L_QUORUM, L_SLOT, MAX_VERIFY, MESSAGE_LEN, PREPARED_LEN, QUORUM_DISC,
-    QUORUM_SEED, Q_BITMAP, Q_BITMAP_LEN, Q_BUMP, Q_EPOCH, Q_MESSAGE, Q_OPENER, Q_SIGNED, Q_SIGNERS,
-    Q_SLOT, Q_STATUS, Q_TABLE, Q_TOTAL, THRESHOLD_BPS,
+    L_MESSAGE, L_MESSAGE_HASH, L_QUORUM, L_SLOT, MAX_VERIFY, MESSAGE_HEADER, MESSAGE_LEN,
+    MESSAGE_SLOT, PREPARED_LEN, QUORUM_DISC, QUORUM_SEED, Q_BITMAP, Q_BITMAP_LEN, Q_BUMP, Q_EPOCH,
+    Q_MESSAGE, Q_OPENER, Q_SIGNED, Q_SIGNERS, Q_SLOT, Q_STATUS, Q_TABLE, Q_TOTAL, THRESHOLD_BPS,
 };
 use solana_falcon512::{Falcon512PreparedPubkey, Falcon512Signature};
 
@@ -20,8 +26,6 @@ use crate::{bls, registry::create_pda, Error};
 
 /// One verify item: `rank u16 LE ‖ signature[666]`.
 const ITEM_LEN: usize = 2 + FALCON_SIG_LEN;
-/// The slot sits at bytes 54..62 of Afterglow's attestation message.
-const MESSAGE_SLOT: usize = 54;
 
 /// `MINIMUM_SLOTS_PER_EPOCH` of Agave's `EpochSchedule`.
 const MINIMUM_SLOTS_PER_EPOCH: u64 = 32;
@@ -84,7 +88,8 @@ fn stake_set<'a>(table: &AccountView, data: &'a [u8], epoch: u64) -> Result<Stak
             }
         },
     )?;
-    if s.is_empty() {
+    // No stake at all would make an empty quorum final.
+    if s.is_empty() || s.total_stake() == 0 {
         return Err(Error::TableNotFinal);
     }
     if s.epoch() != epoch {
@@ -119,7 +124,8 @@ fn latest_slot(program_id: &Address, latest: &AccountView) -> Result<u64, Error>
 }
 
 /// Accounts: payer (signer, writable), latest PDA (writable), system program.
-/// Creates `["latest"]` with slot 0 and zero quorum and hash.
+/// Creates `["latest"]` with slot 0 and zero quorum, hash and message. A
+/// `Latest` created before it carried the message is grown in place.
 pub fn init_latest(
     program_id: &Address,
     accounts: &mut [AccountView],
@@ -138,6 +144,19 @@ pub fn init_latest(
     if latest.address() != &expected {
         return Err(Error::WrongPda.into());
     }
+    if latest.owned_by(program_id) && latest.data_len() == L_MESSAGE {
+        let rent = Rent::get()?.try_minimum_balance(LATEST_LEN)?;
+        let short = rent.saturating_sub(latest.lamports());
+        if short > 0 {
+            Transfer {
+                from: payer,
+                to: latest,
+                lamports: short,
+            }
+            .invoke()?;
+        }
+        return latest.resize(LATEST_LEN);
+    }
     if latest.data_len() != 0 || !latest.owned_by(&pinocchio_system::ID) {
         return Err(Error::AlreadyInitialized.into());
     }
@@ -152,13 +171,14 @@ pub fn init_latest(
 
 /// Accounts: payer (signer, writable), quorum PDA (writable), epoch-stakes
 /// `current` or `previous` (whichever holds the slot's epoch), system
-/// program. Data: the 126-byte message. The account's address is recorded in
-/// the quorum's `table` field.
+/// program. Data: the 126-byte message, which must start with
+/// `MESSAGE_HEADER`. The account's address is recorded in the quorum's
+/// `table` field.
 pub fn open(program_id: &Address, accounts: &mut [AccountView], data: &[u8]) -> ProgramResult {
     let [payer, quorum, table, _system, ..] = accounts else {
         return Err(ProgramError::NotEnoughAccountKeys);
     };
-    if data.len() != MESSAGE_LEN {
+    if data.len() != MESSAGE_LEN || data[..MESSAGE_HEADER.len()] != MESSAGE_HEADER {
         return Err(Error::BadInstruction.into());
     }
     if !payer.is_signer() {
@@ -293,6 +313,7 @@ pub fn verify(program_id: &Address, accounts: &mut [AccountView], data: &[u8]) -
             ld[L_SLOT..L_SLOT + 8].copy_from_slice(&slot.to_le_bytes());
             ld[L_QUORUM..L_QUORUM + 32].copy_from_slice(quorum_key.as_ref());
             ld[L_MESSAGE_HASH..L_MESSAGE_HASH + 32].copy_from_slice(&bls::sha256(&[&msg]));
+            ld[L_MESSAGE..L_MESSAGE + MESSAGE_LEN].copy_from_slice(&msg);
         }
     }
     Ok(())

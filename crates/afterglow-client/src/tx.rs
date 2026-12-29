@@ -8,14 +8,16 @@ use solana_signer::Signer;
 
 pub const MAX_TX_LEN: usize = 4096;
 
-/// Measured: 5-signature verify peaks near 917k CU; the limit leaves ~30%
-/// headroom. The priority fee is a fixed total (not per CU), so a higher
-/// limit costs nothing.
-pub const VERIFY_CU: u32 = 1_200_000;
-/// Measured: register and request_reregister peak near 1.09M CU with an
-/// unexplained spread, so this requests the 1.4M cap (free without a
-/// priority fee).
-pub const REGISTER_CU: u32 = 1_400_000;
+/// The CU limit for a `verify` of `signatures` items. Measured: one
+/// signature costs 175k-190k CU (a 5-signature batch peaks near 938k in
+/// Mollusk), so 240k each leaves about 25% headroom. Sized by batch because
+/// the cluster schedules and packs blocks by the limit requested.
+pub fn verify_cu(signatures: usize) -> u32 {
+    signatures as u32 * 240_000
+}
+/// Measured: register costs 275k-302k CU live and 290k in Mollusk,
+/// request_reregister 226k; the limit is 1.5x the peak.
+pub const REGISTER_CU: u32 = 450_000;
 /// Measured: rotate costs about 231k CU.
 pub const ROTATE_CU: u32 = 300_000;
 /// Open, close, init_latest, cancel/finish/recovery are light; this covers
@@ -23,7 +25,7 @@ pub const ROTATE_CU: u32 = 300_000;
 pub const LIGHT_CU: u32 = 300_000;
 
 /// Loaded-accounts-data limit for every afterglow transaction. The program's
-/// own ProgramData account (about 195 KB) counts against it, on top of the
+/// own ProgramData account (about 292 KB) counts against it, on top of the
 /// quorum, stake account (about 30 KB for 690 validators), latest and 5
 /// keys; 128 KiB
 /// failed live with `MaxLoadedAccountsDataSizeExceeded`.

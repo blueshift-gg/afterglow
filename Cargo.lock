@@ -47,6 +47,7 @@ dependencies = [
 name = "afterglow-core"
 version = "0.1.0"
 dependencies = [
+ "afterglow",
  "afterglow-client",
  "serde",
  "serde_json",
@@ -115,6 +116,7 @@ dependencies = [
  "solana-pubkey 4.4.0",
  "solana-signer",
  "solana-svm",
+ "solana-vote-interface",
 ]
 
 [[package]]
@@ -129,6 +131,7 @@ dependencies = [
  "base64 0.22.1",
  "bs58",
  "clap",
+ "futures-util",
  "hex",
  "http-body-util",
  "pqcrypto-falcon",

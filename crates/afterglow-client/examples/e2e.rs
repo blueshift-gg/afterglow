@@ -427,12 +427,6 @@ fn feature_active(rpc: &Rpc, feature: &str) -> Res<bool> {
 
 const INIT_V2_FEATURE: &str = "VoteAccount1nitia1izeV211111111111111111111";
 
-/// The compressed BLS key stored in a `VoteStateV4` account, if any.
-fn vote_bls_key(data: &[u8]) -> Option<[u8; 48]> {
-    (data.len() >= 193 && data[..4] == 3u32.to_le_bytes() && data[144] == 1)
-        .then(|| data[145..193].try_into().unwrap())
-}
-
 fn register(
     rpc: &Rpc,
     payer: &Keypair,
@@ -552,7 +546,7 @@ fn local_validators(
     let (_, data) = rpc
         .account(&bootstrap_vote)?
         .ok_or("bootstrap vote account")?;
-    if vote_bls_key(&data)
+    if afterglow::vote_bls_key(&data).flatten()
         != Some(
             registration::bls_keypair(&bootstrap_voter)
                 .public
@@ -938,7 +932,7 @@ fn local(rpc: &Rpc, ledger: &Path, dir: &Path, epoch_stakes_bin: &Path) -> Res<(
                 &payer,
                 &[ix::verify(&quorum, &table_addr, items)],
                 rpc.blockhash()?,
-                tx::VERIFY_CU,
+                tx::verify_cu(items.len()),
                 tx::DEFAULT_LOADED_DATA_LIMIT,
                 0,
             )?;
@@ -1040,7 +1034,7 @@ fn devnet(rpc: &Rpc, payer_path: &Path, dir: &Path, create_only: bool) -> Res<()
         rpc.send(label, &raw, &mut log)?;
     }
     let (_, data) = rpc.account(&vote)?.ok_or("vote account")?;
-    if vote_bls_key(&data)
+    if afterglow::vote_bls_key(&data).flatten()
         != Some(
             registration::bls_keypair(&voter)
                 .public

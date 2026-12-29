@@ -1,6 +1,7 @@
 //! `afterglow-sidecar`: signs each 64-slot window's finalized checkpoint with
 //! the validator's Falcon-512 key and posts it to the Afterglow server. Also
-//! the one-shot key commands (keygen, register, rotate, BLS recovery).
+//! the one-shot key commands (keygen, register, rotate, BLS recovery,
+//! re-registration).
 
 mod commands;
 mod config;
@@ -17,15 +18,18 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand};
 use solana_pubkey::Pubkey;
+use tokio::signal::unix::{signal, SignalKind};
 use tokio::sync::watch;
 
 use crate::config::{parse_hash, Config};
 use crate::poster::Poster;
 use crate::run::{run_loop, serve_http, Metrics};
-use crate::signer::{FalconKeypair, Signer};
+use crate::signer::{FalconKeypair, HighWater, Signer};
 use crate::source::SocketSource;
 
 const DEFAULT_CONFIG: &str = "/etc/afterglow/sidecar.toml";
+/// How often `run` looks at its own FalconKey (when `rpc` is set).
+const KEY_CHECK_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
 
 #[derive(Parser)]
 #[command(name = "afterglow-sidecar", version, about)]
@@ -66,6 +70,7 @@ enum Cmd {
     Rotate {
         #[command(flatten)]
         key: KeyCmd,
+        /// The new key file; only its `.pub` is read.
         #[arg(long)]
         new_falcon: PathBuf,
     },
@@ -78,6 +83,45 @@ enum Cmd {
     DisableBlsRecovery {
         #[command(flatten)]
         key: KeyCmd,
+    },
+    /// Refuse a pending re-registration, signed by the current Falcon key.
+    CancelReregister {
+        #[command(flatten)]
+        key: KeyCmd,
+    },
+    /// Lost Falcon key: ask, with the voter's BLS key, to install a new one
+    /// two epochs from now.
+    RequestReregister {
+        /// Authorized-voter keypair file (JSON).
+        #[arg(long)]
+        voter: PathBuf,
+        #[arg(long)]
+        vote: Pubkey,
+        /// The new key file; only its `.pub` is read.
+        #[arg(long)]
+        new_falcon: PathBuf,
+        /// Server to submit to (required unless --out is given).
+        #[arg(long, required_unless_present = "out")]
+        server: Option<String>,
+        /// JSON-RPC URL, to read the FalconKey counter (or give --counter).
+        #[arg(long, required_unless_present = "counter")]
+        rpc: Option<String>,
+        /// The FalconKey's current counter, for a host with no network.
+        #[arg(long)]
+        counter: Option<u64>,
+        /// Write the signed request here instead of posting it.
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Install the requested key once the two epochs have passed.
+    FinishReregister {
+        #[arg(long)]
+        vote: Pubkey,
+        /// The new key file; only its `.pub` is read.
+        #[arg(long)]
+        new_falcon: PathBuf,
+        #[arg(long)]
+        server: String,
     },
 }
 
@@ -138,6 +182,32 @@ async fn main() -> Result<()> {
         Cmd::Rotate { key, new_falcon } => commands::rotate(&key.into(), &new_falcon).await,
         Cmd::EnableBlsRecovery { key } => commands::set_bls_recovery(&key.into(), true).await,
         Cmd::DisableBlsRecovery { key } => commands::set_bls_recovery(&key.into(), false).await,
+        Cmd::CancelReregister { key } => commands::cancel_reregister(&key.into()).await,
+        Cmd::RequestReregister {
+            voter,
+            vote,
+            new_falcon,
+            server,
+            rpc,
+            counter,
+            out,
+        } => {
+            commands::request_reregister(&commands::ReregisterArgs {
+                voter,
+                vote,
+                new_falcon,
+                server,
+                rpc,
+                counter,
+                out,
+            })
+            .await
+        }
+        Cmd::FinishReregister {
+            vote,
+            new_falcon,
+            server,
+        } => commands::finish_reregister(&vote, &new_falcon, &server).await,
     }
 }
 
@@ -151,6 +221,10 @@ async fn run(cfg: Config) -> Result<()> {
             .context("fetching genesis hash")?,
         (None, None) => unreachable!("checked by Config::load"),
     };
+    let registered = falcon.prepared()?;
+    // Before the socket: binding replaces a socket file, and the key lock
+    // this takes is what turns a second sidecar away.
+    let mut mark = HighWater::load(&cfg.falcon_key, &vote)?;
     // Fail on an unusable socket before starting anything else.
     let src = SocketSource::bind(&cfg.socket)?;
     let signer = Signer {
@@ -160,14 +234,39 @@ async fn run(cfg: Config) -> Result<()> {
     };
     let metrics = Arc::new(Metrics::default());
     serve_http(cfg.metrics_bind, metrics.clone()).await?;
+    if let Some(rpc) = cfg.rpc.clone() {
+        let metrics = metrics.clone();
+        tokio::spawn(async move {
+            loop {
+                // A stalled connection must not end the checks for good.
+                if tokio::time::timeout(
+                    KEY_CHECK_EVERY,
+                    run::check_key(&rpc, &vote, &registered, &metrics),
+                )
+                .await
+                .is_err()
+                {
+                    tracing::warn!("checking the FalconKey: timed out");
+                }
+                tokio::time::sleep(KEY_CHECK_EVERY).await;
+            }
+        });
+    } else {
+        tracing::warn!(
+            "no `rpc` configured: a pending re-registration of the Falcon key will not be noticed"
+        );
+    }
     let (tip_tx, tip_rx) = watch::channel(0u64);
     let mut poster = Poster::new(&cfg.server, tip_rx, metrics.clone());
     tracing::info!(%vote, server = %cfg.server, "afterglow-sidecar running");
 
     tracing::info!(path = %cfg.socket.display(), "waiting for afterglow-plugin");
+    // SIGTERM is what `systemctl stop` sends.
+    let mut term = signal(SignalKind::terminate()).context("SIGTERM handler")?;
     let result = tokio::select! {
-        r = run_loop(src, &signer, &mut poster, &tip_tx, &metrics) => r,
+        r = run_loop(src, &signer, &mut mark, &mut poster, &tip_tx, &metrics) => r,
         _ = tokio::signal::ctrl_c() => Ok(()),
+        _ = term.recv() => Ok(()),
     };
     tracing::info!("shutting down");
     result

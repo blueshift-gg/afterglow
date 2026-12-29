@@ -1,17 +1,10 @@
 //! The 126-byte attestation message a validator signs with its Falcon key.
 
-/// Domain separation tag prefixed to every attestation message.
-pub const ATTESTATION_DOMAIN: &[u8; 21] = b"afterglow-attestation";
-/// Attestation message format version.
-pub const ATTESTATION_VERSION: u8 = 1;
-/// Length of [`Attestation::message_bytes`].
-pub const MESSAGE_LEN: usize = 126;
-
-const VERSION_AT: usize = 21;
-const GENESIS_AT: usize = 22;
-const SLOT_AT: usize = 54;
-const BLOCK_ID_AT: usize = 62;
-const BANK_HASH_AT: usize = 94;
+use afterglow::{
+    MESSAGE_BANK_HASH as BANK_HASH_AT, MESSAGE_BLOCK_ID as BLOCK_ID_AT,
+    MESSAGE_GENESIS as GENESIS_AT, MESSAGE_SLOT as SLOT_AT,
+};
+pub use afterglow::{MESSAGE_HEADER, MESSAGE_LEN};
 
 /// A validator's claim about a slot's block id and bank hash.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -25,8 +18,7 @@ impl Attestation {
     /// `domain(21) ‖ version(1) ‖ genesis(32) ‖ slot LE(8) ‖ block_id(32) ‖ bank_hash(32)`
     pub fn message_bytes(&self, genesis_hash: &[u8; 32]) -> [u8; MESSAGE_LEN] {
         let mut m = [0u8; MESSAGE_LEN];
-        m[..VERSION_AT].copy_from_slice(ATTESTATION_DOMAIN);
-        m[VERSION_AT] = ATTESTATION_VERSION;
+        m[..GENESIS_AT].copy_from_slice(&MESSAGE_HEADER);
         m[GENESIS_AT..SLOT_AT].copy_from_slice(genesis_hash);
         m[SLOT_AT..BLOCK_ID_AT].copy_from_slice(&self.slot.to_le_bytes());
         m[BLOCK_ID_AT..BANK_HASH_AT].copy_from_slice(&self.block_id);
@@ -37,10 +29,7 @@ impl Attestation {
     /// Inverse of [`Attestation::message_bytes`]. `None` if the domain,
     /// version or genesis hash does not match.
     pub fn parse(msg: &[u8; MESSAGE_LEN], genesis_hash: &[u8; 32]) -> Option<Attestation> {
-        if &msg[..VERSION_AT] != ATTESTATION_DOMAIN
-            || msg[VERSION_AT] != ATTESTATION_VERSION
-            || &msg[GENESIS_AT..SLOT_AT] != genesis_hash
-        {
+        if msg[..GENESIS_AT] != MESSAGE_HEADER || &msg[GENESIS_AT..SLOT_AT] != genesis_hash {
             return None;
         }
         Some(Attestation {

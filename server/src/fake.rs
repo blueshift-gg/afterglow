@@ -115,6 +115,10 @@ pub struct FakeState {
     pub statuses: HashMap<Signature, TxStatus>,
     /// Instructions with these tags fail.
     pub fail_tags: HashSet<u8>,
+    /// `confirm` answers pending until this many transactions were processed.
+    pub confirm_after_sent: usize,
+    /// The next this many `quorum_account` reads find nothing.
+    pub miss_quorum_reads: usize,
     pub balance: u64,
     pub block_height: u64,
     /// Number of `latest_blockhash` calls (each returns a new hash).
@@ -146,6 +150,8 @@ impl FakeChain {
                 sent: Vec::new(),
                 sends: 0,
                 drop_sends: 0,
+                confirm_after_sent: 0,
+                miss_quorum_reads: 0,
                 accounts: HashMap::new(),
                 statuses: HashMap::new(),
                 fail_tags: HashSet::new(),
@@ -388,7 +394,7 @@ impl FakeState {
                 let (prepared, counter) = w.falcon_keys[&vote];
                 let meta = w.key_meta.get(&vote).copied().unwrap_or_default();
                 let v = vote.to_bytes();
-                let (new_key, bump, new_meta) = match tag {
+                let (new_key, new_meta) = match tag {
                     ROTATE => {
                         let pk = d.get(..FALCON_PK_LEN).ok_or("BadInstruction")?;
                         let new = prepare_falcon(pk).ok_or("BadFalconKey")?;
@@ -398,7 +404,6 @@ impl FakeState {
                         }
                         (
                             new,
-                            true,
                             KeyMeta {
                                 pending: None,
                                 ..meta
@@ -413,7 +418,6 @@ impl FakeState {
                         }
                         (
                             prepared,
-                            true,
                             KeyMeta {
                                 pending: None,
                                 ..meta
@@ -429,7 +433,6 @@ impl FakeState {
                         let pending = if enabled { meta.pending } else { None };
                         (
                             prepared,
-                            true,
                             KeyMeta {
                                 pending,
                                 bls_recovery: enabled,
@@ -438,7 +441,7 @@ impl FakeState {
                     }
                     _ => {
                         let (hash, epoch) = meta.pending.ok_or("NoPending")?;
-                        if epoch_now < epoch + REREGISTER_DELAY_EPOCHS {
+                        if !reregister_ready(epoch, epoch_now) {
                             return Err("TooEarly");
                         }
                         if sha256(d) != hash {
@@ -447,7 +450,6 @@ impl FakeState {
                         let new = prepare_falcon(d).ok_or("BadFalconKey")?;
                         (
                             new,
-                            false,
                             KeyMeta {
                                 pending: None,
                                 ..meta
@@ -455,8 +457,7 @@ impl FakeState {
                         )
                     }
                 };
-                w.falcon_keys
-                    .insert(vote, (new_key, counter + u64::from(bump)));
+                w.falcon_keys.insert(vote, (new_key, counter + 1));
                 w.key_meta.insert(vote, new_meta);
             }
             REQUEST_REREGISTER => {
@@ -471,6 +472,9 @@ impl FakeState {
                 let meta = w.key_meta.get(&vote).copied().unwrap_or_default();
                 if !meta.bls_recovery {
                     return Err("RecoveryDisabled");
+                }
+                if meta.pending.is_some_and(|(_, e)| e == epoch_now) {
+                    return Err("TooEarly");
                 }
                 let hash: [u8; 32] = d[..32].try_into().unwrap();
                 let bls = self.bls_keys.get(&vote).ok_or("NoBlsKey")?;
@@ -599,11 +603,20 @@ impl Chain for FakeChain {
     }
 
     async fn confirm(&self, sig: &Signature) -> Result<TxStatus> {
-        Ok(self.with(|s| s.statuses.get(sig).copied().unwrap_or(TxStatus::Pending)))
+        Ok(self.with(|s| match s.statuses.get(sig) {
+            Some(st) if s.sent.len() >= s.confirm_after_sent => *st,
+            _ => TxStatus::Pending,
+        }))
     }
 
     async fn quorum_account(&self, addr: &Pubkey) -> Result<Option<Vec<u8>>> {
-        Ok(self.with(|s| s.accounts.get(addr).cloned()))
+        Ok(self.with(|s| {
+            if s.miss_quorum_reads > 0 {
+                s.miss_quorum_reads -= 1;
+                return None;
+            }
+            s.accounts.get(addr).cloned()
+        }))
     }
 
     async fn latest_blockhash(&self) -> Result<([u8; 32], u64)> {
