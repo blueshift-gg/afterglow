@@ -91,8 +91,7 @@ impl Env {
 fn attestation(slot: u64, block: u8) -> Attestation {
     Attestation {
         slot,
-        block_id: [block; 32],
-        bank_hash: [block.wrapping_add(1); 32],
+        bank_hash: [block; 32],
     }
 }
 
@@ -149,7 +148,7 @@ async fn rejects_bad_encoding() {
     let mut bad_vote = good.clone();
     bad_vote.vote = "not-base58!".into();
     let mut short_msg = good.clone();
-    short_msg.message.truncate(250);
+    short_msg.message.truncate(good.message.len() - 2);
     let mut short_sig = good.clone();
     short_sig.signature.truncate(1000);
     let mut bad_prefix = good.clone();
@@ -249,13 +248,21 @@ async fn rejects_unstaked_vote() {
 }
 
 #[tokio::test]
-async fn rejects_unregistered_vote() {
+async fn rejects_vote_not_registered_by_the_checkpoint() {
     let e = Env::new(&[1]);
+    let v = &e.vals[0];
     e.chain.with(|c| c.falcon_keys.clear());
+    assert_eq!(e.accept(post(v, TIP, 1)).await, Err(Reject::NotRegistered));
+    // Registered at the tip: nothing it signs from before counts.
+    e.chain.with(|c| {
+        c.falcon_keys.insert(v.vote, (v.prepared, 1));
+        c.key_meta.entry(v.vote).or_default().registered_slot = TIP;
+    });
     assert_eq!(
-        e.accept(post(&e.vals[0], TIP, 1)).await,
+        e.accept(post(v, TIP - 1, 1)).await,
         Err(Reject::NotRegistered)
     );
+    e.accept(post(v, TIP, 1)).await.unwrap();
 }
 
 #[tokio::test]
@@ -361,11 +368,60 @@ async fn global_refetch_budget_limits_key_fetches() {
     assert_eq!(e.chain.with(|c| c.falcon_key_fetches), 2);
 }
 
+#[tokio::test]
+async fn key_action_that_keeps_the_key_keeps_its_signatures() {
+    let mut e = Env::new(&[3, 1]);
+    e.state = State::new(StateConfig {
+        falcon_key_ttl: Duration::ZERO,
+        ..test_config()
+    });
+    let v = &e.vals[0];
+    e.accept(post(v, TIP, 1)).await.unwrap();
+    // `set_bls_recovery` onchain: the counter moves, the key does not.
+    e.chain
+        .with(|c| c.falcon_keys.insert(v.vote, (v.prepared, 1)));
+    let r = e.accept(post(v, TIP, 1)).await.unwrap();
+    assert_eq!((r.duplicate, r.signed_stake), (true, 3));
+}
+
+#[tokio::test]
+async fn checkpoint_status_prefers_the_onchain_winner() {
+    let e = Env::new(&[3, 1]);
+    e.accept(post(&e.vals[0], TIP, 1)).await.unwrap();
+    e.accept(post(&e.vals[1], TIP, 2)).await.unwrap();
+    // The chain finalized the candidate with less stake stored here.
+    let winner = r_key(&attestation(TIP, 2));
+    e.chain.with(|c| {
+        c.latest = Some(LatestInfo {
+            slot: TIP,
+            quorum: Pubkey::new_unique(),
+            message_hash: winner,
+        })
+    });
+    e.state.tip(&e.chain).await.unwrap();
+    let st = e.state.checkpoint(TIP).unwrap();
+    assert_eq!(
+        (st.message_hash, st.state),
+        (hex::encode(winner), CheckpointState::Finalized)
+    );
+
+    // Still finalized once `Latest` has moved on.
+    e.chain
+        .with(|c| c.latest.as_mut().unwrap().slot = TIP + 64);
+    e.state.tip(&e.chain).await.unwrap();
+    let st = e.state.checkpoint(TIP).unwrap();
+    assert_eq!(
+        (st.message_hash, st.state),
+        (hex::encode(winner), CheckpointState::Finalized)
+    );
+}
+
 fn key_entry(prepared: [u8; PREPARED_LEN], counter: u64) -> KeyEntry {
     KeyEntry {
         prepared,
         counter,
         refresh_at: std::time::Instant::now() + Duration::from_secs(3600),
+        registered_slot: 0,
         generation: 0,
     }
 }
@@ -982,7 +1038,7 @@ async fn skips_older_candidate_when_newer_reaches_threshold() {
     assert_eq!(f.slot, TIP);
     let sent = e.sent();
     assert_eq!(sent.len(), 3);
-    let open_msg: [u8; 126] = sent[0].ixs[0].data[1..].try_into().unwrap();
+    let open_msg: [u8; afterglow::MESSAGE_LEN] = sent[0].ixs[0].data[1..].try_into().unwrap();
     assert_eq!(afterglow_client::ix::message_slot(&open_msg), TIP);
     assert_eq!(
         e.state.checkpoint(TIP - 10).unwrap().state,
@@ -994,16 +1050,20 @@ async fn skips_older_candidate_when_newer_reaches_threshold() {
 }
 
 #[tokio::test]
-async fn bad_signature_batch_is_replanned_without_offender() {
+async fn failed_batch_is_replanned_without_offenders() {
     let e = Env::new(&[10; 10]);
     init_latest(&e);
     e.sign(0..10, TIP, 1).await;
-    // Rank 2 rotates onchain after signing: its stored signature now fails
-    // the program, and with it the whole first batch. The second batch,
-    // sent with it, lands; the rest is re-planned without rank 2.
+    // Rank 2 rotates onchain after signing, and rank 3's registration lands
+    // again after the checkpoint (a fork): the program refuses both, and with
+    // them the whole first batch. The second batch, sent with it, lands; the
+    // rest is re-planned without ranks 2 and 3.
     let new = val();
-    e.chain
-        .with(|c| c.falcon_keys.insert(e.vals[2].vote, (new.prepared, 1)));
+    e.chain.with(|c| {
+        c.falcon_keys.insert(e.vals[2].vote, (new.prepared, 1));
+        let meta = c.key_meta.entry(e.vals[3].vote).or_default();
+        meta.registered_slot = TIP + 1;
+    });
     let p = payer();
     let f = finalizer::tick(&e.state, &e.chain, &p).await.unwrap();
     assert_eq!((f.verify_txs, f.signers), (2, 6));
@@ -1015,12 +1075,12 @@ async fn bad_signature_batch_is_replanned_without_offender() {
     assert!(!sent[1].ok);
     assert_eq!(sent[1].ixs[0].verify_ranks(), vec![0, 1, 2, 3, 4]);
     assert_eq!(sent[2].ixs[0].verify_ranks(), vec![5]);
-    assert_eq!(sent[3].ixs[0].verify_ranks(), vec![0, 1, 3, 4, 6]);
+    assert_eq!(sent[3].ixs[0].verify_ranks(), vec![0, 1, 4, 6, 7]);
     assert_eq!(e.state.metrics.tx_failures.load(Relaxed), 1);
     let g = e.state.lock();
     let c = &g.candidates[&(TIP, r_key(&attestation(TIP, 1)))];
-    assert!(!c.signers.contains_key(&2));
-    assert_eq!(c.signed_stake, 90);
+    assert!(!c.signers.contains_key(&2) && !c.signers.contains_key(&3));
+    assert_eq!(c.signed_stake, 80);
 }
 
 fn env_with(stakes: &[u64], cfg: StateConfig) -> Env {

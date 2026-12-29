@@ -4,16 +4,15 @@
 //! server = "https://afterglow.example.com"
 //! vote = "Vote111111111111111111111111111111111111111"
 //! falcon_key = "/etc/afterglow/falcon.key"   # public key at falcon.key.pub
-//! socket = "/run/afterglow/footers.sock"     # same path as the plugin's `socket`
-//! genesis_hash = "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d"  # or set `rpc`
-//! rpc = "http://127.0.0.1:8899"                 # optional
+//! genesis_hash = "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d"  # `rpc` must agree
+//! rpc = "http://127.0.0.1:8899"                 # your own node
 //! metrics_bind = "127.0.0.1:9464"               # optional, this default
 //! ```
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result};
 use serde::Deserialize;
 use solana_pubkey::Pubkey;
 
@@ -26,16 +25,12 @@ pub struct Config {
     pub vote: String,
     /// Falcon-512 secret key file (public key at `<file>.pub`).
     pub falcon_key: PathBuf,
-    /// Unix socket the `afterglow-plugin` geyser plugin writes footers to.
-    pub socket: PathBuf,
-    /// Cluster genesis hash, base58. Fetched from `rpc` when absent.
-    #[serde(default)]
-    pub genesis_hash: Option<String>,
-    /// JSON-RPC URL: looks up `genesis_hash` when that is unset, and watches
-    /// this vote's FalconKey for a pending re-registration. Unset, a
-    /// takeover attempt raises no alarm.
-    #[serde(default)]
-    pub rpc: Option<String>,
+    /// Cluster genesis hash, base58. `rpc` must agree, at startup and before
+    /// each signature.
+    pub genesis_hash: String,
+    /// JSON-RPC URL of the operator's own node: what it calls finalized is
+    /// what gets signed.
+    pub rpc: String,
     /// Address for `/health` and `/metrics`.
     #[serde(default = "default_metrics_bind")]
     pub metrics_bind: SocketAddr,
@@ -52,15 +47,15 @@ impl Config {
         let c: Config =
             toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
         c.vote_pubkey()?;
-        if c.socket.as_os_str().is_empty() {
-            bail!("socket must be a path");
-        }
-        if c.genesis_hash.is_none() && c.rpc.is_none() {
-            bail!("set genesis_hash or rpc (to fetch it)");
-        }
-        if let Some(g) = &c.genesis_hash {
-            parse_hash(g)?;
-        }
+        parse_hash(&c.genesis_hash)?;
+        // Otherwise every post fails as if the server were down, while the
+        // high-water mark keeps advancing. "host:port" parses, as a scheme.
+        let server = reqwest::Url::parse(&c.server).ok();
+        anyhow::ensure!(
+            server.is_some_and(|u| matches!(u.scheme(), "http" | "https") && u.has_host()),
+            "server {:?} is not an http(s) URL",
+            c.server
+        );
         Ok(c)
     }
 
@@ -94,23 +89,31 @@ mod tests {
 server = "http://s"
 vote = "Vote111111111111111111111111111111111111111"
 falcon_key = "/k"
-socket = "/s.sock"
+rpc = "http://localhost:8899"
 genesis_hash = "11111111111111111111111111111111"
 "#,
         )
         .unwrap();
         let c = Config::load(&p).unwrap();
-        assert_eq!(c.socket, PathBuf::from("/s.sock"));
+        assert_eq!(c.rpc, "http://localhost:8899");
         assert_eq!(c.metrics_bind, default_metrics_bind());
-        assert_eq!(
-            parse_hash(c.genesis_hash.as_deref().unwrap()).unwrap(),
-            [0; 32]
-        );
+        assert_eq!(parse_hash(&c.genesis_hash).unwrap(), [0; 32]);
 
-        std::fs::write(&p, "server = \"http://s\"\nvote = \"x\"\nfalcon_key = \"/k\"\nsocket = \"/s\"\nrpc = \"http://r\"\n").unwrap();
+        std::fs::write(
+            &p,
+            "server = \"http://s\"\nvote = \"x\"\nfalcon_key = \"/k\"\nrpc = \"http://r\"\n",
+        )
+        .unwrap();
         assert!(Config::load(&p).is_err(), "bad vote");
 
-        for body in ["socket = \"\"\n", "source = \"socket:/s\"\n", ""] {
+        std::fs::write(
+            &p,
+            "server = \"localhost:8080\"\nvote = \"Vote111111111111111111111111111111111111111\"\nfalcon_key = \"/k\"\nrpc = \"http://r\"\ngenesis_hash = \"11111111111111111111111111111111\"\n",
+        )
+        .unwrap();
+        assert!(Config::load(&p).is_err(), "server without a scheme");
+
+        for body in ["rpc = \"http://r\"\nsocket = \"/s\"\n", ""] {
             std::fs::write(
                 &p,
                 format!("server = \"http://s\"\nvote = \"Vote111111111111111111111111111111111111111\"\nfalcon_key = \"/k\"\ngenesis_hash = \"11111111111111111111111111111111\"\n{body}"),

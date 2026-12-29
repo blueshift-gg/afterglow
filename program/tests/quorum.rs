@@ -8,7 +8,7 @@ use common::*;
 use mollusk_svm::program::keyed_account_for_system_program;
 use mollusk_svm::result::InstructionResult;
 use mollusk_svm::Mollusk;
-use afterglow::{Latest, Quorum};
+use afterglow::{Latest, Quorum, MESSAGE_LEN};
 use solana_account::Account;
 use solana_falcon512::Falcon512Pubkey;
 use solana_instruction::{AccountMeta, Instruction};
@@ -63,15 +63,14 @@ fn falcon_key_account(vote: &Pubkey, pk: &[u8]) -> Account {
     }
 }
 
-/// Afterglow's 126-byte attestation message for `slot`.
-fn message(slot: u64, block: u8) -> [u8; 126] {
-    let mut m = [0u8; 126];
+/// Afterglow's attestation message for `slot`.
+fn message(slot: u64, block: u8) -> [u8; MESSAGE_LEN] {
+    let mut m = [0u8; MESSAGE_LEN];
     m[..21].copy_from_slice(b"afterglow-attestation");
-    m[21] = 1;
+    m[21] = 2;
     m[22..54].copy_from_slice(&[0x11; 32]);
     m[54..62].copy_from_slice(&slot.to_le_bytes());
     m[62..94].copy_from_slice(&[block; 32]);
-    m[94..126].copy_from_slice(&[block ^ 0xff; 32]);
     m
 }
 
@@ -240,12 +239,12 @@ impl Env {
     }
 
     /// Opens the quorum for `msg` against `self.table`.
-    fn open(&mut self, msg: &[u8; 126]) -> Pubkey {
+    fn open(&mut self, msg: &[u8; MESSAGE_LEN]) -> Pubkey {
         let table = self.table;
         self.open_with(msg, &table)
     }
 
-    fn open_with(&mut self, msg: &[u8; 126], table: &Pubkey) -> Pubkey {
+    fn open_with(&mut self, msg: &[u8; MESSAGE_LEN], table: &Pubkey) -> Pubkey {
         let slot = u64::from_le_bytes(msg[54..62].try_into().unwrap());
         let q = quorum_pda(slot, msg).0;
         let ix = open_ix(&self.payer, &q, table, msg);
@@ -302,7 +301,7 @@ impl Env {
     }
 
     /// Opens and finalizes a quorum for `msg` with ranks 0 and 1 (small table).
-    fn finalize(&mut self, msg: &[u8; 126]) -> Pubkey {
+    fn finalize(&mut self, msg: &[u8; MESSAGE_LEN]) -> Pubkey {
         let q = self.open(msg);
         let ix = self.verify_ix(&q, msg, &[0, 1]);
         self.ok(&ix);
@@ -342,7 +341,7 @@ fn init_latest_grows_an_old_latest() {
     assert_eq!(env.accounts[&env.latest].data.len(), afterglow::LATEST_LEN);
     env.latest(|l| {
         assert_eq!(l.slot(), 64);
-        assert_eq!(l.message(), &[0u8; 126]);
+        assert_eq!(l.message(), &[0u8; MESSAGE_LEN]);
     });
 }
 
@@ -408,7 +407,7 @@ fn open_rejects_slot_mismatch() {
     assert_err(&r, Error::WrongPda);
 }
 
-/// Refuses a quorum over anything but an Afterglow v1 attestation, so
+/// Refuses a quorum over anything but an Afterglow v2 attestation, so
 /// `Latest` can never point at another kind of signed message.
 #[test]
 fn open_rejects_other_message_kinds() {
@@ -419,6 +418,31 @@ fn open_rejects_other_message_kinds() {
         let ix = open_ix(&env.payer, &quorum_pda(64, &msg).0, &env.table, &msg);
         assert_err(&env.run(&ix), Error::BadInstruction);
     }
+}
+
+#[test]
+fn key_must_be_registered_by_the_checkpoint_slot() {
+    let mut env = Env::new(&small_stakes(), 1);
+    let key = env.key(0);
+    let at = afterglow::FK_REGISTERED_SLOT;
+    let register_at = |env: &mut Env, slot: u64| {
+        env.accounts.get_mut(&key).unwrap().data[at..at + 8].copy_from_slice(&slot.to_le_bytes())
+    };
+    register_at(&mut env, 64);
+    let msg = message(63, 1);
+    let q = env.open(&msg);
+    let ix = env.verify_ix(&q, &msg, &[0]);
+    assert_err(&env.run(&ix), Error::NotRegistered);
+
+    let msg = message(64, 1);
+    let q = env.open(&msg);
+    let ix = env.verify_ix(&q, &msg, &[0]);
+    env.ok(&ix);
+
+    // A rank already credited stays so when its key is replaced later.
+    register_at(&mut env, 65);
+    env.ok(&ix);
+    assert_eq!(env.quorum(&q, |q| q.signers()), 1);
 }
 
 /// A zeroed `previous` (an epoch was skipped) has `count == 0`, and its
@@ -660,8 +684,7 @@ fn quorum_finalizes_at_sixty_percent() {
         // The checkpoint itself, readable without the quorum account.
         assert_eq!(l.message()[..], msg[..]);
         assert_eq!(l.genesis_hash()[..], msg[22..54]);
-        assert_eq!(l.block_id()[..], msg[62..94]);
-        assert_eq!(l.bank_hash()[..], msg[94..126]);
+        assert_eq!(l.bank_hash()[..], msg[62..94]);
     });
 }
 

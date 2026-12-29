@@ -106,7 +106,7 @@ fn verify_tx_with_five_signatures_fits() {
         .map(|i| (i as u16, Pubkey::new_unique(), [7u8; 666]))
         .collect();
     let i = ix::verify(
-        &ix::quorum_address(9, &[0u8; 126]),
+        &ix::quorum_address(9, &[0u8; afterglow::MESSAGE_LEN]),
         &Pubkey::new_unique(),
         &items,
     );
@@ -202,7 +202,7 @@ fn build_v1_rejects_oversize_transaction() {
         .map(|i| (i as u16, Pubkey::new_unique(), [7u8; 666]))
         .collect();
     let i = ix::verify(
-        &ix::quorum_address(9, &[0u8; 126]),
+        &ix::quorum_address(9, &[0u8; afterglow::MESSAGE_LEN]),
         &Pubkey::new_unique(),
         &items,
     );
@@ -225,7 +225,7 @@ fn prepared_of(pk: &pqcrypto_falcon::falcon512::PublicKey) -> [u8; 1024] {
 fn signature_valid_accepts_real_and_rejects_tampered() {
     let (pk, sk) = pqcrypto_falcon::falcon512::keypair();
     let prepared = prepared_of(&pk);
-    let msg = [3u8; 126];
+    let msg = [3u8; afterglow::MESSAGE_LEN];
     let sig = falcon_sign(&sk, &msg);
     assert!(signature_valid(&prepared, &msg, &sig));
     let mut bad = sig;
@@ -242,7 +242,7 @@ fn signature_valid_accepts_keys_at_any_alignment() {
     // may sit at an odd address.
     let (pk, sk) = pqcrypto_falcon::falcon512::keypair();
     let prepared = prepared_of(&pk);
-    let msg = [3u8; 126];
+    let msg = [3u8; afterglow::MESSAGE_LEN];
     let sig = falcon_sign(&sk, &msg);
     let mut buf = vec![0u8; 1024 + 1];
     for off in 0..2 {
@@ -260,7 +260,7 @@ fn plan_batches_drops_invalid_signature_and_still_reaches_quorum() {
     let table = StakeSet::parse_data(&data).unwrap();
     let (pk, sk) = pqcrypto_falcon::falcon512::keypair();
     let prepared = prepared_of(&pk);
-    let msg = [5u8; 126];
+    let msg = [5u8; afterglow::MESSAGE_LEN];
     let mut sigs: Vec<_> = votes.iter().map(|v| (*v, falcon_sign(&sk, &msg))).collect();
     sigs[1].1[50] ^= 0xff; // rank 1 signs garbage
     let batches = plan_batches(&table, &|_, s| signature_valid(&prepared, &msg, s), &sigs);
@@ -332,10 +332,10 @@ fn instruction_layouts_match_program() {
     assert_eq!(i.data[1], 1);
 
     let table = Pubkey::new_unique();
-    let mut msg = [0u8; 126];
-    msg[54..62].copy_from_slice(&77u64.to_le_bytes());
+    let mut msg = [0u8; afterglow::MESSAGE_LEN];
+    msg[afterglow::MESSAGE_SLOT..][..8].copy_from_slice(&77u64.to_le_bytes());
     let i = ix::open(&payer, &table, &msg);
-    assert_eq!((i.data.len(), i.data[0]), (1 + 126, afterglow::OPEN));
+    assert_eq!((i.data.len(), i.data[0]), (1 + msg.len(), afterglow::OPEN));
     assert_eq!(i.accounts[1].pubkey, ix::quorum_address(77, &msg));
     assert_eq!(i.accounts.len(), 4);
 

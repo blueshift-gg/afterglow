@@ -11,6 +11,10 @@ import { getAddressDecoder } from '@solana/kit';
 
 const root = JSON.parse(readFileSync(new URL('./afterglow.json', import.meta.url)));
 const b58 = (bytes) => getAddressDecoder().decode(bytes);
+// The raw account lengths below come from the program, so a wrong size here fails.
+const MESSAGE_LEN = root.program.accounts.find((a) => a.name === 'latest').data.fields.at(-1).type.size;
+const Q_BITMAP_LEN = 110 + MESSAGE_LEN;
+const Q_BITMAP = Q_BITMAP_LEN + 4;
 const hex = (bytes) => Buffer.from(bytes).toString('hex');
 const bytesOf = (v) => (Array.isArray(v) && v.length === 2 && typeof v[0] === 'string' ? Buffer.from(v[1], v[0] === 'base16' ? 'hex' : v[0]) : Buffer.from(v));
 
@@ -39,8 +43,8 @@ function checkFalconKey(d, raw) {
 
 function checkQuorum(d, raw) {
   const v = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
-  const n = v.getUint32(236, true);
-  expect('length', raw.length, 240 + Math.ceil(n / 8));
+  const n = v.getUint32(Q_BITMAP_LEN, true);
+  expect('length', raw.length, Q_BITMAP + Math.ceil(n / 8));
   expect('slot', BigInt(d.slot), v.getBigUint64(8, true));
   expect('epoch', BigInt(d.epoch), v.getBigUint64(16, true));
   expect('table', d.table, b58(raw.subarray(24, 56)));
@@ -50,22 +54,22 @@ function checkQuorum(d, raw) {
   expect('status', d.status, raw[76]);
   expect('bump', d.bump, raw[77]);
   expect('opener', d.opener, b58(raw.subarray(78, 110)));
-  expect('message', hex(bytesOf(d.message)), hex(raw.subarray(110, 236)));
+  expect('message', hex(bytesOf(d.message)), hex(raw.subarray(110, Q_BITMAP_LEN)));
   expect('bitmapLen', d.bitmapLen, n);
-  expect('bitmap', hex(bytesOf(d.bitmap)), hex(raw.subarray(240)));
+  expect('bitmap', hex(bytesOf(d.bitmap)), hex(raw.subarray(Q_BITMAP)));
   let bits = 0;
-  for (const byte of raw.subarray(240)) for (let i = 0; i < 8; i++) bits += (byte >> i) & 1;
+  for (const byte of raw.subarray(Q_BITMAP)) for (let i = 0; i < 8; i++) bits += (byte >> i) & 1;
   expect('signers == popcount(bitmap)', d.signers, bits);
 }
 
 function checkLatest(d, raw) {
   const v = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
-  expect('length', raw.length, 207);
+  expect('length', raw.length, 81 + MESSAGE_LEN);
   expect('slot', BigInt(d.slot), v.getBigUint64(8, true));
   expect('quorum', d.quorum, b58(raw.subarray(16, 48)));
   expect('messageHash', hex(bytesOf(d.messageHash)), hex(raw.subarray(48, 80)));
   expect('bump', d.bump, raw[80]);
-  expect('message', hex(bytesOf(d.message)), hex(raw.subarray(81, 207)));
+  expect('message', hex(bytesOf(d.message)), hex(raw.subarray(81)));
 }
 
 const checks = { falconKey: checkFalconKey, quorum: checkQuorum, latest: checkLatest };
@@ -123,7 +127,7 @@ const rt = (label, data, name, f) => {
 const sig = (fill) => new Array(666).fill(fill);
 rt('verify (2 items, no count prefix)', [7, 3, 0, ...sig(1), 9, 1, ...sig(2)], 'verify',
   (d) => d.items.length === 2 && d.items[0].rank === 3 && d.items[1].rank === 265 && bytesOf(d.items[1].signature)[0] === 2);
-rt('open', [6, ...new Array(126).fill(5)], 'open', (d) => bytesOf(d.message).length === 126);
+rt('open', [6, ...new Array(MESSAGE_LEN).fill(5)], 'open', (d) => bytesOf(d.message).length === MESSAGE_LEN);
 rt('setBlsRecovery', [5, 1, ...sig(0)], 'setBlsRecovery', (d) => d.enabled === true);
 rt('register', [0, ...new Array(897 + 96 + 576).fill(0)], 'register', (d) => bytesOf(d.falconPubkey).length === 897 && bytesOf(d.hints).length === 576);
 rt('close', [8], 'close', () => true);

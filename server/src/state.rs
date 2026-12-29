@@ -60,20 +60,23 @@ pub struct Signer {
 pub struct KeyEntry {
     pub prepared: [u8; PREPARED_LEN],
     pub counter: u64,
+    /// It cannot sign checkpoints from before this slot.
+    pub registered_slot: u64,
     /// When to refetch it: `falcon_key_ttl` after a fetch, or
     /// `refetch_backoff` after a failed one.
     pub refresh_at: Instant,
     /// Assigned by the cache: a fresh value on every change of `vote`'s key
-    /// (new counter, new bytes, or removal then re-adding), so it tells
-    /// keys apart even if the counter is the same (before the program bumped
-    /// it in `finish_reregister`, it could be). Ignored
-    /// on input to [`State::apply_fetched`].
+    /// (new bytes or a new registration slot). Ignored on input to
+    /// [`State::apply_fetched`].
     pub generation: u64,
 }
 
 impl KeyEntry {
+    /// Not the counter: every key action bumps it, and one that leaves the
+    /// key in place (`set_bls_recovery`, a re-registration request) must not
+    /// drop the signatures stored under it.
     fn same_key(&self, other: &KeyEntry) -> bool {
-        self.counter == other.counter && self.prepared == other.prepared
+        self.prepared == other.prepared && self.registered_slot == other.registered_slot
     }
 }
 
@@ -301,6 +304,10 @@ impl State {
             at: Instant::now(),
         };
         g.tip = Some(t);
+        // Whoever finalized it: remembered once `Latest` moves on.
+        if let Some(c) = latest.and_then(|l| g.candidates.get_mut(&(l.slot, l.message_hash))) {
+            c.status = CheckpointState::Finalized;
+        }
         g.purge(slot);
         Ok(t)
     }
@@ -362,15 +369,13 @@ impl State {
         chain: &impl Chain,
         vote: &Pubkey,
     ) -> Result<Option<KeyEntry>> {
-        let fetched = chain
-            .falcon_key(vote)
-            .await?
-            .map(|(prepared, counter)| KeyEntry {
-                prepared,
-                counter,
-                refresh_at: Instant::now() + self.cfg.falcon_key_ttl,
-                generation: 0,
-            });
+        let fetched = chain.falcon_key_info(vote).await?.map(|k| KeyEntry {
+            prepared: k.prepared,
+            counter: k.counter,
+            registered_slot: k.registered_slot,
+            refresh_at: Instant::now() + self.cfg.falcon_key_ttl,
+            generation: 0,
+        });
         Ok(self.apply_fetched(vote, fetched))
     }
 
@@ -447,20 +452,26 @@ impl State {
         let latest = g.tip.and_then(|t| t.latest);
         g.candidates
             .range((slot, [0; 32])..=(slot, [0xff; 32]))
-            .max_by_key(|(_, c)| c.signed_stake)
             .map(|((s, hash), c)| {
                 let finalized = latest.is_some_and(|l| l.slot == *s && l.message_hash == *hash);
-                CheckpointStatus {
-                    slot: *s,
-                    message_hash: hex::encode(hash),
-                    signed_stake: c.signed_stake,
-                    total_stake: c.total_stake,
-                    state: if finalized {
-                        CheckpointState::Finalized
-                    } else {
-                        c.status
-                    },
-                }
+                (finalized, (s, hash), c)
+            })
+            // The onchain winner, else one this server finalized, else the
+            // best supported.
+            .max_by_key(|(finalized, _, c)| {
+                let done = c.status == CheckpointState::Finalized;
+                (*finalized, done, c.signed_stake)
+            })
+            .map(|(finalized, (s, hash), c)| CheckpointStatus {
+                slot: *s,
+                message_hash: hex::encode(hash),
+                signed_stake: c.signed_stake,
+                total_stake: c.total_stake,
+                state: if finalized {
+                    CheckpointState::Finalized
+                } else {
+                    c.status
+                },
             })
     }
 }

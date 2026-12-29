@@ -12,7 +12,7 @@ use tokio::task::JoinHandle;
 use crate::run::Metrics;
 
 /// An attestation is useless once its slot is this many slots behind the
-/// newest finalized footer (the server keeps candidates for 640 slots).
+/// newest finalized slot (the server keeps candidates for 640 slots).
 pub const EXPIRY_SLOTS: u64 = 640;
 
 /// How one attestation's delivery ended.

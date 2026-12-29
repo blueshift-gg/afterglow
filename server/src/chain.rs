@@ -71,6 +71,7 @@ pub struct LatestInfo {
 /// The fields of a `FalconKey` account the server checks key actions against.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FalconKeyInfo {
+    pub registered_slot: u64,
     pub prepared: [u8; PREPARED_LEN],
     pub counter: u64,
     /// A requested re-registration: `(sha256(new key), epoch requested)`.
@@ -117,11 +118,6 @@ pub trait Chain: Send + Sync + 'static {
     /// The epoch-stakes set for `epoch`, from `current` or `previous`;
     /// `None` if neither holds it (not published yet, or rotated out).
     fn stake_set(&self, epoch: u64) -> impl Future<Output = Result<Option<OwnedStakeSet>>> + Send;
-    /// `vote`'s registered Falcon key: the prepared key and the counter.
-    fn falcon_key(
-        &self,
-        vote: &Pubkey,
-    ) -> impl Future<Output = Result<Option<([u8; PREPARED_LEN], u64)>>> + Send;
     /// `vote`'s whole `FalconKey` state.
     fn falcon_key_info(
         &self,
@@ -296,13 +292,6 @@ impl Chain for RpcChain {
         Ok(None)
     }
 
-    async fn falcon_key(&self, vote: &Pubkey) -> Result<Option<([u8; PREPARED_LEN], u64)>> {
-        Ok(self
-            .falcon_key_info(vote)
-            .await?
-            .map(|k| (k.prepared, k.counter)))
-    }
-
     async fn falcon_key_info(&self, vote: &Pubkey) -> Result<Option<FalconKeyInfo>> {
         let addr = afterglow_client::ix::falcon_key_address(vote);
         let Some((owner, data)) = self.account(&addr).await? else {
@@ -310,6 +299,7 @@ impl Chain for RpcChain {
         };
         let fk = FalconKey::parse(&owner, &data).map_err(|e| anyhow!("bad FalconKey: {e:?}"))?;
         Ok(Some(FalconKeyInfo {
+            registered_slot: fk.registered_slot(),
             prepared: *fk.prepared_key(),
             counter: fk.counter(),
             pending: fk.pending_key_hash().map(|h| (*h, fk.pending_epoch())),
@@ -549,6 +539,8 @@ mod tests {
         let vote = Pubkey::new_unique();
         let mut fk = vec![0u8; afterglow::FALCON_KEY_LEN];
         fk[..8].copy_from_slice(&afterglow::FALCON_KEY_DISC);
+        fk[afterglow::FK_REGISTERED_SLOT..afterglow::FK_REGISTERED_SLOT + 8]
+            .copy_from_slice(&42u64.to_le_bytes());
         fk[afterglow::FK_COUNTER..afterglow::FK_COUNTER + 8].copy_from_slice(&3u64.to_le_bytes());
         fk[afterglow::FK_PREPARED..afterglow::FK_PREPARED + PREPARED_LEN].fill(7);
         let pending_vote = Pubkey::new_unique();
@@ -596,12 +588,13 @@ mod tests {
         assert_eq!(c.stake_set(5).await.unwrap().unwrap().total_stake(), 10);
         assert_eq!(c.stake_set(4).await.unwrap().unwrap().total_stake(), 8);
         assert!(c.stake_set(6).await.unwrap().is_none());
-        assert_eq!(
-            c.falcon_key(&vote).await.unwrap(),
-            Some(([7; PREPARED_LEN], 3))
-        );
-        assert_eq!(c.falcon_key(&Pubkey::new_unique()).await.unwrap(), None);
+        let missing = c.falcon_key_info(&Pubkey::new_unique()).await;
+        assert_eq!(missing.unwrap(), None);
         let info = c.falcon_key_info(&vote).await.unwrap().unwrap();
+        assert_eq!(
+            (info.prepared, info.registered_slot),
+            ([7; PREPARED_LEN], 42)
+        );
         assert_eq!(
             (info.counter, info.pending, info.bls_recovery),
             (3, None, false)

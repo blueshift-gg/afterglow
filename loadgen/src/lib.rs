@@ -144,8 +144,7 @@ async fn window(
     let slot = p.window_slot(w);
     let att = Attestation {
         slot,
-        block_id: [w as u8 + 1; 32],
-        bank_hash: [w as u8 + 2; 32],
+        bank_hash: [w as u8 + 1; 32],
     };
     let message = att.message_bytes(&p.genesis);
     let sem = Arc::new(Semaphore::new(p.concurrency));
