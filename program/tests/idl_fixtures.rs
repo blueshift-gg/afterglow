@@ -76,13 +76,12 @@ fn write_idl_fixtures() {
         ),
     );
 
-    let mut msg = [0u8; 126];
+    let mut msg = [0u8; afterglow::MESSAGE_LEN];
     msg[..21].copy_from_slice(b"afterglow-attestation");
-    msg[21] = 1;
+    msg[21] = 2;
     msg[22..54].copy_from_slice(&[0x11; 32]);
     msg[54..62].copy_from_slice(&64u64.to_le_bytes());
     msg[62..94].copy_from_slice(&[0xab; 32]);
-    msg[94..126].copy_from_slice(&[0xcd; 32]);
     let quorum = Pubkey::find_program_address(
         &[afterglow::QUORUM_SEED, &64u64.to_le_bytes(), &sha256(&msg)],
         &PROGRAM,

@@ -247,7 +247,7 @@ pub async fn register(
     let who = (reg.vote, Auth::Bls);
     allowance_left(&state.lock(), who, epoch)?;
     if chain
-        .falcon_key(&reg.vote)
+        .falcon_key_info(&reg.vote)
         .await
         .map_err(unavailable)?
         .is_some()

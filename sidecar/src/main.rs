@@ -25,10 +25,9 @@ use crate::config::{parse_hash, Config};
 use crate::poster::Poster;
 use crate::run::{run_loop, serve_http, Metrics};
 use crate::signer::{FalconKeypair, HighWater, Signer};
-use crate::source::SocketSource;
 
 const DEFAULT_CONFIG: &str = "/etc/afterglow/sidecar.toml";
-/// How often `run` looks at its own FalconKey (when `rpc` is set).
+/// How often `run` looks at its own FalconKey.
 const KEY_CHECK_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
 
 #[derive(Parser)]
@@ -214,19 +213,16 @@ async fn main() -> Result<()> {
 async fn run(cfg: Config) -> Result<()> {
     let vote = cfg.vote_pubkey()?;
     let falcon = FalconKeypair::load(&cfg.falcon_key)?;
-    let genesis = match (&cfg.genesis_hash, &cfg.rpc) {
-        (Some(g), _) => parse_hash(g)?,
-        (None, Some(rpc)) => commands::fetch_genesis_hash(rpc)
+    let genesis = parse_hash(&cfg.genesis_hash)?;
+    anyhow::ensure!(
+        commands::fetch_genesis_hash(&cfg.rpc)
             .await
-            .context("fetching genesis hash")?,
-        (None, None) => unreachable!("checked by Config::load"),
-    };
+            .context("fetching genesis hash")?
+            == genesis,
+        "`rpc` is on another cluster than `genesis_hash`"
+    );
     let registered = falcon.prepared()?;
-    // Before the socket: binding replaces a socket file, and the key lock
-    // this takes is what turns a second sidecar away.
     let mut mark = HighWater::load(&cfg.falcon_key, &vote)?;
-    // Fail on an unusable socket before starting anything else.
-    let src = SocketSource::bind(&cfg.socket)?;
     let signer = Signer {
         falcon_sk: falcon.secret,
         vote,
@@ -234,7 +230,8 @@ async fn run(cfg: Config) -> Result<()> {
     };
     let metrics = Arc::new(Metrics::default());
     serve_http(cfg.metrics_bind, metrics.clone()).await?;
-    if let Some(rpc) = cfg.rpc.clone() {
+    {
+        let rpc = cfg.rpc.clone();
         let metrics = metrics.clone();
         tokio::spawn(async move {
             loop {
@@ -251,20 +248,15 @@ async fn run(cfg: Config) -> Result<()> {
                 tokio::time::sleep(KEY_CHECK_EVERY).await;
             }
         });
-    } else {
-        tracing::warn!(
-            "no `rpc` configured: a pending re-registration of the Falcon key will not be noticed"
-        );
     }
     let (tip_tx, tip_rx) = watch::channel(0u64);
     let mut poster = Poster::new(&cfg.server, tip_rx, metrics.clone());
     tracing::info!(%vote, server = %cfg.server, "afterglow-sidecar running");
 
-    tracing::info!(path = %cfg.socket.display(), "waiting for afterglow-plugin");
     // SIGTERM is what `systemctl stop` sends.
     let mut term = signal(SignalKind::terminate()).context("SIGTERM handler")?;
     let result = tokio::select! {
-        r = run_loop(src, &signer, &mut mark, &mut poster, &tip_tx, &metrics) => r,
+        r = run_loop(&cfg.rpc, &signer, &mut mark, &mut poster, &tip_tx, &metrics) => r,
         _ = tokio::signal::ctrl_c() => Ok(()),
         _ = term.recv() => Ok(()),
     };

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["loadgen", "crates/afterglow", "crates/afterglow-client", "crates/afterglow-core", "plugin", "program", "server", "sidecar"]
+members = ["loadgen", "crates/afterglow", "crates/afterglow-client", "crates/afterglow-core", "program", "server", "sidecar"]
 
 [workspace.package]
 edition = "2021"

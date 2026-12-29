@@ -60,6 +60,8 @@ pub struct Signer {
 pub struct KeyEntry {
     pub prepared: [u8; PREPARED_LEN],
     pub counter: u64,
+    /// It cannot sign checkpoints from before this slot.
+    pub registered_slot: u64,
     /// When to refetch it: `falcon_key_ttl` after a fetch, or
     /// `refetch_backoff` after a failed one.
     pub refresh_at: Instant,
@@ -362,15 +364,13 @@ impl State {
         chain: &impl Chain,
         vote: &Pubkey,
     ) -> Result<Option<KeyEntry>> {
-        let fetched = chain
-            .falcon_key(vote)
-            .await?
-            .map(|(prepared, counter)| KeyEntry {
-                prepared,
-                counter,
-                refresh_at: Instant::now() + self.cfg.falcon_key_ttl,
-                generation: 0,
-            });
+        let fetched = chain.falcon_key_info(vote).await?.map(|k| KeyEntry {
+            prepared: k.prepared,
+            counter: k.counter,
+            registered_slot: k.registered_slot,
+            refresh_at: Instant::now() + self.cfg.falcon_key_ttl,
+            generation: 0,
+        });
         Ok(self.apply_fetched(vote, fetched))
     }
 

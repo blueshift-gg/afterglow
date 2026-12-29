@@ -71,6 +71,7 @@ impl SentTx {
 /// `FalconKey` fields besides the key and counter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct KeyMeta {
+    pub registered_slot: u64,
     pub pending: Option<([u8; 32], u64)>,
     pub bls_recovery: bool,
 }
@@ -78,6 +79,7 @@ pub struct KeyMeta {
 impl Default for KeyMeta {
     fn default() -> Self {
         Self {
+            registered_slot: 0,
             pending: None,
             bls_recovery: true,
         }
@@ -127,9 +129,9 @@ pub struct FakeState {
     pub blocks_per_call: u64,
     /// A blockhash is usable for this many blocks after it is fetched.
     pub blockhash_valid_for: u64,
-    /// `falcon_key` fails (RPC error) while set.
+    /// `falcon_key_info` fails (RPC error) while set.
     pub fail_falcon_key: bool,
-    /// Number of `falcon_key` calls (to observe caching).
+    /// Number of `falcon_key_info` calls (to observe caching).
     pub falcon_key_fetches: usize,
     /// Number of `stake_set` calls.
     pub stake_set_fetches: usize,
@@ -329,15 +331,20 @@ impl FakeState {
                         return Err("WrongPda");
                     }
                     let (prepared, _) = w.falcon_keys.get(&vote).ok_or("NotRegistered")?;
+                    let bit = &mut q[Q_BITMAP + rank / 8];
+                    if *bit >> (rank % 8) & 1 != 0 {
+                        continue;
+                    }
+                    let meta = w.key_meta.get(&vote).copied().unwrap_or_default();
+                    if meta.registered_slot > slot {
+                        return Err("NotRegistered");
+                    }
                     if !signature_valid(prepared, &message, &sig) {
                         return Err("BadFalconSignature");
                     }
-                    let bit = &mut q[Q_BITMAP + rank / 8];
-                    if *bit >> (rank % 8) & 1 == 0 {
-                        *bit |= 1 << (rank % 8);
-                        signed += stake;
-                        signers += 1;
-                    }
+                    *bit |= 1 << (rank % 8);
+                    signed += stake;
+                    signers += 1;
                 }
                 q[Q_SIGNED..Q_SIGNED + 8].copy_from_slice(&signed.to_le_bytes());
                 q[Q_SIGNERS..Q_SIGNERS + 4].copy_from_slice(&signers.to_le_bytes());
@@ -387,7 +394,11 @@ impl FakeState {
                     return Err("BadBlsSignature");
                 }
                 w.falcon_keys.insert(vote, (prepared, 1));
-                w.key_meta.insert(vote, KeyMeta::default());
+                let meta = KeyMeta {
+                    registered_slot: self.slot,
+                    ..KeyMeta::default()
+                };
+                w.key_meta.insert(vote, meta);
             }
             ROTATE | CANCEL_REREGISTER | SET_BLS_RECOVERY | FINISH_REREGISTER => {
                 let vote = Self::vote_of(w, &a[0])?;
@@ -405,6 +416,7 @@ impl FakeState {
                         (
                             new,
                             KeyMeta {
+                                registered_slot: self.slot,
                                 pending: None,
                                 ..meta
                             },
@@ -436,6 +448,7 @@ impl FakeState {
                             KeyMeta {
                                 pending,
                                 bls_recovery: enabled,
+                                ..meta
                             },
                         )
                     }
@@ -451,6 +464,7 @@ impl FakeState {
                         (
                             new,
                             KeyMeta {
+                                registered_slot: self.slot,
                                 pending: None,
                                 ..meta
                             },
@@ -526,18 +540,9 @@ impl Chain for FakeChain {
         found.map(|(t, d)| OwnedStakeSet::new(t, d)).transpose()
     }
 
-    async fn falcon_key(&self, vote: &Pubkey) -> Result<Option<([u8; PREPARED_LEN], u64)>> {
-        self.with(|s| {
-            s.falcon_key_fetches += 1;
-            if s.fail_falcon_key {
-                bail!("injected RPC failure");
-            }
-            Ok(s.falcon_keys.get(vote).copied())
-        })
-    }
-
     async fn falcon_key_info(&self, vote: &Pubkey) -> Result<Option<FalconKeyInfo>> {
         self.with(|s| {
+            s.falcon_key_fetches += 1;
             if s.fail_falcon_key {
                 bail!("injected RPC failure");
             }
@@ -545,6 +550,7 @@ impl Chain for FakeChain {
             Ok(s.falcon_keys
                 .get(vote)
                 .map(|(prepared, counter)| FalconKeyInfo {
+                    registered_slot: meta.registered_slot,
                     prepared: *prepared,
                     counter: *counter,
                     pending: meta.pending,

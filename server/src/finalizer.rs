@@ -7,13 +7,13 @@
 //! One finalization runs at a time, always for the newest eligible
 //! candidate; older ones are abandoned once a newer one finalizes. A failed
 //! `verify` (one bad signature fails the whole transaction) refetches the
-//! batch's keys: signers whose key changed or whose signature no longer
-//! verifies are dropped from the candidate, and the quorum is re-planned
-//! without them (without the whole batch, for this run, if none can be
-//! blamed). Attempts that fail without blame back off exponentially and the
-//! candidate is given up after `finalize_max_failures` of them. `Latest` is
-//! re-read before each round of batches: a candidate it has reached is
-//! abandoned.
+//! batch's keys: signers whose key changed or was registered after the
+//! checkpoint, or whose signature no longer verifies, are dropped from the
+//! candidate, and the quorum is re-planned without them (without the whole
+//! batch, for this run, if none can be blamed). Attempts that fail without
+//! blame back off exponentially and the candidate is given up after
+//! `finalize_max_failures` of them. `Latest` is re-read before each round of
+//! batches: a candidate it has reached is abandoned.
 
 use std::collections::HashSet;
 use std::sync::atomic::Ordering::Relaxed;
@@ -421,8 +421,9 @@ fn plan(
 }
 
 /// After a failed `verify`: refetches each signer's key and drops those
-/// whose key changed (the cache update does that) or whose signature does
-/// not verify under the onchain key. Returns how many were dropped.
+/// whose key changed (the cache update does that) or was registered after the
+/// checkpoint, or whose signature does not verify under the onchain key.
+/// Returns how many were dropped.
 async fn drop_offenders(
     state: &State,
     chain: &impl Chain,
@@ -433,7 +434,7 @@ async fn drop_offenders(
     let mut dropped = 0;
     for (rank, vote, sig) in batch {
         let valid = match state.fetch_falcon_key(chain, vote).await {
-            Ok(Some(k)) => signature_valid(&k.prepared, message, sig),
+            Ok(Some(k)) => k.registered_slot <= key.0 && signature_valid(&k.prepared, message, sig),
             Ok(None) => false,
             Err(e) => {
                 tracing::warn!("rpc: {e:#}");

@@ -14,7 +14,7 @@ pub struct AttestationPost {
     /// Vote account, base58.
     pub vote: String,
     pub slot: u64,
-    /// The 126-byte attestation message, hex.
+    /// The attestation message, hex.
     pub message: String,
     /// The 666-byte padded Falcon-512 signature, hex.
     pub signature: String,

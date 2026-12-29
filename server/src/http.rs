@@ -82,7 +82,7 @@ impl Reject {
     fn message(self) -> &'static str {
         match self {
             Reject::BadEncoding => {
-                "expected base58 vote, 126-byte Afterglow v1 message and 666-byte signature, hex"
+                "expected base58 vote, Afterglow v2 message and 666-byte signature, hex"
             }
             Reject::WrongGenesis => "message is for another cluster",
             Reject::SlotMismatch => "message slot differs from `slot`",
@@ -91,7 +91,7 @@ impl Reject {
             Reject::NotNewerThanLatest => "slot is not after the onchain Latest",
             Reject::NoStakeSet => "no stake set for this epoch yet; retry later",
             Reject::NotStaked => "vote account is not in the epoch's stake set",
-            Reject::NotRegistered => "vote account has no registered Falcon key",
+            Reject::NotRegistered => "vote account has no Falcon key eligible at this checkpoint",
             Reject::BadSignature => "signature does not verify against the registered Falcon key",
             Reject::TooManyCandidates => {
                 "vote already signed 2 other candidates in this 64-slot window"

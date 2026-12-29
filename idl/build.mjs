@@ -47,7 +47,7 @@ const FALCON_KEY_DISC = [0x37, 0x05, 0xb0, 0x38, 0xd5, 0xde, 0xb8, 0x2a];
 const QUORUM_DISC = [0x97, 0x1d, 0xc5, 0x6c, 0xe9, 0x93, 0x5c, 0xe7];
 const LATEST_DISC = [0xee, 0x54, 0x39, 0x5b, 0xde, 0x0a, 0xe5, 0xa7];
 const PREPARED_COUNT = 512; // u16 each = PREPARED_LEN 1024
-const MESSAGE_LEN = 126;
+const MESSAGE_LEN = 'afterglow-attestation'.length + 1 + 32 + 8 + 32;
 const FALCON_PK_LEN = 897;
 const FALCON_SIG_LEN = 666;
 const BLS_SIG_LEN = 96;
@@ -86,7 +86,7 @@ const quorumPda = pdaNode({
   seeds: [
     constantPdaSeedNodeFromString('utf8', 'quorum'),
     variablePdaSeedNode('slot', u64, 'Slot in the message, u64 LE.'),
-    variablePdaSeedNode('messageHash', fixedBytes(32), 'sha256 of the 126-byte message.'),
+    variablePdaSeedNode('messageHash', fixedBytes(32), 'sha256 of the message.'),
   ],
 });
 const latestPda = pdaNode({
@@ -160,10 +160,10 @@ const latest = accountNode({
     structFieldTypeNode({ name: 'bump', type: u8 }),
     structFieldTypeNode({
       name: 'message',
-      type: fixedBytes(126),
+      type: fixedBytes(MESSAGE_LEN),
       docs: [
-        'The finalized checkpoint message: "afterglow-attestation" || version 1 || genesisHash[32] || slot u64 LE ||',
-        'blockId[32] || bankHash[32]. All zero before the first quorum. Compare genesisHash with your cluster.',
+        'The finalized checkpoint message: "afterglow-attestation" || version 2 || genesisHash[32] || slot u64 LE ||',
+        'bankHash[32]. All zero before the first quorum. Compare genesisHash with your cluster.',
       ],
     }),
   ]),
@@ -238,7 +238,7 @@ const instructions = [
   ix('open', 6, [
     'Open a quorum for a checkpoint message against the epoch-stakes program\'s current or previous account,',
     'whichever holds the epoch of the message slot.',
-    'The message must be 126 bytes and start with "afterglow-attestation" || version 1.',
+    `The message must be ${MESSAGE_LEN} bytes and start with "afterglow-attestation" || version 2.`,
     'The quorum PDA is ["quorum", slot LE, sha256(message)].',
   ], [
     payer('Pays rent and receives it back on close.'),
@@ -254,7 +254,8 @@ const instructions = [
   ], [bytesArg('message', MESSAGE_LEN, 'Afterglow attestation message.')]),
   ix('verify', 7, [
     'Verify up to 5 Falcon signatures over the quorum message. Accounts after `latest` are the signers\' FalconKey',
-    'accounts in item order (remaining accounts). A batch that reaches 60% finalizes the quorum and advances Latest if newer.',
+    'accounts in item order (remaining accounts). A new rank needs a key registered by the message slot.',
+    'A batch that reaches 60% finalizes the quorum and advances Latest if newer.',
   ], [
     instructionAccountNode({ name: 'quorum', isSigner: false, isWritable: true }),
     instructionAccountNode({
@@ -296,7 +297,7 @@ const errors = [
   ['badHints', 'The hash-to-curve hints are invalid'],
   ['badFalconKey', 'The Falcon public key is malformed'],
   ['alreadyRegistered', 'The vote account already has a Falcon key'],
-  ['notRegistered', 'The vote account has no Falcon key'],
+  ['notRegistered', 'The vote account has no Falcon key, or none registered by the checkpoint slot'],
   ['wrongPda', 'The account is not the canonical PDA'],
   ['badFalconSignature', 'The Falcon signature does not verify'],
   ['recoveryDisabled', 'BLS re-registration is disabled for this key'],

@@ -51,8 +51,8 @@ pub const Q_BUMP: usize = 77;
 pub const Q_OPENER: usize = 78;
 pub const Q_MESSAGE: usize = 110;
 /// u32 LE: number of ranks the bitmap covers.
-pub const Q_BITMAP_LEN: usize = 236;
-pub const Q_BITMAP: usize = 240;
+pub const Q_BITMAP_LEN: usize = Q_MESSAGE + MESSAGE_LEN;
+pub const Q_BITMAP: usize = Q_BITMAP_LEN + 4;
 
 /// Account length for a quorum over a table of `table_len` entries.
 pub const fn quorum_len(table_len: usize) -> usize {
@@ -60,12 +60,12 @@ pub const fn quorum_len(table_len: usize) -> usize {
 }
 
 // Latest layout.
-pub const LATEST_LEN: usize = 207;
 pub const L_SLOT: usize = 8;
 pub const L_QUORUM: usize = 16;
 pub const L_MESSAGE_HASH: usize = 48;
 pub const L_BUMP: usize = 80;
 pub const L_MESSAGE: usize = 81;
+pub const LATEST_LEN: usize = L_MESSAGE + MESSAGE_LEN;
 
 // Instruction tags.
 pub const REGISTER: u8 = 0;
@@ -79,14 +79,13 @@ pub const VERIFY: u8 = 7;
 pub const CLOSE: u8 = 8;
 pub const INIT_LATEST: u8 = 9;
 
-pub const MESSAGE_LEN: usize = 126;
-/// Every attestation message starts with this: the domain tag and version 1.
-pub const MESSAGE_HEADER: [u8; 22] = *b"afterglow-attestation\x01";
+/// Every attestation message starts with this: the domain tag and version 2.
+pub const MESSAGE_HEADER: [u8; 22] = *b"afterglow-attestation\x02";
 // Where the fields after the header sit in the message.
 pub const MESSAGE_GENESIS: usize = MESSAGE_HEADER.len();
-pub const MESSAGE_SLOT: usize = 54;
-pub const MESSAGE_BLOCK_ID: usize = 62;
-pub const MESSAGE_BANK_HASH: usize = 94;
+pub const MESSAGE_SLOT: usize = MESSAGE_GENESIS + 32;
+pub const MESSAGE_BANK_HASH: usize = MESSAGE_SLOT + 8;
+pub const MESSAGE_LEN: usize = MESSAGE_BANK_HASH + 32;
 pub const FALCON_PK_LEN: usize = 897;
 pub const FALCON_SIG_LEN: usize = 666;
 pub const BLS_SIG_LEN: usize = 96;
@@ -361,7 +360,7 @@ impl<'a> Latest<'a> {
         arr32(self.0, L_MESSAGE_HASH)
     }
 
-    /// The finalized checkpoint's 126-byte message; all zero before the
+    /// The finalized checkpoint's message; all zero before the
     /// first quorum. Everything a consumer needs is in this one account,
     /// so it never has to read a quorum account that may be closed.
     pub fn message(&self) -> &'a [u8; MESSAGE_LEN] {
@@ -375,10 +374,6 @@ impl<'a> Latest<'a> {
     /// expects.
     pub fn genesis_hash(&self) -> &'a [u8; 32] {
         arr32(self.0, L_MESSAGE + MESSAGE_GENESIS)
-    }
-
-    pub fn block_id(&self) -> &'a [u8; 32] {
-        arr32(self.0, L_MESSAGE + MESSAGE_BLOCK_ID)
     }
 
     pub fn bank_hash(&self) -> &'a [u8; 32] {

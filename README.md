@@ -4,22 +4,22 @@ A Solana program (Pinocchio 0.12, SBPF v3) that proves onchain that at least 60%
 an epoch's stake signed an Afterglow checkpoint with post-quantum
 (Falcon-512) keys.
 
-Afterglow is four parts. **Program** (`program/`): this onchain verifier of
+Afterglow is three parts. **Program** (`program/`): this onchain verifier of
 stake-weighted Falcon-512 quorums over 64-slot checkpoints, with Falcon keys
-authorized by each vote account's Alpenglow BLS key. **Geyser plugin**
-(`plugin/`): runs in the validator and forwards finalized block footers to the
-sidecar. **Validator sidecar** (`sidecar/`): signs each window's checkpoint
-with the validator's Falcon key and posts it to the server. **Server**
+authorized by each vote account's Alpenglow BLS key. **Validator sidecar**
+(`sidecar/`): reads finalized bank hashes from the operator's own node over
+JSON-RPC, signs each window's checkpoint with the validator's Falcon key and
+posts it to the server. The validator itself runs unmodified. **Server**
 (`server/`): collects the signatures, finalizes each checkpoint onchain once
 60% of stake has signed, and submits registrations and key actions for
 validators.
 
-Validators: see the [operator guide](#operator-guide-plugin-and-sidecar).
+Validators: see the [operator guide](#operator-guide).
 Running the server: see the [server guide](#server-guide).
 
 Program id: `9N2YhE1G6m2ZVUj7VTeG1NTEsnQZdgq1zp2pa72xggRc`
 
-Design: [docs/superpowers/specs/2026-12-27-afterglow-design.md](docs/superpowers/specs/2026-12-27-afterglow-design.md)
+Original design (its message format and Geyser plugin are superseded): [docs/superpowers/specs/2026-12-27-afterglow-design.md](docs/superpowers/specs/2026-12-27-afterglow-design.md)
 
 ## What it proves and why you can trust it
 
@@ -41,7 +41,7 @@ Nothing is trusted. Every write is checked against onchain state:
    `current` into `previous` (zeroed if an epoch was skipped). The program
    accepts only those two addresses, owned by that program, non-empty and for
    the right epoch. The quorum records the account used at open.
-3. **Signatures.** `verify` checks each Falcon-512 signature over the 126-byte
+3. **Signatures.** `verify` checks each Falcon-512 signature over the 94-byte
    Afterglow attestation message against the signer's registered key, sets its
    bit in the quorum bitmap, and adds its stake. At `signed * 10000 >= total *
    6000` the quorum is final, and if its slot is newer than `Latest.slot`,
@@ -93,9 +93,9 @@ Measured: `register` about 275k-302k CU (1,852 B transaction; live, see
 
 ## Quorum lifecycle
 
-Operating model: validators run a sidecar on Geyser that signs a checkpoint
-every 64 slots (the last block of a leader-schedule window, about 12.8 s at
-200 ms blocks) and sends the Falcon signature to Blueshift's API. The API also
+Operating model: validators run a sidecar that signs a checkpoint every 64
+slots (the last finalized block of the window, about 12.8 s at 200 ms
+blocks) and sends the Falcon signature to Blueshift's API. The API also
 submits their BLS registrations. It accumulates signatures per checkpoint and
 submits the quorum once 60% of stake has signed, and drops a checkpoint once
 it is 640 slots old. Staleness is an offchain rule: the program has no age
@@ -109,7 +109,8 @@ check and does not enforce the 64-slot cadence.
    signers' `FalconKey` accounts, and `current` or `previous`: whichever now
    holds the quorum's epoch with the same total stake (after the stakes
    program rotates, the set is in `previous`; the address recorded at open
-   need not match). Already-signed ranks are skipped, so racing
+   need not match). A key can only add its rank for a slot at or after the one
+   it was registered at. Already-signed ranks are skipped, so racing
    cranks do not fail. Verifying after finalization is allowed and adds
    signers. The batch that reaches 60% advances `Latest` if the slot is newer.
 4. `close`: once `Latest` has a newer slot, anyone can close a quorum; rent
@@ -121,7 +122,7 @@ threshold two can both finalize only if more than 20% of stake equivocated.
 Cost: a verify transaction carries 5 signatures, about 878k-918k CU and 3,787 B
 (TXv1, no lookup tables); one signature is about 175k-185k CU and 983 B. On
 mainnet (690 validators) 58 signers reach 60%, so a quorum is about 12 verify
-transactions (plus `open`, 409 B, 3.5k CU), about 10.7M CU, plus about 0.003
+transactions (plus `open`, 377 B, 3.5k CU), about 10.7M CU, plus about 0.003
 SOL rent until the server closes it, 640 slots after a newer quorum is
 `Latest` (about ten quorums, 0.03 SOL, held at a time). At one
 checkpoint per 64 slots that is about 170k CU per block on average.
@@ -135,86 +136,49 @@ days) expire unfinalized: the server answers 503 `NoStakeSet` and counts
 the checkpoint is 640 slots old. Accepted for now; an epoch-boundary crank
 would close the gap.
 
-## Operator guide: plugin and sidecar
+## Operator guide
 
-A validator runs two things: the geyser plugin inside the validator, and the
-sidecar next to it. The plugin holds no keys and does no network I/O; the
-sidecar holds the Falcon key and talks to the server.
+`afterglow-sidecar` runs next to an unmodified validator and needs only its
+JSON-RPC. Every 3 seconds it reads the `SlotHashes` sysvar with
+`getAccountInfo` at `finalized` commitment. The entries are the finalized
+bank's ancestors' `(slot, bank hash)`, newest first, so each entry is the
+parent of the one before it.
 
-### Geyser plugin (`plugin/`, `libafterglow_plugin`)
+**The checkpoint rule.** When an entry and its parent entry are in
+different windows (`parent / 64 < child / 64`), the parent is its window's
+checkpoint: its last block. With blocks 62 and 65 and none between, 62 is
+signed; a window without blocks has no checkpoint. The closing block must
+itself be in `SlotHashes`, which delays each signature by about one block.
 
-It pairs each rooted (finalized) bank with its block footer and writes one
-89-byte frame per finalized block, in slot order, to the sidecar's Unix
-socket: `slot ‖ parent_slot ‖ bank_hash ‖ has_cert ‖ cert_slot ‖
-cert_block_id`. Callbacks never block the validator: events go onto bounded
-queues and are dropped (and counted) when full. While the sidecar is away,
-the newest `max_queue` frames wait (a full queue drops its oldest) and are
-delivered in order when it reconnects, starting with the frame whose write
-failed: a sidecar restart loses none, and after a long outage the sidecar
-gets live checkpoints, not expired ones. A failed write backs off before
-the next connection.
+**Restarts and gaps.** A new install signs only windows that close after it
+started. A restarted sidecar resumes from the last slot it signed (`<vote>.slot`
+below), so it also signs windows that closed while it was down. `SlotHashes`
+holds 512 entries: windows that closed further back than that, while the
+sidecar or its RPC was down, are not signed, and the sidecar logs a warning.
 
-**Build it for your validator's Agave release.** A geyser plugin is a Rust
-`cdylib` loaded into the validator process and called through a
-`dyn GeyserPlugin` vtable, which is not a stable ABI. Two things must match
-the validator exactly, or it crashes at load (seen live as a SIGBUS in
-`GeyserPluginService::new`, before the plugin logs anything):
+**Point `rpc` at your own node.** The sidecar signs what that node calls
+finalized; anyone else's node could have you sign another chain. It reads the
+genesis hash before each signature and exits unless it equals `genesis_hash`,
+so a restart on the wrong cluster fails too.
 
-- the `agave-geyser-plugin-interface` version, chosen with a Cargo feature
-  (exactly one may be enabled):
+The signed message is 94 bytes:
 
-  | Agave | Feature | Interface | Status |
-  |---|---|---|---|
-  | 4.4.x | `agave-4-4` | `=5.0.0` | verified live on the solana-cli 4.4.1 test validator |
-  | 4.5.x (devnet, mainnet) | `agave-4-5` (default) | `=6.0.0` | compile-verified only |
-  | 5.0 (alpha / beta) | `agave-5-0` | `=8.0.0` | compile-verified only |
+| Offset | Bytes | Field |
+|---|---|---|
+| 0 | 21 | `afterglow-attestation` |
+| 21 | 1 | version, 2 |
+| 22 | 32 | genesis hash |
+| 54 | 8 | slot, u64 LE |
+| 62 | 32 | bank hash |
 
-- the Rust compiler: build with the same `rustc` as the Agave release (the
-  version in that release's `rust-toolchain.toml`), e.g.
-  `cargo +1.xx.y build ...`.
-
-```sh
-# Agave 4.5.x (default feature): target/release/libafterglow_plugin.so (.dylib on macOS)
-cargo build --release -p afterglow-plugin
-# Agave 4.4.x or 5.0: the default feature must be switched off, or two are enabled
-cargo build --release -p afterglow-plugin --no-default-features --features agave-4-4
-cargo build --release -p afterglow-plugin --no-default-features --features agave-5-0
-```
-
-On load the plugin logs its version and interface, e.g. `afterglow: loaded
-v0.1.0 (agave-geyser-plugin-interface 6.0.0, Agave 4.5.x; ...)`; if the
-validator dies before that line, rebuild with the matching feature and
-toolchain.
-
-Config (JSON), passed with `--geyser-plugin-config <file>`:
-
-```json
-{ "libpath": "/opt/afterglow/libafterglow_plugin.so",
-  "name": "afterglow",
-  "socket": "/run/afterglow/footers.sock",
-  "max_queue": 4096 }
-```
-
-`socket` defaults to `/run/afterglow/footers.sock` and `max_queue` to 4096.
-`name` is read by Agave's plugin host and must be unique if you load the
-plugin more than once (one instance per socket). Agave delivers root
-notifications to geyser plugins only when the validator runs with
-`--rpc-port`; without them no footer is ever final, and the plugin logs a
-warning after 60 s of footers without roots. Block footers exist only under
-Alpenglow (on a test validator: `solana-test-validator --alpenglow`). Unix
-socket paths are limited to about 104 bytes (macOS) or 108 (Linux).
-
-### Sidecar (`sidecar/`, `afterglow-sidecar`)
-
-It reads finalized footers, picks each 64-slot window's checkpoint with
-`afterglow_core::CheckpointTracker`, signs the 126-byte attestation with its
-Falcon-512 key once, and POSTs it to `<server>/v1/attestations`. Before
-signing it writes the slot to `<vote>.slot` beside the key file (fsynced) and
-never signs that slot, or an older one, again: a restart, a rotated key, or
-a validator that comes back on another fork, cannot make it sign two blocks
-for one slot. Keep that file with the key; the directory must be writable,
-or the sidecar does not start. The key file is locked while the sidecar
-runs, so a second sidecar on the same key is refused. A 2xx or 409
+The sidecar signs each checkpoint once and POSTs it to
+`<server>/v1/attestations`. Before signing it writes the slot to `<vote>.slot` beside the key file (fsynced) and
+never signs in that window, or an older one, again: a restart, a rotated key,
+or a validator that comes back on another fork, cannot make it sign two blocks
+for one window. Keep that file with the key; the directory must be writable,
+or the sidecar does not start. The key file and `<vote>.slot.lock` are locked
+while the sidecar runs, so a second sidecar on the same key, or with another
+key for the same vote in the same directory, is refused. A 2xx or 409
 (already stored) counts as accepted. Transport errors, 5xx, 408, 425 and 429
 are retried with backoff until the checkpoint is 640 slots old. Any other 4xx
 is a permanent rejection: it is logged at error level and not retried.
@@ -278,14 +242,13 @@ Falcon key signs over, and this keeps a stolen BLS key from outrunning
 `disable-bls-recovery`. When the server answers `"confirmed": false` the
 command says so; check the signature before acting on it.
 
-With `rpc` set in its config, `run` reads its own `FalconKey` once a minute
+`run` reads its own `FalconKey` once a minute
 and, while a re-registration is pending, logs an error and sets
 `afterglow_sidecar_pending_reregister` to 1. Alert on it: unless you
 requested it, someone holds your BLS key, and `disable-bls-recovery` refuses
 them for good. It also sets `afterglow_sidecar_key_mismatch` to 1 while the
 registered key is not the one the sidecar loaded (a takeover that finished,
-or a rotation `falcon_key` was not updated for). Without `rpc` neither
-check runs, and the sidecar warns at startup.
+or a rotation `falcon_key` was not updated for).
 
 **BLS recovery advice.** Registration starts with BLS recovery enabled, so a
 lost Falcon key can be replaced through the vote account's BLS key (with the
@@ -301,29 +264,15 @@ Config (TOML):
 server = "https://afterglow.example.com"
 vote = "<vote account>"
 falcon_key = "/etc/afterglow/falcon.key"       # public key at falcon.key.pub
-socket = "/run/afterglow/footers.sock"         # same path as the plugin's `socket`
-genesis_hash = "<base58>"                      # or `rpc = "<url>"` to fetch it; `rpc` also turns on the FalconKey check
+rpc = "http://127.0.0.1:8899"                  # your own node
+genesis_hash = "<base58>"                      # startup and signing fail if `rpc` disagrees
 metrics_bind = "127.0.0.1:9464"                # /health and /metrics (this default)
 ```
 
-The sidecar reads the plugin's 89-byte frames from `socket`. A partial
-frame at disconnect is discarded. The socket is created with mode 0600 and
-accepts one connection at a time; a second connection is closed while the
-first is live. Run the sidecar and the validator as the same user and keep the
-socket directory owned by that user: any process that can connect could feed
-fabricated footers.
-
-**Footers come only from Geyser.** Agave exposes block footers only through
-the Geyser `notify_block_footer` callback. JSON-RPC carries neither a block's
-bank hash nor its block-final certificate (`getBlock` returns only
-`blockHeight`, `blockTime`, `blockhash`, `parentSlot` and
-`previousBlockhash`; checked live on devnet, Agave 4.5.0, 2026-12-27), so the
-sidecar has no RPC source.
-
-Metrics (`afterglow_sidecar_*`): `footers_seen`, `windows_signed`, `posts_ok`,
+Metrics (`afterglow_sidecar_*`): `windows_signed`, `posts_ok`,
 `posts_failed` (each failed attempt), `posts_rejected`, `posts_expired`,
-`windows_skipped`, `last_footer_slot`, `pending_reregister`, `key_mismatch`. `/health` returns 503 if no footer
-arrived in 30 s.
+`last_root_slot`, `pending_reregister`, `key_mismatch`. `/health` returns 503
+if the finalized tip has not advanced in 30 s.
 
 ## Server guide
 
@@ -377,7 +326,7 @@ Endpoints (errors are `{"code": "<Code>", "message": "..."}`):
 
 | Endpoint | Answers |
 |---|---|
-| `POST /v1/attestations` `{vote, slot, message, signature}` (hex) | 202 `{signed_stake, total_stake}` stored; 409 already stored; 400 malformed or slot mismatch; 422 wrong cluster, more than 640 slots behind the tip, not newer than `Latest`, bad signature, or a third candidate in one window; 425 more than 64 slots ahead of the tip the server sees (retry); 404 vote not in the epoch's stake set or not registered; 503 no stake set for the epoch yet, RPC down or key changed mid-check (retry); 429 rate limited |
+| `POST /v1/attestations` `{vote, slot, message, signature}` (hex) | 202 `{signed_stake, total_stake}` stored; 409 already stored; 400 malformed or slot mismatch; 422 wrong cluster, more than 640 slots behind the tip, not newer than `Latest`, bad signature, or a third candidate in one window; 425 more than 64 slots ahead of the tip the server sees (retry); 404 vote not in the epoch's stake set, or no Falcon key registered by the message's slot; 503 no stake set for the epoch yet, RPC down or key changed mid-check (retry); 429 rate limited |
 | `POST /v1/registrations` (`SignedRegistration`, from `register --out`) | 202 `{signature, confirmed}`; 400 malformed; 404 not in the current stake set; 409 already registered; 422 the program would reject it (bad signature or hints, bad key, no BLS key) or did; 429 rate limited or already one with this authorization this epoch; 503 RPC down, no stake set, or no payer |
 | `POST /v1/key-actions` `{vote, action}` (rotate, set/clear BLS recovery, request/cancel/finish re-registration) | as registrations; 404 also for an unregistered vote; 422 also for recovery disabled, nothing pending, wrong pending key, or too early |
 | `GET /v1/latest` | 200 `{slot, quorum, message_hash}` (the onchain `Latest`; slot 0 before the first quorum); 404 `Latest` not initialized; 503 RPC down |
@@ -425,8 +374,8 @@ For the sidecar and API; there is no standalone CLI.
   total priority fee (lamports, `0` = unset) set. It returns
   `Err(TxError::TooLarge)` if the transaction exceeds `MAX_TX_LEN` (4096).
 
-`open` accepts only a 126-byte message that starts with the Afterglow v1
-header (`afterglow-attestation` and version 1), so a quorum, and `Latest`,
+`open` accepts only a 94-byte message that starts with the Afterglow v2
+header (`afterglow-attestation` and version 2), so a quorum, and `Latest`,
 is always over an attestation. The program cannot see the genesis hash:
 consumers must compare `Latest::genesis_hash()` with their cluster's.
 
@@ -444,7 +393,7 @@ let latest = Latest::parse(latest_account.owner(), &latest_data)?;
 // to read, and none that can be closed under you.
 assert_eq!(latest.genesis_hash(), &MY_CLUSTER_GENESIS);
 let slot = latest.slot();
-let (block_id, bank_hash) = (latest.block_id(), latest.bank_hash());
+let bank_hash = latest.bank_hash();
 let quorum_key = latest.quorum();
 
 let q = afterglow::Quorum::parse(quorum_account.owner(), &quorum_data)?;
@@ -484,45 +433,43 @@ the remaining `ceil(bitmapLen / 8)` bytes.
 ```
 scripts/check-sbf-frames.sh        # cargo build-sbf --arch v3 in program/, fails on stack-frame overflows
 cargo test --workspace
-cargo build --release -p afterglow-server -p afterglow-sidecar -p afterglow-plugin
+cargo build --release -p afterglow-server -p afterglow-sidecar
 ```
 
 ## Live runs
 
-Two drivers, every program call in a TXv1 transaction:
-`scripts/e2e-local.sh` runs the whole system (plugin, sidecars, server,
-crank) on a local Alpenglow test validator, and
+Three drivers, every program call in a TXv1 transaction:
+`scripts/e2e-local.sh` runs the whole system (sidecars, server, crank) on a
+local Alpenglow test validator, `scripts/cluster/run.py` runs it on
+[four validators](#four-validators), and
 `crates/afterglow-client/examples/e2e.rs` has the cluster helpers (`local`,
 `local-setup`, `report`, `devnet`).
 
 ```sh
 # Prerequisites: the program, the release binaries and epoch-stakes @ a14dd59.
 scripts/check-sbf-frames.sh
-cargo build --release -p afterglow-server -p afterglow-sidecar -p afterglow-plugin
+cargo build --release -p afterglow-server -p afterglow-sidecar
 cargo build --release -p afterglow-client --example e2e
 git clone https://github.com/blueshift-gg/epoch-stakes-program && cd epoch-stakes-program
 git checkout a14dd59
 cargo build-sbf --manifest-path program/Cargo.toml && cargo build --release -p epoch-stakes-crank
 
-# Local: plugin -> sidecars -> server -> program, until Latest advances 3 times.
+# Local: sidecars -> server -> program, until Latest advances 3 times.
 EPOCH_STAKES_DIR=../epoch-stakes-program scripts/e2e-local.sh /tmp/afterglow-e2e
-#   The script builds the plugin with `--no-default-features --features agave-4-4` (solana-cli 4.4.x
-#   test validator) unless PLUGIN_LIB=<plugin built for your test validator's Agave release> is set.
-#   SOCK_DIR=<short directory for the Unix sockets>  ADVANCES=3  SLOTS_PER_EPOCH=128
+#   ADVANCES=3  SLOTS_PER_EPOCH=128  PROFILE=release
 
 # Devnet: a BLS vote account, then register through the server or directly.
 cargo run --release -p afterglow-client --example e2e -- devnet --dir <scratch> [--create-only]
 ```
 
 `e2e-local.sh` starts `solana-test-validator --alpenglow` with both programs
-at their real addresses and one plugin instance per sidecar (distinct `name`
-and socket); `e2e local-setup` creates 4 BLS vote accounts
+at their real addresses; `e2e local-setup` creates 4 BLS vote accounts
 (`InitializeAccountV2`, each with its own node identity and 100 SOL) with
 75,000 SOL of stake each and waits for it to activate; the epoch-stakes crank
 runs with `--watch 3`; the server runs with a fresh payer; each validator
 gets a Falcon key from `afterglow-sidecar keygen`, registers through the
 server (`afterglow-sidecar register --server`, retried until the crank has
-published the epoch) and runs `afterglow-sidecar run` on its plugin socket.
+published the epoch) and runs `afterglow-sidecar run`.
 The script then polls `GET /v1/latest` and finally writes the server's and
 sidecars' metrics and `e2e report` (every transaction the server's payer
 sent, with instruction, size and CU).
@@ -534,13 +481,51 @@ accounts sharing a node identity are dropped from the epoch's ranked BLS set,
 which panics agave 4.4.1's votor (`total stakes should not be 0`) once every
 staked account shares one, so each gets its own identity.
 
-### Local, 2026-12-27 (Alpenglow test validator, real footers)
+### Four validators
+
+`scripts/cluster/run.py` runs four Alpenglow validators from Agave's
+`LocalCluster`, each with its own ledger, RPC and an equal stake, and one
+sidecar per validator. Two signers must leave a checkpoint `pending` and
+`Latest` at 0; three must finalize it; then a different three must finalize
+the next one. For each, every node's `SlotHashes` must hold the bank hash in
+the quorum's message. `NONVOTING=1` turns ordinary voting off on the fourth
+validator, whose endorsement must still count.
+
+```sh
+agave=$(mktemp -d)
+git clone --depth 1 --branch v4.5.0-rc.1 https://github.com/anza-xyz/agave "$agave"
+mkdir -p "$agave/local-cluster/src/bin"
+cp scripts/cluster/afterglow-cluster.rs "$agave/local-cluster/src/bin/"
+(cd "$agave" && CARGO_PROFILE_DEV_DEBUG=0 cargo build --locked -p solana-local-cluster \
+  --features agave-unstable-api,dev-context-only-utils --bin afterglow-cluster)
+EPOCH_STAKES_DIR=../epoch-stakes-program python3 scripts/cluster/run.py \
+  "$agave/target/debug/afterglow-cluster"
+```
+
+`PROFILE` picks the server, sidecar and crank builds (default `release`);
+`SERVER_PORT` defaults to 20080, and the four ports above it serve sidecar
+metrics. Logs and throwaway keys stay in the printed work directory.
+
+### Runs with message version 2, 2026-12-29
+
+Agave 4.5.0-rc.1, debug builds.
+
+- Four validators, run twice: once with all four voting, once with
+  `NONVOTING=1`. Both times slot 127 stayed `pending` with two signers (50%)
+  and `Latest` at 0, then slots 191 and 255 each finalized with a different
+  three signers (75%).
+- `e2e-local.sh`: `Latest` advanced to slots 703, 767 and 831 in 29 s, with no
+  failed transaction. `open` was 377 B and 3.5k CU; `verify` with one
+  signature 983 B and 171k to 182k CU.
+
+The runs below predate message version 2: their messages were 126 bytes (so
+`open` was 32 B larger) and the checkpoints came from a Geyser plugin that
+no longer exists.
+
+### Local, 2026-12-27 (Alpenglow test validator, Geyser plugin)
 
 solana-cli 4.4.1 test validator with `--alpenglow`, 128 slots per epoch
-(about 0.3 s slots), the plugin built against `agave-geyser-plugin-interface`
-`=5.0.0` (the version agave 4.4.x uses, now the `agave-4-4` feature; the
-then-committed `=8.0.0` build crashed this validator at load, see the
-operator guide). Footers, roots and
+(about 0.3 s slots). Footers, roots and
 block-final certificates are the validator's own: nothing is synthesized.
 The plugin delivered every finalized block to all five sidecars
 (`footers_seen` 814 each, `windows_skipped` 0).
