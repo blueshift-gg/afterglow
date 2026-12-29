@@ -19,6 +19,7 @@ name = "afterglow-server"
 path = "src/main.rs"
 
 [dependencies]
+epoch-stakes-sdk = { git = "https://github.com/blueshift-gg/epoch-stakes-program", rev = "d6c069fff2b05aa7bc172f5a2bd344d0d871bd47" }
 afterglow = { path = "../crates/afterglow" }
 solana-bls = { workspace = true, features = ["std"] }
 afterglow-client = { path = "../crates/afterglow-client" }

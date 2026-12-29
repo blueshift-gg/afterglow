@@ -7,7 +7,9 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::time::Duration;
 
-use afterglow::stakes::{StakeSet, STAKES_CURRENT, STAKES_PREVIOUS, STAKES_PROGRAM_ID};
+use afterglow::stakes::{
+    StakeSet, SE_COUNT, STAKES_CURRENT, STAKES_HEADER_LEN, STAKES_PREVIOUS, STAKES_PROGRAM_ID,
+};
 use afterglow::{FalconKey, Latest, PREPARED_LEN};
 use anyhow::{anyhow, bail, Context, Result};
 use base64::Engine as _;
@@ -179,7 +181,13 @@ struct ScheduleWire {
 }
 
 #[derive(Deserialize)]
+struct RpcContext {
+    slot: u64,
+}
+
+#[derive(Deserialize)]
 struct WithContext<T> {
+    context: RpcContext,
     value: T,
 }
 
@@ -247,7 +255,40 @@ impl RpcChain {
         Ok(Some((decode32(&a.owner).context("owner")?, data)))
     }
 
-    async fn schedule(&self) -> Result<&EpochSchedule> {
+    /// The confirmed slot, at least `min_slot`, and the epoch `current` held
+    /// at that same slot (`None` before the first publication).
+    pub async fn stake_header(&self, min_slot: u64) -> Result<(u64, Option<u64>)> {
+        let current = Pubkey::new_from_array(STAKES_CURRENT).to_string();
+        let r: WithContext<Option<AccountWire>> = self
+            .call(
+                "getAccountInfo",
+                json!([current, {
+                    "encoding": "base64", "commitment": "confirmed", "minContextSlot": min_slot,
+                    "dataSlice": {"offset": 0, "length": STAKES_HEADER_LEN},
+                }]),
+            )
+            .await?;
+        let published = match r.value {
+            Some(a) if decode32(&a.owner)? == STAKES_PROGRAM_ID => {
+                let h = base64::engine::general_purpose::STANDARD.decode(&a.data.0)?;
+                let h: [u8; STAKES_HEADER_LEN] =
+                    h.try_into().map_err(|_| anyhow!("short stake header"))?;
+                let epoch = u64::from_le_bytes(h[..8].try_into().unwrap());
+                (h[SE_COUNT..SE_COUNT + 2] != [0, 0]).then_some(epoch)
+            }
+            _ => None,
+        };
+        Ok((r.context.slot, published))
+    }
+
+    /// Whether the Afterglow program exists on this network. (Anyone can send
+    /// lamports to its address; the account is then the System Program's.)
+    pub async fn afterglow_deployed(&self) -> Result<bool> {
+        let program = self.account(&Pubkey::new_from_array(afterglow::ID)).await?;
+        Ok(program.is_some_and(|(owner, _)| owner != [0; 32]))
+    }
+
+    pub async fn schedule(&self) -> Result<&EpochSchedule> {
         self.schedule
             .get_or_try_init(|| async {
                 let w: ScheduleWire = self.call("getEpochSchedule", json!([])).await?;

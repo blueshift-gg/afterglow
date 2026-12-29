@@ -1,14 +1,13 @@
 #!/usr/bin/env bash
 # Live end-to-end run on a local Alpenglow test validator: one sidecar per
 # vote account reading finalized SlotHashes over RPC, the server finalizing
-# quorums onchain, the epoch-stakes crank keeping `current` up to date.
+# quorums onchain and publishing each epoch's stake set.
 #
 # Usage: scripts/e2e-local.sh <work-dir>
 #
 # Environment:
 #   EPOCH_STAKES_DIR  checkout of blueshift-gg/epoch-stakes-program, built with
-#                     `cargo build-sbf --manifest-path program/Cargo.toml` and
-#                     `cargo build --release -p epoch-stakes-crank` (required)
+#                     `cargo build-sbf --manifest-path program/Cargo.toml` (required)
 #   PROFILE           cargo build profile (default release)
 #   SLOTS_PER_EPOCH   default 128
 #   ADVANCES          how many times `GET /v1/latest` must advance (default 3)
@@ -34,12 +33,11 @@ KEYS=$WORK/keys
 LOGS=$WORK/logs
 BIN=$ROOT/target/${PROFILE:-release}
 E2E=$BIN/examples/e2e
-CRANK=$EPOCH_STAKES_DIR/target/${PROFILE:-release}/epoch-stakes-crank
 STAKES_SO=$EPOCH_STAKES_DIR/target/deploy/epoch_stakes_program.so
 NAMES="val0 val1 val2 val3 bootstrap"
 mkdir -p "$KEYS" "$LOGS"
 
-for f in "$CRANK" "$STAKES_SO" "$BIN/afterglow-server" "$BIN/afterglow-sidecar" "$E2E" \
+for f in "$STAKES_SO" "$BIN/afterglow-server" "$BIN/afterglow-sidecar" "$E2E" \
          "$ROOT/target/deploy/afterglow_program.so"; do
   [ -e "$f" ] || { echo "missing $f (build first, see README)" >&2; exit 1; }
 done
@@ -75,26 +73,27 @@ log "validator up, genesis $GENESIS"
 log "creating and staking vote accounts (waits for the stake to activate)"
 "$E2E" local-setup --rpc "$RPC" --ledger "$LEDGER" --dir "$KEYS" | tee "$LOGS/setup.log"
 
-log "starting epoch-stakes crank"
-"$CRANK" --url "$RPC" --keypair "$KEYS/local-payer.json" --watch 3 >"$LOGS/crank.log" 2>&1 &
-PIDS+=($!)
-
 solana-keygen new --no-bip39-passphrase -s --force -o "$KEYS/server-payer.json" >/dev/null
 solana -u "$RPC" airdrop 1000 "$KEYS/server-payer.json" >/dev/null
 SERVER_PAYER=$(solana-keygen pubkey "$KEYS/server-payer.json")
 cat >"$WORK/server.toml" <<EOF
+payer = "$KEYS/server-payer.json"
+
+[networks.local]
 rpc = "$RPC"
 bind = "127.0.0.1:$SERVER_PORT"
 genesis_hash = "$GENESIS"
-payer = "$KEYS/server-payer.json"
-priority_fee = 0
 EOF
 log "starting afterglow-server (payer $SERVER_PAYER)"
 RUST_LOG=info,afterglow_server=debug "$BIN/afterglow-server" --config "$WORK/server.toml" >"$LOGS/server.log" 2>&1 &
 PIDS+=($!)
-until curl -sf "$SERVER/health" >/dev/null; do sleep 1; done
+deadline=$((SECONDS + TIMEOUT))
+until curl -sf "$SERVER/ready" >/dev/null; do
+  [ "$SECONDS" -lt "$deadline" ] || { log "the server was not ready after $TIMEOUT s"; tail -5 "$LOGS/server.log" >&2; exit 1; }
+  sleep 1
+done
 
-# Register through the server. 503/404 until the crank has published the
+# Register through the server. 503/404 until it has published the
 # epoch that includes the new stake.
 # Commands inside the loop read from /dev/null so they cannot swallow the
 # rest of local-votes.txt.
@@ -139,6 +138,16 @@ except Exception: print("")')
   sleep 2
 done
 log "Latest advanced $seen times"
+# The windows on both sides of an epoch boundary must both finalize.
+python3 - "$WORK/latest.log" "$SPE" <<'PY'
+import json, sys
+slots = [json.loads(line.split(" ", 1)[1])["slot"] for line in open(sys.argv[1])]
+spe = int(sys.argv[2])
+crossed = [(a, b) for a, b in zip(slots, slots[1:]) if a and a // spe != b // spe]
+print("finalized across epoch boundaries:", crossed)
+# With few ADVANCES the run can end before it reaches a boundary.
+assert any(b // 64 == a // 64 + 1 for a, b in crossed) or slots[-1] - slots[1] < spe, slots
+PY
 
 curl -s "$SERVER/metrics" >"$WORK/server-metrics.txt"
 i=0

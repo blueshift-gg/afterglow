@@ -10,6 +10,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 if not __debug__:
@@ -17,7 +18,6 @@ if not __debug__:
 target = Path(__file__).resolve().parents[2] / "target"
 profile = os.getenv("PROFILE", "release")
 stakes = Path(os.environ["EPOCH_STAKES_DIR"]).resolve() / "target"
-crank = stakes / profile / "epoch-stakes-crank"
 server = target / profile / "afterglow-server"
 sidecar = target / profile / "afterglow-sidecar"
 cluster = Path(sys.argv[1]).resolve()
@@ -120,16 +120,30 @@ def run():
     wait("first epoch boundary", lambda: rpc(url, "getEpochInfo")["epoch"] > 0)
     assert rpc(url, "getMinimumBalanceForRentExemption", 1122) > 0
     payer = work / "payer.json"
-    cfg = config(
-        work / "server.toml",
-        rpc=url,
-        payer=payer,
-        genesis_hash=genesis,
-        bind=api[7:],
-    )
-    start("crank", crank, "--url", url, "--keypair", payer, "--watch", "3")
+    cfg = work / "server.toml"
+    offline = f"127.0.0.1:{port + 5}"
+    cfg.write_text(f"""payer = "{payer}"
+
+[networks.local]
+rpc = "{url}"
+bind = "{api[7:]}"
+genesis_hash = "{genesis}"
+
+[networks.offline]
+rpc = "http://127.0.0.1:1"
+bind = "{offline}"
+genesis_hash = "11111111111111111111111111111111"
+""")
     start("server", server, "--config", cfg)
-    wait("Latest initialization", lambda: get("latest"))
+    # The network that never answers must not hold up the other one.
+    wait("server ready", lambda: urlopen(api + "/ready", timeout=5).status == 200)
+    assert urlopen(f"http://{offline}/health", timeout=5).status == 200
+    for path in ["ready", "v1/latest"]:
+        try:
+            urlopen(f"http://{offline}/{path}", timeout=5)
+            raise AssertionError(f"offline network answered /{path}")
+        except HTTPError as e:
+            assert e.code == 503
     for i, (_, vote, endpoint) in enumerate(nodes):
         key = work / f"{i}.falcon"
         sp.run([sidecar, "keygen", "--out", key], check=True)

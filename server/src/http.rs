@@ -12,7 +12,10 @@
 //! program would reject it: bad signature or hints, bad key, key state, too
 //! early; or it did reject the transaction), 429 (rate
 //! limited, or this vote already had a submission this epoch), 503 (RPC
-//! down, no stake set yet, or no payer configured).
+//! down or no stake set yet).
+//!
+//! Every `/v1` route answers 503 `NotServing` until the server has found the
+//! Afterglow program onchain.
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::Ordering::Relaxed;
@@ -21,9 +24,12 @@ use std::time::Instant;
 
 use afterglow_core::api::{AttestationPost, KeyActionPost, LatestResponse, SignedRegistration};
 use axum::body::Bytes;
-use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRequestParts, Path, State as AxState};
+use axum::extract::{
+    ConnectInfo, DefaultBodyLimit, FromRequestParts, Path, Request, State as AxState,
+};
 use axum::http::request::Parts;
 use axum::http::{header, StatusCode};
+use axum::middleware::{from_fn_with_state, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -42,8 +48,8 @@ pub const BODY_LIMIT: usize = 16 * 1024;
 pub struct App<C> {
     pub state: State,
     pub chain: C,
-    /// Pays for finalization and paid submissions; `None` serves ingest only.
-    pub payer: Option<Payer>,
+    /// Pays for finalization, paid submissions and stake publication.
+    pub payer: Payer,
 }
 
 #[derive(Serialize)]
@@ -193,7 +199,7 @@ impl PaidReject {
             | PaidReject::TooEarly
             | PaidReject::TransactionFailed => StatusCode::UNPROCESSABLE_ENTITY,
             PaidReject::RateLimited | PaidReject::EpochLimit => StatusCode::TOO_MANY_REQUESTS,
-            PaidReject::NoStakeSet | PaidReject::ChainUnavailable | PaidReject::NoPayer => {
+            PaidReject::NoStakeSet | PaidReject::ChainUnavailable => {
                 StatusCode::SERVICE_UNAVAILABLE
             }
         }
@@ -221,7 +227,6 @@ impl PaidReject {
             }
             PaidReject::NoStakeSet => "no stake set for the current epoch yet; retry later",
             PaidReject::ChainUnavailable => "RPC unavailable; retry later",
-            PaidReject::NoPayer => "this server does not submit transactions",
         }
     }
 }
@@ -279,7 +284,7 @@ async fn post_registration<C: Chain>(
         Ok(r) => r,
         Err(e) => return e.into_response(),
     };
-    submitted(submit::register(&app.state, &app.chain, app.payer.as_ref(), reg).await)
+    submitted(submit::register(&app.state, &app.chain, &app.payer, reg).await)
 }
 
 async fn post_key_action<C: Chain>(
@@ -291,7 +296,7 @@ async fn post_key_action<C: Chain>(
         Ok(p) => p,
         Err(e) => return e.into_response(),
     };
-    submitted(submit::key_action(&app.state, &app.chain, app.payer.as_ref(), post).await)
+    submitted(submit::key_action(&app.state, &app.chain, &app.payer, post).await)
 }
 
 async fn get_latest<C: Chain>(AxState(app): AxState<Arc<App<C>>>) -> Response {
@@ -340,15 +345,42 @@ async fn metrics<C: Chain>(AxState(app): AxState<Arc<App<C>>>) -> Response {
         .into_response()
 }
 
+async fn ready<C: Chain>(AxState(app): AxState<Arc<App<C>>>) -> StatusCode {
+    if app.state.ready() {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    }
+}
+
+async fn if_serving<C: Chain>(
+    AxState(app): AxState<Arc<App<C>>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    if app.state.serving.load(Relaxed) {
+        next.run(req).await
+    } else {
+        error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "NotServing",
+            "the Afterglow program was not found on this network; retry later",
+        )
+    }
+}
+
 pub fn router<C: Chain>(app: Arc<App<C>>) -> Router {
     Router::new()
-        .route("/health", get(|| async { "ok" }))
-        .route("/metrics", get(metrics::<C>))
         .route("/v1/attestations", post(post_attestation::<C>))
         .route("/v1/registrations", post(post_registration::<C>))
         .route("/v1/key-actions", post(post_key_action::<C>))
         .route("/v1/latest", get(get_latest::<C>))
         .route("/v1/checkpoints/{slot}", get(get_checkpoint::<C>))
+        // Covers the routes above only.
+        .route_layer(from_fn_with_state(app.clone(), if_serving::<C>))
+        .route("/health", get(|| async { "ok" }))
+        .route("/metrics", get(metrics::<C>))
+        .route("/ready", get(ready::<C>))
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
         .with_state(app)
 }

@@ -1,38 +1,57 @@
-//! Server configuration (TOML).
+//! Server configuration (TOML): one payer and policy for every network, and
+//! an RPC, a listener and state of its own for each.
 //!
 //! ```toml
-//! rpc = "http://127.0.0.1:8899"
-//! bind = "0.0.0.0:8080"                                          # optional, this default
-//! genesis_hash = "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d"  # optional; checked against rpc
+//! payer = "/etc/afterglow/payer.json"  # pays on every network
+//! priority_fee = 0             # lamports per Afterglow transaction (optional)
 //! ip_rate = [50, 200]          # posts per client IP: per second, burst (optional)
 //! vote_fetch_rate = [1, 5]     # FalconKey RPC fetches per vote: per second, burst (optional)
 //! refetch_rate = [100, 200]    # FalconKey RPC fetches in total: per second, burst (optional)
-//! payer = "/etc/afterglow/payer.json"  # optional; without it the server only ingests
-//! priority_fee = 0             # lamports per transaction (optional)
 //! paid_ip_rate = [1, 5]        # registrations / key actions per client IP (optional)
 //! paid_rate = [1, 10]          # registrations / key actions in total (optional)
 //! trusted_proxies = ["10.0.0.0/8"]  # believe X-Forwarded-For from these peers (optional)
+//!
+//! [networks.devnet]
+//! rpc = "http://127.0.0.1:8899"
+//! bind = "0.0.0.0:8080"
+//! genesis_hash = "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG"  # checked against rpc
+//! sigmabuffer = "<program id>"     # stake uploads through your own deployment (optional)
+//! crank_micro_lamports_per_cu = 0  # priority fee of stake publication (optional)
 //! ```
 
+use std::collections::{BTreeMap, HashSet};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
-use serde::Deserialize;
+use anyhow::{ensure, Context, Result};
+use serde::{de::Error as _, Deserialize, Deserializer};
 
 use crate::proxy::TrustedProxies;
 use crate::state::StateConfig;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Config {
+pub struct Network {
     /// JSON-RPC URL. May carry an API key: never logged.
     pub rpc: String,
-    #[serde(default = "default_bind")]
     pub bind: SocketAddr,
-    /// Expected cluster genesis hash, base58; startup fails if RPC disagrees.
+    /// Expected genesis hash; the network stops if RPC disagrees.
+    #[serde(deserialize_with = "base58")]
+    pub genesis_hash: [u8; 32],
+    /// A sigmabuffer deployment with the payer as its compiled-in authority,
+    /// for stake uploads; otherwise they go through loader-v3 buffers.
+    #[serde(default, deserialize_with = "base58")]
+    pub sigmabuffer: Option<[u8; 32]>,
+    /// Priority fee of stake publication, micro-lamports per compute unit.
     #[serde(default)]
-    pub genesis_hash: Option<String>,
+    pub crank_micro_lamports_per_cu: Option<u64>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    /// By name, which only labels logs.
+    pub networks: BTreeMap<String, Network>,
     #[serde(default)]
     pub ip_rate: Option<(u32, u32)>,
     #[serde(default)]
@@ -40,10 +59,9 @@ pub struct Config {
     #[serde(default)]
     pub refetch_rate: Option<(u32, u32)>,
     /// Solana keypair file (JSON array of 64 bytes) paying for finalization,
-    /// closes and paid submissions. Without it, none of those run.
-    #[serde(default)]
-    pub payer: Option<PathBuf>,
-    /// Total priority fee per transaction, lamports.
+    /// closes, paid submissions and stake publication.
+    pub payer: PathBuf,
+    /// Total priority fee per Afterglow transaction, lamports.
     #[serde(default)]
     pub priority_fee: u64,
     #[serde(default)]
@@ -56,10 +74,6 @@ pub struct Config {
     pub trusted_proxies: TrustedProxies,
 }
 
-fn default_bind() -> SocketAddr {
-    "0.0.0.0:8080".parse().unwrap()
-}
-
 impl Config {
     pub fn load(path: &Path) -> Result<Self> {
         let text =
@@ -69,8 +83,14 @@ impl Config {
 
     pub fn parse(text: &str) -> Result<Self> {
         let c: Config = toml::from_str(text)?;
-        if let Some(g) = &c.genesis_hash {
-            parse_hash(g)?;
+        ensure!(!c.networks.is_empty(), "configure at least one network");
+        let (mut binds, mut hashes) = (HashSet::new(), HashSet::new());
+        for (name, n) in &c.networks {
+            ensure!(binds.insert(n.bind), "{name}: `bind` is already used");
+            ensure!(
+                hashes.insert(n.genesis_hash),
+                "{name}: `genesis_hash` is already used"
+            );
         }
         Ok(c)
     }
@@ -99,13 +119,14 @@ pub fn read_keypair(path: &Path) -> Result<solana_keypair::Keypair> {
         .map_err(|e| anyhow::anyhow!("{}: not a keypair file: {e}", path.display()))
 }
 
-/// A base58 32-byte hash.
-pub fn parse_hash(s: &str) -> Result<[u8; 32]> {
-    bs58::decode(s)
-        .into_vec()
-        .ok()
-        .and_then(|v| v.try_into().ok())
-        .with_context(|| format!("bad hash {s:?}: expected base58 32 bytes"))
+/// 32 bytes of base58: a hash or an address.
+fn base58<'de, D: Deserializer<'de>, T: From<[u8; 32]>>(d: D) -> Result<T, D::Error> {
+    let s = String::deserialize(d)?;
+    let bytes = bs58::decode(&s).into_vec().ok();
+    let bytes: Option<[u8; 32]> = bytes.and_then(|v| v.try_into().ok());
+    bytes
+        .map(T::from)
+        .ok_or_else(|| D::Error::custom(format!("{s:?}: expected base58 32 bytes")))
 }
 
 #[cfg(test)]
@@ -114,40 +135,42 @@ mod tests {
 
     #[test]
     fn parses_with_defaults_and_overrides() {
-        let c = Config::parse(r#"rpc = "http://r""#).unwrap();
-        assert_eq!(c.bind, default_bind());
-        assert_eq!(c.state_config().ip_rate, StateConfig::default().ip_rate);
-        assert_eq!((c.payer.as_ref(), c.priority_fee), (None, 0));
-
-        let c = Config::parse(
-            r#"
+        const LOCAL: &str = r#"
+[networks.local]
 rpc = "http://r"
 bind = "127.0.0.1:9000"
 genesis_hash = "11111111111111111111111111111111"
+"#;
+        let parse = |policy: &str| Config::parse(&format!("payer = \"/k.json\"\n{policy}{LOCAL}"));
+        let c = parse("").unwrap();
+        assert_eq!(c.networks["local"].bind, "127.0.0.1:9000".parse().unwrap());
+        assert_eq!(c.networks["local"].genesis_hash, [0; 32]);
+        assert_eq!(c.state_config().ip_rate, StateConfig::default().ip_rate);
+        assert_eq!((c.payer, c.priority_fee), (PathBuf::from("/k.json"), 0));
+
+        let c = parse(
+            r#"
 ip_rate = [5, 10]
 refetch_rate = [7, 8]
-payer = "/k.json"
 priority_fee = 5000
 paid_rate = [2, 3]
 "#,
         )
         .unwrap();
-        assert_eq!(c.bind, "127.0.0.1:9000".parse().unwrap());
         assert_eq!(c.state_config().ip_rate, (5, 10));
         assert_eq!(c.state_config().refetch_rate, (7, 8));
-        assert_eq!(c.payer, Some(PathBuf::from("/k.json")));
         assert_eq!(c.priority_fee, 5000);
         assert_eq!(c.state_config().paid_rate, (2, 3));
         assert_eq!(c.state_config().paid_ip_rate, (1, 5));
-        assert!(Config::parse("rpc = \"x\"\ngenesis_hash = \"nope\"").is_err());
-        assert!(Config::parse("rpc = \"x\"\nunknown = 1").is_err());
+        assert!(Config::parse(LOCAL).is_err());
+        assert!(parse("unknown = 1").is_err());
         assert!(c.state_config().trusted_proxies.is_empty());
-        let c = Config::parse("rpc = \"x\"\ntrusted_proxies = [\"10.0.0.0/8\", \"::1\"]").unwrap();
+        let c = parse("trusted_proxies = [\"10.0.0.0/8\", \"::1\"]").unwrap();
         assert!(c
             .state_config()
             .trusted_proxies
             .contains("10.2.3.4".parse().unwrap()));
-        assert!(Config::parse("rpc = \"x\"\ntrusted_proxies = [\"10.0.0.0/40\"]").is_err());
+        assert!(parse("trusted_proxies = [\"10.0.0.0/40\"]").is_err());
     }
 
     #[test]

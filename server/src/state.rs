@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::net::IpAddr;
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -15,6 +15,7 @@ use anyhow::Result;
 use solana_pubkey::Pubkey;
 
 use crate::chain::{Chain, LatestInfo, OwnedStakeSet};
+use crate::epoch::FAR_POLL;
 use crate::metrics::Metrics;
 use crate::proxy::TrustedProxies;
 use crate::ratelimit::RateLimiter;
@@ -101,6 +102,9 @@ pub struct Inner {
     /// Epochs whose stake set was absent, and when we last looked.
     missing_stake_sets: HashMap<u64, Instant>,
     tip: Option<Tip>,
+    /// When the current epoch's stake set was last seen published; `None`
+    /// while it is not.
+    pub stakes_seen: Option<Instant>,
     /// Quorum accounts this server opened, until closed.
     pub opened: BTreeMap<Pubkey, Opened>,
     /// Candidates whose finalization failed, and when to try again.
@@ -222,6 +226,9 @@ pub struct State {
     pub finalizing: tokio::sync::Mutex<()>,
     /// Held by the tip or stake-set fetch in flight.
     fetching: tokio::sync::Mutex<()>,
+    /// Whether `/v1` is served: set once the Afterglow program was found
+    /// onchain (a network may only have epoch-stakes).
+    pub serving: AtomicBool,
     pub metrics: Metrics,
     /// Test hook run just before an accepted post is stored.
     #[cfg(test)]
@@ -244,6 +251,7 @@ impl State {
             finalizing: tokio::sync::Mutex::new(()),
             fetching: tokio::sync::Mutex::new(()),
             cfg,
+            serving: AtomicBool::new(false),
             metrics: Metrics::default(),
             #[cfg(test)]
             before_store: Mutex::new(None),
@@ -256,6 +264,15 @@ impl State {
 
     pub fn cfg(&self) -> &StateConfig {
         &self.cfg
+    }
+
+    /// Checkpoints can finalize: `Latest` exists, and the current epoch's
+    /// stake set was seen published within two of the longest polls.
+    pub fn ready(&self) -> bool {
+        let g = self.lock();
+        self.serving.load(Relaxed)
+            && g.tip.is_some_and(|t| t.latest.is_some())
+            && g.stakes_seen.is_some_and(|t| t.elapsed() < 2 * FAR_POLL)
     }
 
     /// Records one more failure: the next try waits `start · 2^(count-1)`,
@@ -335,24 +352,31 @@ impl State {
         if let Some(answer) = cached() {
             return Ok(answer);
         }
-        let fetched = chain.stake_set(epoch).await?.map(Arc::new);
-        let mut g = self.lock();
-        match &fetched {
-            Some(s) => {
-                g.missing_stake_sets.remove(&epoch);
-                g.stake_sets.insert(epoch, s.clone());
-                while g.stake_sets.len() > STAKE_SETS_KEPT {
-                    g.stake_sets.pop_first();
-                }
-            }
-            None => {
-                g.missing_stake_sets.retain(|e, _| e.abs_diff(epoch) <= 2);
-                if g.missing_stake_sets.insert(epoch, Instant::now()).is_none() {
-                    self.metrics.epochs_without_stake_set.fetch_add(1, Relaxed);
-                }
-            }
+        if let Some(set) = chain.stake_set(epoch).await? {
+            return Ok(Some(self.cache_stakes(set)));
         }
-        Ok(fetched)
+        let mut g = self.lock();
+        // The epoch loop may have cached the set during this RPC.
+        if let Some(s) = g.stake_sets.get(&epoch) {
+            return Ok(Some(s.clone()));
+        }
+        g.missing_stake_sets.retain(|e, _| e.abs_diff(epoch) <= 2);
+        if g.missing_stake_sets.insert(epoch, Instant::now()).is_none() {
+            self.metrics.epochs_without_stake_set.fetch_add(1, Relaxed);
+        }
+        Ok(None)
+    }
+
+    /// Caches a published stake set, over any remembered miss.
+    pub fn cache_stakes(&self, set: OwnedStakeSet) -> Arc<OwnedStakeSet> {
+        let (epoch, set) = (set.epoch(), Arc::new(set));
+        let mut g = self.lock();
+        g.missing_stake_sets.remove(&epoch);
+        g.stake_sets.insert(epoch, set.clone());
+        while g.stake_sets.len() > STAKE_SETS_KEPT {
+            g.stake_sets.pop_first();
+        }
+        set
     }
 
     /// The cached FalconKey of `vote`, if any.

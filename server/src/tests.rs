@@ -726,6 +726,16 @@ fn json_req(p: &AttestationPost) -> Request<Body> {
     post_req(serde_json::to_vec(p).unwrap())
 }
 
+fn app(state: State, chain: FakeChain) -> Arc<App<FakeChain>> {
+    state.serving.store(true, Relaxed);
+    let payer = payer();
+    Arc::new(App {
+        state,
+        chain,
+        payer,
+    })
+}
+
 fn get(path: &str) -> Request<Body> {
     Request::get(path).body(Body::empty()).unwrap()
 }
@@ -733,11 +743,7 @@ fn get(path: &str) -> Request<Body> {
 #[tokio::test]
 async fn http_returns_codes() {
     let Env { chain, state, vals } = Env::new(&[3, 1]);
-    let app = Arc::new(App {
-        state,
-        chain,
-        payer: None,
-    });
+    let app = app(state, chain);
     let r = router(app.clone());
 
     let ok = post(&vals[0], TIP, 1);
@@ -838,11 +844,7 @@ async fn http_rate_limits_per_ip_and_caps_body() {
         ip_rate: (0, 2),
         ..test_config()
     });
-    let r = router(Arc::new(App {
-        state,
-        chain,
-        payer: None,
-    }));
+    let r = router(app(state, chain));
     let p = post(&vals[0], TIP, 1);
     assert_eq!(call(&r, json_req(&p)).await.0, StatusCode::ACCEPTED);
     assert_eq!(call(&r, json_req(&p)).await.0, StatusCode::CONFLICT);
@@ -872,11 +874,7 @@ fn one_post_per_ip(chain: FakeChain, trusted_proxies: &str) -> axum::Router {
         trusted_proxies: trusted_proxies.parse().unwrap(),
         ..test_config()
     });
-    router(Arc::new(App {
-        state,
-        chain,
-        payer: None,
-    }))
+    router(app(state, chain))
 }
 
 #[tokio::test]
@@ -936,7 +934,7 @@ use crate::tx::Payer;
 
 fn payer() -> Payer {
     Payer {
-        keypair: solana_keypair::Keypair::new(),
+        keypair: solana_keypair::Keypair::new().into(),
         priority_fee: 7,
         confirm_timeout: Duration::from_secs(60),
         confirm_poll: Duration::ZERO,
@@ -1400,10 +1398,10 @@ async fn purger_expires_and_closes_superseded() {
     assert_eq!(state_of(TIP), CheckpointState::Finalized);
 
     // A superseded quorum stays readable for MAX_AGE slots, then is closed.
-    assert_eq!(purger::tick(&e.state, &e.chain, Some(&p)).await.unwrap(), 0);
+    assert_eq!(purger::tick(&e.state, &e.chain, &p).await.unwrap(), 0);
     e.chain
         .with(|c| c.latest.as_mut().unwrap().slot = TIP - 100 + MAX_AGE + 1);
-    assert_eq!(purger::tick(&e.state, &e.chain, Some(&p)).await.unwrap(), 1);
+    assert_eq!(purger::tick(&e.state, &e.chain, &p).await.unwrap(), 1);
     let last = e.sent().pop().unwrap();
     assert_eq!(last.tags(), vec![CLOSE]);
     assert!(last.ok);
@@ -1419,11 +1417,11 @@ async fn purger_expires_and_closes_superseded() {
     );
     assert_eq!(e.state.metrics.payer_balance.load(Relaxed), 123);
     // The current Latest's quorum stays.
-    assert_eq!(purger::tick(&e.state, &e.chain, Some(&p)).await.unwrap(), 0);
+    assert_eq!(purger::tick(&e.state, &e.chain, &p).await.unwrap(), 0);
 
     // 640 slots on, the older candidate is dropped.
     e.chain.with(|c| c.slot = TIP - 100 + MAX_AGE + 1);
-    purger::tick(&e.state, &e.chain, Some(&p)).await.unwrap();
+    purger::tick(&e.state, &e.chain, &p).await.unwrap();
     let slots: Vec<u64> = e.state.lock().candidates.keys().map(|k| k.0).collect();
     assert_eq!(slots, vec![TIP]);
 }
@@ -1439,7 +1437,7 @@ async fn purger_keeps_quorum_newer_than_latest_and_backs_off_failed_closes() {
         c.fail_tags.insert(VERIFY);
     });
     finalizer::tick(&e.state, &e.chain, &p).await;
-    assert_eq!(purger::tick(&e.state, &e.chain, Some(&p)).await.unwrap(), 0);
+    assert_eq!(purger::tick(&e.state, &e.chain, &p).await.unwrap(), 0);
     assert_eq!(e.state.lock().opened.len(), 1);
     assert!(!e.sent().iter().any(|t| t.tags() == [CLOSE]));
 
@@ -1449,7 +1447,7 @@ async fn purger_keeps_quorum_newer_than_latest_and_backs_off_failed_closes() {
         c.fail_tags.insert(CLOSE);
     });
     for _ in 0..3 {
-        assert_eq!(purger::tick(&e.state, &e.chain, Some(&p)).await.unwrap(), 0);
+        assert_eq!(purger::tick(&e.state, &e.chain, &p).await.unwrap(), 0);
     }
     assert_eq!(e.sent().iter().filter(|t| t.tags() == [CLOSE]).count(), 1);
     let o = *e.state.lock().opened.values().next().unwrap();
@@ -1490,10 +1488,7 @@ async fn restart_recovers_quorums_the_payer_opened() {
     );
     e.chain
         .with(|c| c.latest.as_mut().unwrap().slot = TIP + MAX_AGE);
-    assert_eq!(
-        purger::tick(&restarted, &e.chain, Some(&p)).await.unwrap(),
-        1
-    );
+    assert_eq!(purger::tick(&restarted, &e.chain, &p).await.unwrap(), 1);
 }
 
 // ---------------------------------------------------------------- paid
@@ -1502,13 +1497,9 @@ use afterglow_client::registration::{
     bls_keypair, sign_cancel, sign_recovery, sign_register, sign_reregister, sign_rotate,
 };
 
-fn paid_app(e: Env, p: Option<Payer>) -> (axum::Router, Arc<App<FakeChain>>, Vec<Val>) {
+fn paid_app(e: Env) -> (axum::Router, Arc<App<FakeChain>>, Vec<Val>) {
     let Env { chain, state, vals } = e;
-    let app = Arc::new(App {
-        state,
-        chain,
-        payer: p,
-    });
+    let app = app(state, chain);
     (router(app.clone()), app, vals)
 }
 
@@ -1564,9 +1555,7 @@ async fn registration_endpoint_rejects_unstaked_and_second_per_epoch() {
         c.falcon_keys.remove(&e.vals[2].vote);
     });
     let voter = voter_for(&e.chain, e.vals[0].vote);
-    let p = payer();
-    let payer_key = p.pubkey();
-    let (r, app, vals) = paid_app(e, Some(p));
+    let (r, app, vals) = paid_app(e);
     let path = "/v1/registrations";
     let (pk, sk) = falcon_pubkey();
     let vote = vals[0].vote;
@@ -1623,7 +1612,7 @@ async fn registration_endpoint_rejects_unstaked_and_second_per_epoch() {
     assert_eq!(tags(&sent), vec![vec![REGISTER]]);
     assert!(sent[0].ok);
     assert_eq!(sent[0].cu_limit, Some(REGISTER_CU));
-    assert_eq!(sent[0].payer, payer_key);
+    assert_eq!(sent[0].payer, app.payer.pubkey());
     assert_eq!(app.chain.with(|c| c.falcon_keys[&vote].1), 1);
     let sig: solana_signature::Signature = body["signature"].as_str().unwrap().parse().unwrap();
     assert_eq!(
@@ -1671,7 +1660,7 @@ async fn registration_endpoint_rejects_unstaked_and_second_per_epoch() {
 async fn key_action_endpoint_checks_signatures_and_failed_ones_use_the_allowance() {
     let e = Env::new(&[3, 1, 1, 1]);
     e.chain.with(|c| c.falcon_keys.remove(&e.vals[2].vote));
-    let (r, app, vals) = paid_app(e, Some(payer()));
+    let (r, app, vals) = paid_app(e);
     let path = "/v1/key-actions";
     let (new_pk, new_sk) = falcon_pubkey();
     let rotate = |v: &Val, sk: &SecretKey, counter| KeyActionPost {
@@ -1790,7 +1779,7 @@ async fn reregistration_actions_are_checked_offchain() {
     let e = Env::new(&[1]);
     let vote = e.vals[0].vote;
     let voter = voter_for(&e.chain, vote);
-    let (r, app, vals) = paid_app(e, Some(payer()));
+    let (r, app, vals) = paid_app(e);
     let v = &vals[0];
     let path = "/v1/key-actions";
     let unprocessable = StatusCode::UNPROCESSABLE_ENTITY;
@@ -1903,7 +1892,7 @@ async fn reregistration_actions_are_checked_offchain() {
 }
 
 #[tokio::test]
-async fn paid_endpoints_limit_per_ip_and_need_a_payer() {
+async fn paid_endpoints_limit_per_ip() {
     let e = env_with(
         &[1],
         StateConfig {
@@ -1911,7 +1900,7 @@ async fn paid_endpoints_limit_per_ip_and_need_a_payer() {
             ..test_config()
         },
     );
-    let (r, _, vals) = paid_app(e, None);
+    let (r, _, vals) = paid_app(e);
     let voter = solana_keypair::Keypair::new();
     let req = || {
         paid_req(
@@ -1919,7 +1908,7 @@ async fn paid_endpoints_limit_per_ip_and_need_a_payer() {
             &sign_register(&voter, vals[0].vote, &[0; 897]),
         )
     };
-    expect(&r, req(), StatusCode::SERVICE_UNAVAILABLE, "NoPayer").await;
+    expect(&r, req(), StatusCode::UNPROCESSABLE_ENTITY, "BadFalconKey").await;
     expect(&r, req(), StatusCode::TOO_MANY_REQUESTS, "RateLimited").await;
 }
 

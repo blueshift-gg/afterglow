@@ -3,7 +3,7 @@
 //! chain is modelled (including the program, so finalization runs).
 
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{atomic::Ordering::Relaxed, Arc};
 use std::time::Duration;
 
 use afterglow_server::chain::LatestInfo;
@@ -90,7 +90,7 @@ impl Mock {
             ..StateConfig::default()
         };
         let payer = Payer {
-            keypair: Keypair::new(),
+            keypair: Keypair::new().into(),
             priority_fee: 0,
             confirm_timeout: Duration::from_secs(60),
             confirm_poll: Duration::ZERO,
@@ -99,8 +99,9 @@ impl Mock {
         let app = Arc::new(App {
             state: State::new(cfg),
             chain,
-            payer: Some(payer),
+            payer,
         });
+        app.state.serving.store(true, Relaxed);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
         let a = app.clone();
@@ -113,9 +114,8 @@ impl Mock {
         });
         let a = app.clone();
         let fin = tokio::spawn(async move {
-            let payer = a.payer.as_ref().expect("payer");
             loop {
-                finalizer::tick(&a.state, &a.chain, payer).await;
+                finalizer::tick(&a.state, &a.chain, &a.payer).await;
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         });

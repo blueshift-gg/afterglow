@@ -1,6 +1,7 @@
 //! Transactions the server pays for: building, sending and confirming.
 
 use std::sync::atomic::Ordering::Relaxed;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use afterglow_client::tx::{build_v1, DEFAULT_LOADED_DATA_LIMIT};
@@ -17,7 +18,7 @@ use crate::state::State;
 
 /// The server's fee payer and how it sends.
 pub struct Payer {
-    pub keypair: Keypair,
+    pub keypair: Arc<Keypair>,
     /// Total priority fee per transaction, lamports (0: none).
     pub priority_fee: u64,
     /// Upper bound on waiting for one transaction. The default (20 s) fires
@@ -35,7 +36,7 @@ pub struct Payer {
 }
 
 impl Payer {
-    pub fn new(keypair: Keypair, priority_fee: u64) -> Self {
+    pub fn new(keypair: Arc<Keypair>, priority_fee: u64) -> Self {
         Self {
             keypair,
             priority_fee,

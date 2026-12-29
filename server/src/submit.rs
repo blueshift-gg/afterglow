@@ -64,8 +64,6 @@ pub enum PaidReject {
     NoStakeSet,
     /// RPC failed (retry later).
     ChainUnavailable,
-    /// The server has no payer configured.
-    NoPayer,
 }
 
 impl PaidReject {
@@ -87,7 +85,6 @@ impl PaidReject {
             PaidReject::EpochLimit => "EpochLimit",
             PaidReject::NoStakeSet => "NoStakeSet",
             PaidReject::ChainUnavailable => "ChainUnavailable",
-            PaidReject::NoPayer => "NoPayer",
         }
     }
 }
@@ -238,10 +235,9 @@ async fn submit(
 pub async fn register(
     state: &State,
     chain: &impl Chain,
-    payer: Option<&Payer>,
+    payer: &Payer,
     reg: SignedRegistration,
 ) -> Result<Submitted, PaidReject> {
-    let payer = payer.ok_or(PaidReject::NoPayer)?;
     checked_falcon_pk(&reg.falcon_pubkey)?;
     let epoch = current_epoch_if_staked(state, chain, &reg.vote).await?;
     let who = (reg.vote, Auth::Bls);
@@ -368,10 +364,9 @@ async fn check_action(
 pub async fn key_action(
     state: &State,
     chain: &impl Chain,
-    payer: Option<&Payer>,
+    payer: &Payer,
     post: KeyActionPost,
 ) -> Result<Submitted, PaidReject> {
-    let payer = payer.ok_or(PaidReject::NoPayer)?;
     let vote = Pubkey::from_str(&post.vote).map_err(|_| PaidReject::BadEncoding)?;
     let action = parse_action(&vote, post.action)?;
     let epoch = current_epoch_if_staked(state, chain, &vote).await?;
@@ -410,7 +405,6 @@ mod tests {
             EpochLimit,
             NoStakeSet,
             ChainUnavailable,
-            NoPayer,
         ];
         let codes: std::collections::HashSet<_> = all.iter().map(|r| r.code()).collect();
         assert_eq!(codes.len(), all.len());

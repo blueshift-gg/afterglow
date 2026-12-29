@@ -11,8 +11,8 @@ authorized by each vote account's Alpenglow BLS key. **Validator sidecar**
 JSON-RPC, signs each window's checkpoint with the validator's Falcon key and
 posts it to the server. The validator itself runs unmodified. **Server**
 (`server/`): collects the signatures, finalizes each checkpoint onchain once
-60% of stake has signed, and submits registrations and key actions for
-validators.
+60% of stake has signed, submits registrations and key actions for
+validators, and publishes each epoch's stake set at the rollover.
 
 Validators: see the [operator guide](#operator-guide).
 Running the server: see the [server guide](#server-guide).
@@ -127,14 +127,15 @@ SOL rent until the server closes it, 640 slots after a newer quorum is
 `Latest` (about ten quorums, 0.03 SOL, held at a time). At one
 checkpoint per 64 slots that is about 170k CU per block on average.
 
-**Epoch-boundary gap.** A checkpoint in epoch E can only finalize once the
+**Epoch rollover.** A checkpoint in epoch E can only finalize once the
 epoch-stakes `current` account holds E (`open` checks the slot's epoch;
-`previous` holds E-1). The production crank runs every 30 minutes, so up to
-about 30 minutes of checkpoints at the start of each epoch (about every 2
-days) expire unfinalized: the server answers 503 `NoStakeSet` and counts
-`afterglow_server_epochs_without_stake_set_total`, the sidecars retry until
-the checkpoint is 640 slots old. Accepted for now; an epoch-boundary crank
-would close the gap.
+`previous` holds E-1). The server publishes E itself. Epochs differ in length,
+so the chain decides when, not a timer: one `getAccountInfo` returns the
+`current` header and the confirmed slot it was read at, and the epoch schedule
+turns that slot into an epoch. The server polls every 30 s, every 3 s within
+1,024 slots of the boundary and every 200 ms within 128. Until the set is
+published, attestations for E get 503 `NoStakeSet` and the sidecars retry them
+until the checkpoint is 640 slots old.
 
 ## Operator guide
 
@@ -278,7 +279,7 @@ if the finalized tip has not advanced in 30 s.
 
 `afterglow-server` collects the sidecars' attestations, checks each against
 the signer's registered Falcon key and the epoch's stake set, keeps
-candidates for 640 slots and, with a payer configured, finalizes them
+candidates for 640 slots and finalizes them
 onchain: `open`, then the `verify` batches of up to five signatures, eight
 transactions at a time, highest stake first, for the newest candidate
 holding 60% of stake. It
@@ -298,18 +299,39 @@ afterglow-server --config /etc/afterglow/server.toml   # this default path
 Config (TOML):
 
 ```toml
-rpc = "https://<rpc>"                    # may carry an API key; never logged
-bind = "0.0.0.0:8080"                    # this default
-genesis_hash = "<base58>"                # optional; startup fails if RPC disagrees
-payer = "/etc/afterglow/payer.json"      # optional; without it the server only ingests
-priority_fee = 0                         # total lamports per transaction
+payer = "/etc/afterglow/payer.json"      # pays on every network
+priority_fee = 0                         # total lamports per Afterglow transaction
 ip_rate = [50, 200]                      # attestation posts per client IP: per second, burst
 vote_fetch_rate = [1, 5]                 # FalconKey fetches per vote
 refetch_rate = [100, 200]                # FalconKey fetches in total
 paid_ip_rate = [1, 5]                    # registrations / key actions per client IP
 paid_rate = [1, 10]                      # registrations / key actions in total
 trusted_proxies = []                     # e.g. ["10.0.0.0/8", "fd00::/8"]; see below
+
+[networks.mainnet]
+rpc = "https://<rpc>"                    # may carry an API key; never logged
+bind = "0.0.0.0:8080"
+genesis_hash = "<base58>"
+sigmabuffer = "<program id>"             # optional: your deployment, with the payer as authority
+crank_micro_lamports_per_cu = 0          # optional: priority fee of stake publication
+
+[networks.devnet]
+rpc = "https://<rpc>"
+bind = "0.0.0.0:8081"
+genesis_hash = "<base58>"
 ```
+
+Only `payer` and one network with its `rpc`, `bind` and `genesis_hash` are
+required. Each network has its own listener, state, rate limits and metrics;
+point each sidecar at its network's listener. A network whose RPC is down
+keeps asking and does not delay the others. One whose RPC has another genesis
+hash stops before anything is signed, the others go on, and the process exits
+non-zero when they end.
+
+Stakes are published wherever epoch-stakes is deployed. While the Afterglow
+program is not (mainnet today), that network's `/v1` routes and `/ready`
+answer 503. Run one server per payer and network: stake uploads share one
+scratch buffer, and one that a restart interrupted is reclaimed at startup.
 
 **Behind a reverse proxy.** The per-IP limits (`ip_rate`, `paid_ip_rate`)
 key on the TCP peer, and `X-Forwarded-For` is ignored by default because any
@@ -327,20 +349,26 @@ Endpoints (errors are `{"code": "<Code>", "message": "..."}`):
 | Endpoint | Answers |
 |---|---|
 | `POST /v1/attestations` `{vote, slot, message, signature}` (hex) | 202 `{signed_stake, total_stake}` stored; 409 already stored; 400 malformed or slot mismatch; 422 wrong cluster, more than 640 slots behind the tip, not newer than `Latest`, bad signature, or a third candidate in one window; 425 more than 64 slots ahead of the tip the server sees (retry); 404 vote not in the epoch's stake set, or no Falcon key registered by the message's slot; 503 no stake set for the epoch yet, RPC down or key changed mid-check (retry); 429 rate limited |
-| `POST /v1/registrations` (`SignedRegistration`, from `register --out`) | 202 `{signature, confirmed}`; 400 malformed; 404 not in the current stake set; 409 already registered; 422 the program would reject it (bad signature or hints, bad key, no BLS key) or did; 429 rate limited or already one with this authorization this epoch; 503 RPC down, no stake set, or no payer |
+| `POST /v1/registrations` (`SignedRegistration`, from `register --out`) | 202 `{signature, confirmed}`; 400 malformed; 404 not in the current stake set; 409 already registered; 422 the program would reject it (bad signature or hints, bad key, no BLS key) or did; 429 rate limited or already one with this authorization this epoch; 503 RPC down or no stake set |
 | `POST /v1/key-actions` `{vote, action}` (rotate, set/clear BLS recovery, request/cancel/finish re-registration) | as registrations; 404 also for an unregistered vote; 422 also for recovery disabled, nothing pending, wrong pending key, or too early |
 | `GET /v1/latest` | 200 `{slot, quorum, message_hash}` (the onchain `Latest`; slot 0 before the first quorum); 404 `Latest` not initialized; 503 RPC down |
 | `GET /v1/checkpoints/{slot}` | 200 `{slot, message_hash, signed_stake, total_stake, state}` (`pending`, `finalizing`, `finalized`, `expired`); 404 no candidate |
 | `GET /health`, `GET /metrics` | `ok`; Prometheus text |
+| `GET /ready` | 200 while `Latest` exists and the current epoch's stake set was seen published in the last 60 s; otherwise 503 |
 
 Metrics (`afterglow_server_*`): `attestations_accepted_total`,
 `attestations_rejected_total{code}`, `falcon_key_refetches_total`,
 `equivocations_total` (a vote signed two messages for one slot),
 `finalized_total`, `finalize_giveups_total`, `tx_failures_total`,
 `epochs_without_stake_set_total`, `candidates`, `finalize_latency_slots`
-(tip minus checkpoint slot when it finalized), `payer_balance_lamports`.
+(tip minus checkpoint slot when it finalized), `payer_balance_lamports`,
+`network_epoch`, `published_epoch`, `epoch_rollover_latency_slots` (slots into
+the epoch when its stake set was first readable, at the last rollover this
+process saw), `epoch_crank_failures_total`.
 
-**Funding the payer.** The payer signs every transaction the server sends.
+**Funding the payer.** The payer signs every transaction the server sends;
+fund it on each network. Per epoch: the stake upload's fees, and the scratch
+buffer's rent until the same publication closes it.
 Per checkpoint: `open` plus about 12 `verify` transactions on mainnet
 (5,000 lamports each plus `priority_fee`), and the quorum's rent (about
 0.003 SOL) until `close` returns it about 640 slots later. Per registration: the `FalconKey` rent
@@ -439,20 +467,20 @@ cargo build --release -p afterglow-server -p afterglow-sidecar
 ## Live runs
 
 Three drivers, every program call in a TXv1 transaction:
-`scripts/e2e-local.sh` runs the whole system (sidecars, server, crank) on a
+`scripts/e2e-local.sh` runs the whole system (sidecars, server) on a
 local Alpenglow test validator, `scripts/cluster/run.py` runs it on
 [four validators](#four-validators), and
 `crates/afterglow-client/examples/e2e.rs` has the cluster helpers (`local`,
 `local-setup`, `report`, `devnet`).
 
 ```sh
-# Prerequisites: the program, the release binaries and epoch-stakes @ a14dd59.
+# Prerequisites: the program, the release binaries and epoch-stakes @ d6c069f.
 scripts/check-sbf-frames.sh
 cargo build --release -p afterglow-server -p afterglow-sidecar
 cargo build --release -p afterglow-client --example e2e
 git clone https://github.com/blueshift-gg/epoch-stakes-program && cd epoch-stakes-program
-git checkout a14dd59
-cargo build-sbf --manifest-path program/Cargo.toml && cargo build --release -p epoch-stakes-crank
+git checkout d6c069fff2b05aa7bc172f5a2bd344d0d871bd47
+cargo build-sbf --manifest-path program/Cargo.toml
 
 # Local: sidecars -> server -> program, until Latest advances 3 times.
 EPOCH_STAKES_DIR=../epoch-stakes-program scripts/e2e-local.sh /tmp/afterglow-e2e
@@ -465,10 +493,10 @@ cargo run --release -p afterglow-client --example e2e -- devnet --dir <scratch> 
 `e2e-local.sh` starts `solana-test-validator --alpenglow` with both programs
 at their real addresses; `e2e local-setup` creates 4 BLS vote accounts
 (`InitializeAccountV2`, each with its own node identity and 100 SOL) with
-75,000 SOL of stake each and waits for it to activate; the epoch-stakes crank
-runs with `--watch 3`; the server runs with a fresh payer; each validator
+75,000 SOL of stake each and waits for it to activate; the server runs with a
+fresh payer and publishes the stakes; each validator
 gets a Falcon key from `afterglow-sidecar keygen`, registers through the
-server (`afterglow-sidecar register --server`, retried until the crank has
+server (`afterglow-sidecar register --server`, retried until the server has
 published the epoch) and runs `afterglow-sidecar run`.
 The script then polls `GET /v1/latest` and finally writes the server's and
 sidecars' metrics and `e2e report` (every transaction the server's payer
@@ -502,9 +530,10 @@ EPOCH_STAKES_DIR=../epoch-stakes-program python3 scripts/cluster/run.py \
   "$agave/target/debug/afterglow-cluster"
 ```
 
-`PROFILE` picks the server, sidecar and crank builds (default `release`);
+`PROFILE` picks the server and sidecar builds (default `release`);
 `SERVER_PORT` defaults to 20080, and the four ports above it serve sidecar
-metrics. Logs and throwaway keys stay in the printed work directory.
+metrics. The server also gets a second network whose RPC never answers, which
+must not delay the first. Logs and throwaway keys stay in the printed work directory.
 
 ### Runs with message version 2, 2026-12-29
 
@@ -517,6 +546,14 @@ Agave 4.5.0-rc.1, debug builds.
 - `e2e-local.sh`: `Latest` advanced to slots 703, 767 and 831 in 29 s, with no
   failed transaction. `open` was 377 B and 3.5k CU; `verify` with one
   signature 983 B and 171k to 182k CU.
+
+- The server publishing stakes, `e2e-local.sh` with `ADVANCES=8`, 128 slots
+  per epoch (about 0.17 s slots, 5 vote accounts, release build): at four
+  rollovers it saw the new epoch 0 to 5 slots in, publication took 1.5 to
+  2.0 s, the table landed 6 to 11 slots in and was read back 9 to 14 slots in.
+  Checkpoints finalized in the windows on both sides of three boundaries. One
+  `verify` failed (it named `current` as the table while the new epoch was
+  landing); its retry finalized the checkpoint 0.5 s later.
 
 The runs below predate message version 2: their messages were 126 bytes (so
 `open` was 32 B larger) and the checkpoints came from a Geyser plugin that

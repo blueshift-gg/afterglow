@@ -33,7 +33,7 @@ struct Cli {
     /// Cluster genesis hash, base58 (remote servers).
     #[arg(long)]
     genesis: Option<String>,
-    /// Seconds to wait for Latest per window; 0 skips (no payer on server).
+    /// Seconds to wait for Latest per window; 0 skips.
     #[arg(long, default_value_t = 60)]
     latest_timeout: u64,
 }

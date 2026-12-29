@@ -29,6 +29,14 @@ pub struct Metrics {
     pub finalize_latency_slots: AtomicU64,
     /// The payer's balance in lamports, as last read.
     pub payer_balance: AtomicU64,
+    /// The epoch of the last confirmed slot seen, and the one `current` held.
+    pub network_epoch: AtomicU64,
+    pub published_epoch: AtomicU64,
+    /// Slots into the epoch when its stake set was first readable, for the
+    /// last rollover this process saw.
+    pub epoch_rollover_latency_slots: AtomicU64,
+    /// Failed stake publications.
+    pub epoch_crank_failures: AtomicU64,
 }
 
 impl Metrics {
@@ -85,6 +93,18 @@ impl Metrics {
                 &self.finalize_latency_slots,
             ),
             ("payer_balance_lamports", "gauge", &self.payer_balance),
+            ("network_epoch", "gauge", &self.network_epoch),
+            ("published_epoch", "gauge", &self.published_epoch),
+            (
+                "epoch_rollover_latency_slots",
+                "gauge",
+                &self.epoch_rollover_latency_slots,
+            ),
+            (
+                "epoch_crank_failures_total",
+                "counter",
+                &self.epoch_crank_failures,
+            ),
         ] {
             let _ = writeln!(s, "# TYPE afterglow_server_{name} {kind}");
             let _ = writeln!(s, "afterglow_server_{name} {}", v.load(Relaxed));
