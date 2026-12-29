@@ -368,6 +368,54 @@ async fn global_refetch_budget_limits_key_fetches() {
     assert_eq!(e.chain.with(|c| c.falcon_key_fetches), 2);
 }
 
+#[tokio::test]
+async fn key_action_that_keeps_the_key_keeps_its_signatures() {
+    let mut e = Env::new(&[3, 1]);
+    e.state = State::new(StateConfig {
+        falcon_key_ttl: Duration::ZERO,
+        ..test_config()
+    });
+    let v = &e.vals[0];
+    e.accept(post(v, TIP, 1)).await.unwrap();
+    // `set_bls_recovery` onchain: the counter moves, the key does not.
+    e.chain
+        .with(|c| c.falcon_keys.insert(v.vote, (v.prepared, 1)));
+    let r = e.accept(post(v, TIP, 1)).await.unwrap();
+    assert_eq!((r.duplicate, r.signed_stake), (true, 3));
+}
+
+#[tokio::test]
+async fn checkpoint_status_prefers_the_onchain_winner() {
+    let e = Env::new(&[3, 1]);
+    e.accept(post(&e.vals[0], TIP, 1)).await.unwrap();
+    e.accept(post(&e.vals[1], TIP, 2)).await.unwrap();
+    // The chain finalized the candidate with less stake stored here.
+    let winner = r_key(&attestation(TIP, 2));
+    e.chain.with(|c| {
+        c.latest = Some(LatestInfo {
+            slot: TIP,
+            quorum: Pubkey::new_unique(),
+            message_hash: winner,
+        })
+    });
+    e.state.tip(&e.chain).await.unwrap();
+    let st = e.state.checkpoint(TIP).unwrap();
+    assert_eq!(
+        (st.message_hash, st.state),
+        (hex::encode(winner), CheckpointState::Finalized)
+    );
+
+    // Still finalized once `Latest` has moved on.
+    e.chain
+        .with(|c| c.latest.as_mut().unwrap().slot = TIP + 64);
+    e.state.tip(&e.chain).await.unwrap();
+    let st = e.state.checkpoint(TIP).unwrap();
+    assert_eq!(
+        (st.message_hash, st.state),
+        (hex::encode(winner), CheckpointState::Finalized)
+    );
+}
+
 fn key_entry(prepared: [u8; PREPARED_LEN], counter: u64) -> KeyEntry {
     KeyEntry {
         prepared,
