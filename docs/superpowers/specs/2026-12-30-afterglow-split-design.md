@@ -159,8 +159,8 @@ Changes:
    `locked_stake` (sum over signers with `bls_recovery == 0` and no pending re-registration) to the
    candidate, the stream and `GET /v1/checkpoints/{slot}`.
 4. **Lock hint.** `POST /v1/attestations` responses add `lock_recommended: bool` (2.3).
-5. **Forward only.** Opens quorums only for slots newer than `Latest`, follows the program's
-   finalization events to move `final_offchain` candidates to `final_onchain` (or drop them when
+5. **Forward only.** Opens quorums only for slots newer than `Latest`, follows `Latest` (which it
+   already polls; the events are for the API) to move `final_offchain` candidates to `final_onchain` (or drop them when
    another bank hash won), and closes quorums at or below `Latest` that aren't canonical.
 6. **Health.** `/health` returns 503 when the coordinator has not seen a new slot from its RPC for
    60 s or its fee payer is below its low-balance threshold; the body says which.
@@ -223,7 +223,7 @@ One sidecar for both clients: Leo's `feat/rooted-checkpoints` sidecar.
 ### 6.1 How it gets what to sign
 
 It polls its own node's JSON-RPC, `getAccountInfo(SysvarS1otHashes…, {commitment: finalized,
-encoding: base64})`, every 400 ms. `SlotHashes` lists the finalized bank's ancestors newest first,
+encoding: base64})`, every 3 s (as now; a window is 64 slots, about 25 s). `SlotHashes` lists the finalized bank's ancestors newest first,
 so each pair `(child, parent)` says that `parent` is the last block of its 64-slot window whenever
 `child` is in a later window. The sidecar signs `(parent.slot, parent.bank_hash)` for each such
 pair. It never uses the response's context slot.
@@ -232,12 +232,14 @@ pair. It never uses the response's context slot.
 rooted the checkpoint's slot and the closing child's slot, not just that RPC calls them finalized:
 both slots must appear in `getBlocks` at `finalized` commitment (served from the blockstore's
 rooted slots, which Agave writes only in `set_root`, and Firedancer only after replay). If either
-is missing it waits and retries; it never signs from a bank the node did not root. Whether
-`getBlocks` alone is enough on both clients (it proves the slot is rooted, but not that the rooted
-block at that slot is the one the read bank descends from) is the first thing the build checks,
-against a local cluster with an equivocating leader; if it is not enough, the sidecar instead reads
-`SlotHashes` only from a bank at or below the node's root (`minContextSlot` + root slot) and the
-design is updated before anything ships.
+is missing it waits and retries; it never signs from a bank the node did not root.
+
+Why this is enough (checked in Agave's code, 2026-12-30): `getBlocks` at `finalized` lists only
+blockstore roots (`rpc/src/rpc.rs:1480-1485`), which production code marks only in votor's
+`set_root` (`votor/src/root_utils.rs:148`). BankForks holds one bank per slot and `set_root` prunes
+every bank that does not descend from the new root (`runtime/src/bank_forks.rs:659-697`). So
+whatever bank RPC serves at `finalized` descends from the node's root, and for any rooted slot its
+`SlotHashes` entry is the rooted bank's hash. Firedancer's `finalized` bank is its root already.
 
 - **Agave:** needs `--rpc-port` (bind it to localhost).
 - **Firedancer:** needs the `[rpc]` tile enabled. Firedancer's RPC serves every method the sidecar
