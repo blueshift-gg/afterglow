@@ -10,10 +10,9 @@ use axum::{extract::State, http::StatusCode, routing::get, Router};
 use tokio::sync::watch;
 use tokio::time::MissedTickBehavior;
 
-use crate::commands::fetch_genesis_hash;
 use crate::poster::{expired, Poster};
 use crate::signer::{HighWater, Signer};
-use crate::source::{finalized, rooted};
+use crate::source::CheckpointSource;
 
 /// How often the finalized tip is read.
 const POLL_EVERY: Duration = if cfg!(test) {
@@ -56,6 +55,14 @@ pub struct Metrics {
     /// Unix ms since checkpoints have been waiting on the rooted check
     /// without one passing; 0 = none waiting.
     pub rooted_waiting_since_ms: AtomicU64,
+    /// 1 while the checkpoint source is down (`firedancer`: no tap attached).
+    pub source_down: AtomicU64,
+    /// `firedancer`: taps started.
+    pub fd_tap_starts: AtomicU64,
+    /// `firedancer`: tap sessions ended (gap, exit, bad record, mismatch).
+    pub fd_session_resets: AtomicU64,
+    /// `firedancer`: roots whose bank hash differed from their replayed one.
+    pub fd_bank_hash_mismatches: AtomicU64,
 }
 
 impl Metrics {
@@ -110,6 +117,30 @@ impl Metrics {
                 "counter",
                 "Polls whose checkpoints waited on the rooted check.",
                 &self.rooted_check_waits,
+            ),
+            (
+                "fd_tap_starts",
+                "counter",
+                "Firedancer taps started.",
+                &self.fd_tap_starts,
+            ),
+            (
+                "fd_session_resets",
+                "counter",
+                "Firedancer tap sessions ended (gap, tap exit, bad record, bank hash mismatch).",
+                &self.fd_session_resets,
+            ),
+            (
+                "fd_bank_hash_mismatches",
+                "counter",
+                "Firedancer roots whose bank hash differed from the replayed block's; never signed.",
+                &self.fd_bank_hash_mismatches,
+            ),
+            (
+                "source_down",
+                "gauge",
+                "1 while the checkpoint source is down (firedancer: no tap attached).",
+                &self.source_down,
             ),
             (
                 "last_root_slot",
@@ -175,7 +206,7 @@ struct Session {
     cursor: u64,
 }
 
-/// Poll the node's finalized tip forever: sign the checkpoint of each window
+/// Poll the node's rooted tip forever: sign the checkpoint of each window
 /// that closes, once, and hand it to the poster.
 ///
 /// It signs only what it watched the node replay and root (spec 2.4, 6.1). A
@@ -184,15 +215,16 @@ struct Session {
 /// that closed while the sidecar was down, or before a snapshot-booted node
 /// replayed past them, are never signed: their `SlotHashes` entries may come
 /// from the snapshot's producer. Then each batch of checkpoints is signed
-/// only once `getBlocks` lists every checkpoint block and closing block as
-/// rooted; until then nothing is signed and the cursor stays put.
+/// only once the source confirms every checkpoint block and closing block is
+/// rooted (`agave`: `getBlocks`; `firedancer`: rooted by construction); until
+/// then nothing is signed and the cursor stays put.
 ///
 /// `mark` is the double-sign guard across restarts and forks: it is advanced
 /// before each signature, and failing to write it ends the loop, as does a
 /// node that is no longer on the signer's cluster. `tip` is the poster's
 /// expiry clock, and `/health` goes stale while the tip stands still.
-pub async fn run_loop(
-    rpc: &str,
+pub async fn run_loop<S: CheckpointSource>(
+    source: &mut S,
     signer: &Signer,
     mark: &mut HighWater,
     poster: &mut Poster,
@@ -212,13 +244,13 @@ pub async fn run_loop(
             // The first poll of a session signs nothing.
             None => (None, u64::MAX),
         };
-        let (newest, checkpoints) = match finalized(rpc, cursor, baseline).await {
+        let (newest, checkpoints) = match source.finalized(cursor, baseline).await {
             Ok(r) => r,
             Err(e) => {
                 if session.take().is_some() {
-                    tracing::warn!("reading finalized SlotHashes: {e:#}; starting a new session");
+                    tracing::warn!("reading finalized checkpoints: {e:#}; starting a new session");
                 } else {
-                    tracing::warn!("reading finalized SlotHashes: {e:#}");
+                    tracing::warn!("reading finalized checkpoints: {e:#}");
                 }
                 continue;
             }
@@ -243,8 +275,8 @@ pub async fn run_loop(
             .collect();
         if session.is_none() || !checkpoints.is_empty() {
             // Another cluster's higher slots would raise `mark` past ours.
-            match fetch_genesis_hash(rpc).await {
-                Ok(g) => ensure!(g == signer.genesis, "`rpc` is now on another cluster"),
+            match source.genesis_hash().await {
+                Ok(g) => ensure!(g == signer.genesis, "the node is now on another cluster"),
                 Err(e) => {
                     tracing::warn!("checking the genesis hash: {e:#}; starting a new session");
                     session = None;
@@ -270,7 +302,7 @@ pub async fn run_loop(
             .iter()
             .flat_map(|c| [c.attestation.slot, c.child])
             .collect();
-        match rooted(rpc, &slots).await {
+        match source.rooted(&slots).await {
             Ok(true) => metrics.rooted_waiting_since_ms.store(0, Relaxed),
             Ok(false) => {
                 metrics.rooted_wait();
@@ -331,6 +363,12 @@ pub async fn check_key(
 
 async fn health(State(m): State<Arc<Metrics>>) -> (StatusCode, String) {
     let slot = m.last_root_slot.load(Relaxed);
+    if m.source_down.load(Relaxed) == 1 {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "checkpoint source down (Firedancer tap not attached)\n".into(),
+        );
+    }
     match m.root_age() {
         // Roots arrive, but nothing gets past the rooted check: signing is stuck.
         Some(age) if age <= HEALTH_MAX_ROOT_AGE => match m.rooted_wait_age() {
@@ -464,6 +502,16 @@ mod tests {
     impl Rig {
         /// Run the loop against `rpc` until `script` finishes.
         async fn drive(&mut self, rpc: &str, script: impl std::future::Future<Output = ()>) {
+            let mut agave = crate::source::agave::Agave { rpc: rpc.into() };
+            self.drive_source(&mut agave, script).await
+        }
+
+        /// Run the loop on `source` until `script` finishes.
+        async fn drive_source<S: CheckpointSource>(
+            &mut self,
+            source: &mut S,
+            script: impl std::future::Future<Output = ()>,
+        ) {
             let Rig {
                 signer,
                 mark,
@@ -473,7 +521,7 @@ mod tests {
                 ..
             } = self;
             tokio::select! {
-                r = run_loop(rpc, signer, mark, poster, tip, metrics) => panic!("{r:?}"),
+                r = run_loop(source, signer, mark, poster, tip, metrics) => panic!("{r:?}"),
                 _ = script => {}
             }
         }
@@ -564,7 +612,7 @@ mod tests {
         let ended = tokio::time::timeout(
             Duration::from_secs(10),
             run_loop(
-                &wrong,
+                &mut crate::source::agave::Agave { rpc: wrong },
                 &r.signer,
                 &mut r.mark,
                 &mut r.poster,
@@ -722,6 +770,56 @@ mod tests {
         assert_eq!(r.posted().await, [(127, 127), (191, 191)]);
     }
 
+    /// A Firedancer node, replayed from two recorded `SlotHashes` reads
+    /// 136 slots apart (windows 319 and 383 close between them): the
+    /// first poll sets the baseline, the second finds both checkpoints,
+    /// and `getBlocks` answers 501 every time. Nothing is signed, the
+    /// cursor stays put, and the waits count towards a red `/health`.
+    #[tokio::test]
+    async fn firedancer_node_signs_nothing() {
+        use crate::testutil::{firedancer as fd, Recorded};
+        let mut r = rig().await;
+        let m = r.metrics.clone();
+        r.signer.genesis = bs58::decode(fd::GENESIS_HASH_2)
+            .into_vec()
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let blocks = fd::status(fd::GET_BLOCKS_2_STATUS);
+        assert_eq!(blocks, 501);
+        let node = Recorded::new(&[
+            ("getAccountInfo", 200, fd::SLOT_HASHES_A),
+            ("getAccountInfo", 200, fd::SLOT_HASHES_B),
+            ("getGenesisHash", 200, fd::GENESIS_2),
+            ("getBlocks", blocks, b""),
+        ]);
+        let rpc = node.serve().await;
+        r.drive(&rpc, async {
+            wait_until("rooted checks", || async { node.calls("getBlocks") >= 3 }).await;
+        })
+        .await;
+        assert_eq!(r.signed(), 0);
+        assert!(m.rooted_check_waits.load(Relaxed) >= 3);
+        assert_ne!(m.rooted_waiting_since_ms.load(Relaxed), 0);
+        assert_eq!(m.last_root_slot.load(Relaxed), 417);
+        // After a restart the node still answers with the newer read: the
+        // new session's baseline is 417, so 319 and 383 are never signed
+        // and not even checked again.
+        r.restart("falcon.key");
+        let (polls, checks) = (node.calls("getAccountInfo"), node.calls("getBlocks"));
+        r.drive(&rpc, async {
+            wait_until("polls", || async {
+                node.calls("getAccountInfo") >= polls + 4
+            })
+            .await;
+        })
+        .await;
+        assert_eq!(node.calls("getBlocks"), checks);
+        assert_eq!(r.signed(), 0);
+        assert!(r.posts.lock().unwrap().is_empty());
+        assert_eq!(r.mark.slot(), None);
+    }
+
     #[tokio::test]
     async fn restart_does_not_resign_marked_slot() {
         let mut r = rig().await;
@@ -832,5 +930,152 @@ mod tests {
         }
         m.last_root_unix_ms.store(1, Relaxed);
         assert_eq!(get("/health").await.0, 503);
+        // Fresh roots, but the Firedancer tap is down.
+        m.last_root_unix_ms.store(now_ms(), Relaxed);
+        m.source_down.store(1, Relaxed);
+        let (code, body) = get("/health").await;
+        assert_eq!(code, 503, "{body}");
+        assert!(body.contains("tap"), "{body}");
+        assert!(get("/metrics")
+            .await
+            .1
+            .contains("afterglow_sidecar_source_down 1\n"));
+    }
+
+    mod firedancer {
+        //! The signing loop on the `firedancer` adapter, fed by a fake tap.
+        use super::*;
+        use crate::source::firedancer::tests::{bank, completed, hello, id, root, run_of, Taps};
+        use crate::source::tap::Record;
+
+        async fn waits_for_root(m: &Metrics, slot: u64) {
+            wait_until("root", || async { m.last_root_slot.load(Relaxed) >= slot }).await;
+        }
+        async fn waits_for_reset(m: &Metrics, n: u64) {
+            wait_until("reset", || async { m.fd_session_resets.load(Relaxed) >= n }).await;
+        }
+
+        #[tokio::test]
+        async fn fd_first_root_sets_baseline_nothing_signed() {
+            let mut r = rig().await;
+            let m = r.metrics.clone();
+            let taps = Taps::default();
+            let mut fd = taps.source(m.clone());
+            r.drive_source(&mut fd, async {
+                wait_until("tap", || async { taps.count() == 1 }).await;
+                // Windows 63, 127 and 191 closed before the first root seen.
+                taps.send([hello()]);
+                taps.send(run_of(1, 200));
+                taps.send([root(200)]);
+                waits_for_root(&m, 200).await;
+                tokio::time::sleep(POLL_EVERY * 4).await;
+                assert_eq!(m.windows_signed.load(Relaxed), 0);
+                assert_eq!(m.source_down.load(Relaxed), 0);
+                taps.send(run_of(201, 260));
+                taps.send([root(260)]);
+                reaches(&m, 1).await;
+                tokio::time::sleep(POLL_EVERY * 4).await;
+            })
+            .await;
+            assert_eq!(r.posted().await, [(255, 255)]);
+        }
+
+        #[tokio::test]
+        async fn fd_gap_ends_session_and_rebaselines() {
+            let mut r = rig().await;
+            let m = r.metrics.clone();
+            let taps = Taps::default();
+            let mut fd = taps.source(m.clone());
+            r.drive_source(&mut fd, async {
+                wait_until("tap", || async { taps.count() == 1 }).await;
+                taps.send([hello()]);
+                taps.send(run_of(1, 200));
+                taps.send([root(200)]);
+                waits_for_root(&m, 200).await;
+                taps.send(run_of(201, 260));
+                taps.send([root(260)]);
+                reaches(&m, 1).await;
+                // Overrun: what the tap missed is unknown, so start over.
+                taps.send(run_of(261, 330));
+                taps.send([Record::Gap {
+                    expected_seq: 7,
+                    found_seq: 70_000,
+                }]);
+                waits_for_reset(&m, 1).await;
+                wait_until("new tap", || async { taps.count() == 2 }).await;
+                // 319 closed before the new tap's first root: not signed.
+                taps.send([hello()]);
+                taps.send(run_of(300, 330));
+                taps.send([root(330)]);
+                waits_for_root(&m, 330).await;
+                taps.send(run_of(331, 400));
+                taps.send([root(400)]);
+                reaches(&m, 2).await;
+                tokio::time::sleep(POLL_EVERY * 4).await;
+            })
+            .await;
+            assert_eq!(r.posted().await, [(255, 255), (383, (383 % 256) as u8)]);
+        }
+
+        #[tokio::test]
+        async fn fd_root_bank_hash_mismatch_never_signs() {
+            let mut r = rig().await;
+            let m = r.metrics.clone();
+            let taps = Taps::default();
+            let mut fd = taps.source(m.clone());
+            r.drive_source(&mut fd, async {
+                wait_until("tap", || async { taps.count() == 1 }).await;
+                taps.send([hello()]);
+                taps.send(run_of(1, 200));
+                taps.send([root(200)]);
+                waits_for_root(&m, 200).await;
+                // Window 255 closes, but the root's bank hash is not the
+                // one replay reported for that block.
+                taps.send(run_of(201, 260));
+                taps.send([Record::RootAdvanced {
+                    slot: 260,
+                    block_id: id(260, 0),
+                    bank_hash: bank(260, 9),
+                }]);
+                waits_for_reset(&m, 1).await;
+                assert_eq!(m.fd_bank_hash_mismatches.load(Relaxed), 1);
+                // The new tap's first root is a new baseline: 255 stays unsigned.
+                wait_until("new tap", || async { taps.count() == 2 }).await;
+                taps.send([hello(), completed(270, 269), root(270)]);
+                waits_for_root(&m, 270).await;
+                tokio::time::sleep(POLL_EVERY * 4).await;
+            })
+            .await;
+            assert_eq!(r.signed(), 0);
+        }
+
+        #[tokio::test]
+        async fn fd_wrong_cluster_stops() {
+            let mut r = rig().await;
+            let m = r.metrics.clone();
+            let taps = Taps::default();
+            let mut fd = taps.source(m.clone());
+            let feed = async {
+                wait_until("tap", || async { taps.count() == 1 }).await;
+                taps.send([Record::Hello {
+                    format_version: 1,
+                    genesis_hash: Some([1; 32]),
+                    fd_version: "other cluster".into(),
+                }]);
+                taps.send(run_of(1, 200));
+                taps.send([root(200)]);
+                std::future::pending::<()>().await;
+            };
+            let ended = tokio::time::timeout(Duration::from_secs(10), async {
+                tokio::select! {
+                    r = run_loop(&mut fd, &r.signer, &mut r.mark, &mut r.poster, &r.tip, &r.metrics) => r,
+                    _ = feed => unreachable!(),
+                }
+            })
+            .await
+            .expect("the loop ends");
+            assert!(format!("{:#}", ended.unwrap_err()).contains("another cluster"));
+            assert_eq!(m.last_root_slot.load(Relaxed), 0, "no root taken");
+        }
     }
 }

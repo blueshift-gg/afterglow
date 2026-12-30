@@ -30,7 +30,7 @@ solana-falcon512 = "0.2.1"
 solana-keypair = "4"
 solana-pubkey = "4.1"
 solana-slot-hashes = { version = "4", features = ["wincode"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal", "fs"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal", "fs", "process", "io-util"] }
 toml = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

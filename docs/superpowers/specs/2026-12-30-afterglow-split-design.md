@@ -233,11 +233,18 @@ never holds a key.
 
 ## 6. afterglow-sidecar
 
-One sidecar for both clients: Leo's `feat/rooted-checkpoints` sidecar.
+One sidecar for both clients: Leo's `feat/rooted-checkpoints` sidecar, with one checkpoint source
+(adapter) per client, chosen by `client = "agave" | "firedancer"` (default `agave`).
 
 ### 6.1 How it gets what to sign
 
-It polls its own node's JSON-RPC, `getAccountInfo(SysvarS1otHashes…, {commitment: finalized,
+Every adapter yields the same thing: rooted links `(parent: (slot, bank_hash), child_slot)` that
+this node replayed and rooted in the current session, the cluster's genesis hash, and a liveness
+signal. Any adapter error ends the session. Everything else stays shared in the sidecar's loop: the
+session baseline (`parent.slot > baseline`, `child.slot > cursor`), window closure, the expiry
+(`SIDECAR_EXPIRY_SLOTS`), the genesis check before signing, the slot record and the poster.
+
+**`agave` adapter.** It polls its own node's JSON-RPC, `getAccountInfo(SysvarS1otHashes…, {commitment: finalized,
 encoding: base64})`, every 3 s (as now; a window is 64 slots, about 25 s). `SlotHashes` lists the finalized bank's ancestors newest first,
 so each pair `(child, parent)` says that `parent` is the last block of its 64-slot window whenever
 `child` is in a later window. The sidecar signs `(parent.slot, parent.bank_hash)` for each such
@@ -256,12 +263,62 @@ every bank that does not descend from the new root (`runtime/src/bank_forks.rs:6
 whatever bank RPC serves at `finalized` descends from the node's root, and for any rooted slot its
 `SlotHashes` entry is the rooted bank's hash. Firedancer's `finalized` bank is its root already.
 
-- **Agave:** needs `--rpc-port` (bind it to localhost).
-- **Firedancer:** needs the `[rpc]` tile enabled. Firedancer's RPC serves every method the sidecar
-  calls: `getAccountInfo` at `finalized` commitment with object-form config, `getBlocks` and
-  `getGenesisHash` (`src/discof/rpc/fd_rpc_tile.c:2912-2926`). Its `finalized` bank is already its
-  root, so the rooted check is redundant there but harmless; the sidecar runs it on both clients. An end-to-end
-  run against a Firedancer node is a release gate (Part 10).
+Agave needs `--rpc-port` (bind it to localhost).
+
+**`firedancer` adapter.** Firedancer's RPC tile cannot carry the `agave` path: it answers HTTP 501
+to `getBlocks`, `getBlocksWithLimit` and `getFirstAvailableBlock`, and to most methods that write
+or scan (`sendTransaction`, `getProgramAccounts`, `getSignatureStatuses`, `getVoteAccounts`,
+`requestAirdrop`) (`src/discof/rpc/fd_rpc_tile.c`, v26.12.2 `afdbf90`: `getBlocks` stub 1729,
+dispatch 2831). So the rooted check could never pass, and the sidecar signed nothing (found live,
+2026-12-30). Instead the sidecar reads what the replay tile publishes, without RPC:
+
+- `afterglow-fd-tap` (`firedancer-tap/`, a small C program built inside the operator's Firedancer
+  checkout at the validator's exact commit) loads the validator's config, rebuilds its topology as
+  `firedancer monitor` does, refuses to attach unless the running validator's bootinfo shows the
+  same commit and topology layout, maps the `replay_out` workspace read-only, and polls the
+  `replay_out` link (`src/app/firedancer/topology.c:591`, `permit_no_consumers`) as an unregistered
+  consumer: no fseq, so the replay tile never waits on it, and the pages are `PROT_READ`. It writes
+  length-prefixed, versioned records to stdout: `hello{format_version, fd_version, genesis_hash}`,
+  `slot_completed{slot, parent_slot, block_id, parent_block_id, bank_hash}`,
+  `root_advanced{slot, block_id, bank_hash}`, and `gap` when the sequence numbers show it was
+  overrun.
+- The sidecar runs the tap, keeps a bounded map `block_id → (slot, parent_slot, parent_block_id,
+  bank_hash)` (4096 slots below the newest `slot_completed`, even with no roots; a walk that reaches
+  a forgotten block just stops), and on `root_advanced` R walks `parent_block_id` back to the session's previous root,
+  yielding the links in slot order. It stops at blocks it never saw (before the tap attached); the
+  first root after attaching sets the baseline, so those links are never signed anyway. Two blocks
+  of one slot are told apart by block id: only the rooted one's bank hash is used.
+- A `gap`, the tap exiting, an unparseable record, an unknown format version, a root that moves
+  back or does not descend from the previous one, a parent block whose slot is not the one its
+  child names (so every walk strictly descends and ends; it is also capped at the map's size), or a `root_advanced` bank hash that differs from
+  the `slot_completed` bank hash of the same block id ends the session (new tap, new baseline),
+  with a log line and a metric (`fd_session_resets`, `fd_bank_hash_mismatches`). The links need no
+  separate rooted check: every one comes from a root advance.
+
+Why this is enough (Firedancer v26.12.2, `afdbf90`, `src/discof/replay/fd_replay_tile.c`):
+`root_advanced` is published only by `publish_root_advanced` (2363-2399), from
+`try_notify_consensus_root` (3519-3548) and at boot (`publish_boot_slot`, the snapshot slot, which
+the baseline covers). The consensus root moves only in `try_advance_root` (1232-1291): "For
+something to be rooted, it must be BOTH finalized AND replayed". It walks from the finalized block
+down to the current root, requires every bank on the way to be frozen with a parent (1263-1268),
+and advances only if the walk reaches the root (1271-1275); a conflicting block id is "HARD FORK
+DETECTED" (1257). Banks are frozen after replay, past the footer bank-hash check (1972-1984, 2023),
+or for the node's own leader block (2330). `slot_completed` is published with each frozen bank's
+own block id, parent block id and bank hash (2028, 2333).
+
+Genesis: the tap hashes the `genesis.bin` at the validator's `paths.genesis` (sha256, as
+Firedancer's own `read_genesis_bin`) and reports it in `hello`; the sidecar compares it with its
+configured `genesis_hash` and stops on a mismatch, as with Agave's `getGenesisHash`. That file is
+the genesis the validator booted from (its genesis tile loads it and checks
+`expected_genesis_hash` if set), so no RPC is needed and "wrong cluster → stop" holds. A missing
+file means no genesis in `hello`, and the sidecar never signs.
+
+`/health` is red while the tap is down, when no root advanced for 30 s, or when signing is stuck.
+`rpc` is optional with `client = "firedancer"`: it is read only for the FalconKey alarm.
+
+The tap is coupled to Firedancer's build (struct layouts, topology); an upstream read-only consumer
+API, or a `getBlocks` in the RPC tile, would remove that coupling (`scripts/fd/UPSTREAM-getBlocks.md`).
+The mixed Agave + Firedancer run is in the README's live runs (Part 10's gate).
 
 ### 6.2 What it keeps
 
@@ -273,11 +330,12 @@ slot twice across restarts (slot record written before the post), and exits if t
 - Replace catch-up with the baseline rule in 2.4 (snapshot boot).
 - Keep each signature made for the last 448 slots and re-post them when the coordinator's
   `boot_id` changes (Part 4, item 7).
-- The rooted check in 6.1.
+- The rooted check in 6.1, and the `firedancer` adapter (tap) in 6.1.
 - Log the lock hint (2.3).
 - `afterglow-sidecar status` prints the key's onchain state: registered slot, `bls_recovery`,
   pending re-registration, and the last checkpoint it signed that finalized.
-- The names `afterglow-agave` and `afterglow-firedancer` are not used: one binary, one config.
+- The names `afterglow-agave` and `afterglow-firedancer` are not used: one binary, one config,
+  with `client` choosing the adapter.
 
 ## 7. epoch-stakes-service
 

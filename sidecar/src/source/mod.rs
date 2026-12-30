@@ -1,0 +1,47 @@
+//! Where checkpoints come from. Each validator client has an adapter that
+//! yields the windows its node replayed and rooted; every safety rule
+//! (session baseline, cursor, window closure, expiry, the genesis check and
+//! the slot mark) stays in `run.rs`, shared by both.
+//!
+//! - `agave`: the node's JSON-RPC (`SlotHashes` at `finalized`, `getBlocks`
+//!   at `finalized` for the rooted check, `getGenesisHash`).
+//! - `firedancer`: Firedancer's RPC has no `getBlocks`, so `afterglow-fd-tap`
+//!   reads the replay tile's `replay_out` link from shared memory, read-only,
+//!   and the adapter builds rooted links from its `slot_completed` and
+//!   `root_advanced` records.
+
+use std::future::Future;
+
+use afterglow_core::Attestation;
+use anyhow::Result;
+
+pub mod agave;
+pub mod firedancer;
+pub mod tap;
+
+/// A window's checkpoint, and the slot of the block that closed the window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Checkpoint {
+    pub attestation: Attestation,
+    pub child: u64,
+}
+
+/// A source of rooted checkpoints for one node.
+pub trait CheckpointSource {
+    /// The newest rooted slot, and the checkpoint of every window closed by a
+    /// block after `cursor` (when given) whose checkpoint block is after
+    /// `baseline`, oldest first. An error ends the session: the next success
+    /// sets a new baseline.
+    fn finalized(
+        &mut self,
+        cursor: Option<u64>,
+        baseline: u64,
+    ) -> impl Future<Output = Result<(u64, Vec<Checkpoint>)>> + Send;
+
+    /// True only if the node rooted every one of `slots`. `Ok(false)` holds the
+    /// batch back without ending the session.
+    fn rooted(&mut self, slots: &[u64]) -> impl Future<Output = Result<bool>> + Send;
+
+    /// The genesis hash of the node's cluster.
+    fn genesis_hash(&mut self) -> impl Future<Output = Result<[u8; 32]>> + Send;
+}

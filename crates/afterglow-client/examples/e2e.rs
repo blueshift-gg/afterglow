@@ -10,6 +10,13 @@
 //! cargo run --release -p afterglow-client --example e2e -- local-setup \
 //!     --rpc http://127.0.0.1:18899 --ledger <test-ledger> --dir <scratch>
 //!
+//! # One staked vote account for a validator you run yourself (the
+//! # Firedancer run, scripts/fd/cluster.sh): node identity and authorized
+//! # voter are `--identity`, so the BLS key is derived from it:
+//! cargo run --release -p afterglow-client --example e2e -- local-validator \
+//!     --rpc http://127.0.0.1:18899 --dir <scratch> --identity <keypair> \
+//!     --vote-keypair <keypair> --stake-sol <SOL>
+//!
 //! # Every transaction an address sent, with instruction, size and CU:
 //! cargo run --release -p afterglow-client --example e2e -- report \
 //!     --rpc <url> --payer-pubkey <address> --dir <scratch>
@@ -706,6 +713,108 @@ fn local_setup(rpc: &Rpc, ledger: &Path, dir: &Path) -> Res<()> {
 
 const ALPENGLOW_FEATURE: &str = "A1pengvuM6JEcyNuTnMqepBKhwHE3N6PmUrdATGawhJS";
 
+/// `local-validator`: a BLS vote account (`InitializeAccountV2`) for a node
+/// run outside this tool, with `identity` as both node and authorized voter
+/// (so its Alpenglow BLS key derives from the identity, as Firedancer's
+/// does), funded for the admission ticket, with `stake_sol` delegated.
+/// Reuses accounts that already exist. Does not wait for activation.
+fn local_validator(
+    rpc: &Rpc,
+    dir: &Path,
+    identity: &Path,
+    vote_keypair: &Path,
+    stake_sol: u64,
+) -> Res<()> {
+    let mut log = Vec::new();
+    if !feature_active(rpc, INIT_V2_FEATURE)? {
+        return Err("feature Vote Account Initialize V2 (SIMD-0464) is not active".into());
+    }
+    let payer = keypair_in(dir, "local-payer")?;
+    let node = read_keypair(identity)?;
+    let vote_kp = read_keypair(vote_keypair)?;
+    let stake_kp = keypair_in(dir, &format!("local-{}-stake", vote_kp.pubkey()))?;
+    let vote = vote_kp.pubkey();
+    let need = (stake_sol + VOTE_FUNDING_SOL + 10) * LAMPORTS_PER_SOL;
+    while rpc.balance(&payer.pubkey())? < need {
+        rpc.airdrop(&payer.pubkey(), 100_000 * LAMPORTS_PER_SOL)?;
+    }
+    // The node pays its own vote transactions.
+    if rpc.balance(&node.pubkey())? < LAMPORTS_PER_SOL {
+        let ix = system_transfer(&payer.pubkey(), &node.pubkey(), 10 * LAMPORTS_PER_SOL);
+        let raw = build_v1_multi(
+            &[&payer],
+            &[ix],
+            rpc.blockhash()?,
+            SETUP_CU,
+            SETUP_LOADED_DATA,
+        )?;
+        rpc.send(&format!("fund identity {}", node.pubkey()), &raw, &mut log)?;
+    }
+    if rpc.account(&vote)?.is_none() {
+        let ixs = create_vote_ixs(rpc, &payer.pubkey(), &vote, &node.pubkey(), &node, true)?;
+        let raw = build_v1_multi(
+            &[&payer, &vote_kp, &node],
+            &ixs,
+            rpc.blockhash()?,
+            SETUP_CU,
+            SETUP_LOADED_DATA,
+        )?;
+        rpc.send(&format!("create vote {vote}"), &raw, &mut log)?;
+    }
+    let balance = rpc.balance(&vote)?;
+    if balance < VOTE_FUNDING_SOL * LAMPORTS_PER_SOL {
+        let ix = system_transfer(
+            &payer.pubkey(),
+            &vote,
+            VOTE_FUNDING_SOL * LAMPORTS_PER_SOL - balance,
+        );
+        let raw = build_v1_multi(
+            &[&payer],
+            &[ix],
+            rpc.blockhash()?,
+            SETUP_CU,
+            SETUP_LOADED_DATA,
+        )?;
+        rpc.send(
+            &format!("fund vote to {VOTE_FUNDING_SOL} SOL"),
+            &raw,
+            &mut log,
+        )?;
+    }
+    if rpc.account(&stake_kp.pubkey())?.is_none() {
+        let ixs = stake_ix::create_account_and_delegate_stake(
+            &payer.pubkey(),
+            &stake_kp.pubkey(),
+            &vote,
+            &Authorized::auto(&payer.pubkey()),
+            &Lockup::default(),
+            stake_sol * LAMPORTS_PER_SOL,
+        );
+        let raw = build_v1_multi(
+            &[&payer, &stake_kp],
+            &ixs,
+            rpc.blockhash()?,
+            SETUP_CU,
+            SETUP_LOADED_DATA,
+        )?;
+        rpc.send(&format!("stake {stake_sol} SOL"), &raw, &mut log)?;
+    }
+    let (_, data) = rpc.account(&vote)?.ok_or("vote account")?;
+    let bls = registration::bls_keypair(&node)
+        .public
+        .to_bytes_compressed();
+    if afterglow::vote_bls_key(&data).flatten() != Some(bls) {
+        return Err("vote account BLS key is not derived from the identity".into());
+    }
+    println!(
+        "vote {vote} node {} stake {}",
+        node.pubkey(),
+        stake_kp.pubkey()
+    );
+    summary(&log);
+    Ok(())
+}
+
 /// `report`: every transaction `payer` sent (newest last), with the Afterglow
 /// instruction it carried, its wire size and consumed CU.
 fn report(rpc: &Rpc, payer: &Pubkey) -> Res<()> {
@@ -1123,6 +1232,14 @@ fn main() -> Res<()> {
                 PathBuf::from(opt("--ledger").ok_or("--ledger <test-ledger> is required")?);
             local_setup(&rpc, &ledger, &dir)
         }
+        "local-validator" => {
+            let rpc = Rpc::new(&opt("--rpc").unwrap_or("http://127.0.0.1:18899".into()));
+            let path = |n: &str| -> Res<PathBuf> {
+                Ok(PathBuf::from(opt(n).ok_or(format!("{n} <keypair> is required"))?))
+            };
+            let stake: u64 = opt("--stake-sol").ok_or("--stake-sol <SOL> is required")?.parse()?;
+            local_validator(&rpc, &dir, &path("--identity")?, &path("--vote-keypair")?, stake)
+        }
         "report" => {
             let rpc = Rpc::new(&opt("--rpc").unwrap_or("http://127.0.0.1:18899".into()));
             let payer: Pubkey = opt("--payer-pubkey")
@@ -1143,7 +1260,7 @@ fn main() -> Res<()> {
             )
         }
         _ => Err(
-            "usage: e2e <local|local-setup|report|devnet> --dir <dir> [--rpc <url>] \
+            "usage: e2e <local|local-setup|local-validator|report|devnet> --dir <dir> [--rpc <url>] \
                   [--ledger <dir>] [--epoch-stakes-bin <path>] [--payer <keypair>] \
                   [--payer-pubkey <address>] [--create-only]"
                 .into(),
