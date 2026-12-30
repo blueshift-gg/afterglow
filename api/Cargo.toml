@@ -1,0 +1,49 @@
+[package]
+name = "afterglow-api"
+description = "Afterglow API: read-only checkpoint history, validator key state, locked stake and the live checkpoint stream."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+name = "afterglow_api"
+path = "src/lib.rs"
+
+[[bin]]
+name = "afterglow-api"
+path = "src/main.rs"
+
+[dependencies]
+afterglow = { path = "../crates/afterglow" }
+afterglow-core = { path = "../crates/afterglow-core", features = ["openapi"] }
+anyhow = "1"
+async-trait = "0.1"
+axum = "0.8"
+base64 = "0.22"
+bs58 = "0.5"
+futures-util = { version = "0.3", default-features = false, features = ["alloc", "sink"] }
+hex = "0.4"
+reqwest = { version = "0.13", features = ["json", "stream"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+solana-epoch-schedule = "3"
+solana-pubkey = { version = "4.1", features = ["curve25519"] }
+solana-signature = "3"
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "postgres", "migrate", "macros", "json"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal"] }
+tokio-tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"] }
+tower-http = { version = "0.6", features = ["cors"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+utoipa = "6"
+utoipa-swagger-ui = { version = "10", features = ["axum", "vendored"] }
+
+[dev-dependencies]
+afterglow-client = { path = "../crates/afterglow-client" }
+http-body-util = "0.1"
+solana-instruction = "4"
+solana-message = "5"
+tower = { version = "0.5", features = ["util"] }
+tokio = { version = "1", features = ["test-util"] }
