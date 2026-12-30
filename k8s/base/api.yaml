@@ -48,7 +48,7 @@ spec:
             - name: COORDINATOR_URL
               value: "${COORDINATOR_URL}"
             - name: BASE_PATH
-              value: "${BASE_PATH}"
+              value: "/api"
             - name: INDEX_FROM_SLOT
               value: "${INDEX_FROM_SLOT}"
             - name: RPC_URL
@@ -134,8 +134,8 @@ spec:
     - host: ${HOST}
       http:
         paths:
-          # The host is shared: each network's API has its own path.
-          - path: ${BASE_PATH}
+          # The host is the coordinator's too: its ingress has the other paths.
+          - path: /api
             pathType: Prefix
             backend:
               service:

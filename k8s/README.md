@@ -10,13 +10,14 @@ secrets and resource cap. Deploying one never restarts or changes another.
 | Namespace | `afterglow-coordinator-<network>` | `afterglow-api-<network>` |
 | GitHub environment | `coordinator-<network>` | `api-<network>` |
 | Its secrets | `DEPLOY_KUBECONFIG`, `RPC_URL`, `PAYER_KEYPAIR` | `DEPLOY_KUBECONFIG`, `RPC_URL`, `DATABASE_URL`, optional `WS_URL` |
-| Devnet | `https://devnet.afterglow.blueshift.gg` | `https://api.afterglow.blueshift.gg/devnet` |
+| Devnet | `https://devnet.afterglow.blueshift.gg` | `https://devnet.afterglow.blueshift.gg/api` |
 
 Merging to `master` deploys nothing. Public settings are in
 `k8s/networks/<network>.env`.
 
-Each network's coordinator has its own host. The APIs share one host and are
-told apart by path, but each is still its own deployment.
+A network has one host. `/api` goes to its API and the coordinator's own paths
+(`/v1`, `/docs`, `/openapi.json`, `/health`) to its coordinator; they are still
+two deployments, each with its own ingress.
 
 What stays shared is the node, the ingress, the Postgres server and the
 images' source. The API follows the coordinator's stream, so its `/health` is
@@ -121,8 +122,8 @@ Then check from outside:
 ```sh
 curl https://devnet.afterglow.blueshift.gg/health
 curl https://devnet.afterglow.blueshift.gg/v1/boot
-curl https://api.afterglow.blueshift.gg/devnet/health
-curl https://api.afterglow.blueshift.gg/devnet/v1/summary
+curl https://devnet.afterglow.blueshift.gg/api/health
+curl https://devnet.afterglow.blueshift.gg/api/v1/summary
 ```
 
 ## Then: a sidecar on a devnet validator
@@ -132,8 +133,8 @@ Install it as in the main README ("Install and run"), with
 account must have a BLS key and be in the epoch's stake set.
 
 ```sh
-curl https://api.afterglow.blueshift.gg/devnet/v1/validators   # the registered key
-curl -N https://api.afterglow.blueshift.gg/devnet/v1/stream    # live
+curl https://devnet.afterglow.blueshift.gg/api/v1/validators   # the registered key
+curl -N https://devnet.afterglow.blueshift.gg/api/v1/stream    # live
 curl -s http://127.0.0.1:9464/metrics                          # on the validator: this one sidecar
 ```
 

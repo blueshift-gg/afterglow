@@ -729,7 +729,7 @@ INDEX_FROM_SLOT=<slot of the v2 upgrade> afterglow-api
 | `INDEX_FROM_SLOT` | First slot indexed. Required. |
 | `PORT` | Default 8080. |
 | `CORS_ORIGINS` | `*` (default) or comma-separated origins. |
-| `BASE_PATH` | Path everything is served under, e.g. `/devnet` (default none). `/health` stays at the root too, and `/metrics` only there. |
+| `BASE_PATH` | Path everything is served under, e.g. `/api` (default none). `/health` stays at the root too, and `/metrics` only there. |
 
 The database must exist; the API creates its tables. On a running cluster
 create it once, e.g. `kubectl exec` into the Postgres pod and run
