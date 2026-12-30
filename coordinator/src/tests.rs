@@ -22,7 +22,7 @@ use tower::ServiceExt;
 
 use crate::chain::LatestInfo;
 use crate::fake::{stake_set_data, FakeChain, KeyMeta};
-use crate::http::{router, App};
+use crate::http::{router, serve_until, App};
 use crate::ingest::{accept, Accepted, Reject};
 use crate::state::{Auth, KeyEntry, State, StateConfig, CLOSE_DELAY};
 
@@ -2501,4 +2501,54 @@ async fn health_red_on_stale_slot_and_low_balance() {
     app.chain.with(|c| c.balance = 100);
     let (s, body) = call(&r, get("/health")).await;
     assert_eq!(s, StatusCode::OK, "{body}");
+}
+
+// ---------------------------------------------------------------- boot id, shutdown
+
+#[tokio::test]
+async fn boot_endpoint_returns_the_boot_id() {
+    let (app, r, _) = stream_app(Env::new(&[10; 4]));
+    let mut req = Request::get("/v1/boot").body(Body::empty()).unwrap();
+    req.extensions_mut()
+        .insert(ConnectInfo("10.0.0.1:1234".parse::<SocketAddr>().unwrap()));
+    let resp = r.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    let b: afterglow_core::api::BootId = serde_json::from_slice(&body).unwrap();
+    assert_eq!(b.boot_id, app.state.boot_id());
+    assert_eq!(b.boot_id.len(), 32);
+}
+
+#[tokio::test]
+async fn shutdown_completes_with_stream_client_connected() {
+    let (_app, r, _) = stream_app(Env::new(&[10; 4]));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(serve_until(
+        listener,
+        r,
+        async {
+            let _ = stopped.await;
+        },
+        Duration::from_secs(5),
+    ));
+    // A subscriber that stays connected.
+    let resp = reqwest::get(format!("http://{addr}/v1/stream"))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let started = std::time::Instant::now();
+    stop.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(6), server)
+        .await
+        .expect("server still running 6 s after shutdown")
+        .unwrap()
+        .unwrap();
+    assert!(
+        started.elapsed() >= Duration::from_secs(4),
+        "{:?}",
+        started.elapsed()
+    );
+    drop(resp);
 }

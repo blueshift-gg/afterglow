@@ -2,11 +2,11 @@
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use afterglow_core::api::{AttestationAccepted, AttestationPost};
+use afterglow_core::api::{AttestationAccepted, AttestationPost, BootId};
 use afterglow_core::CANDIDATE_LIFETIME;
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
@@ -52,7 +52,10 @@ pub fn expired(slot: u64, tip: u64) -> bool {
 /// [`Poster::with_store`]) on disk beside the slot record. The coordinator
 /// holds its candidates in memory only, so when an answer carries a
 /// `boot_id` never seen before (it restarted), every kept post not already
-/// being delivered is sent again. That is bounded however answers' boot ids
+/// being delivered is sent again. Answers come only after a new post, a
+/// window later, by when the next checkpoint competes with the re-posted
+/// one, so [`Poster::probe_boot_id`] also asks `GET /v1/boot` on every poll
+/// while posts are kept. That is bounded however answers' boot ids
 /// alternate (two coordinators behind one balancer): at most one round of
 /// re-posts per distinct boot id, and never two deliveries of one slot at a
 /// time. Re-posting an existing signature is not re-signing: nothing here
@@ -69,6 +72,10 @@ pub struct Poster {
 struct Ctx {
     client: reqwest::Client,
     url: String,
+    /// `<coordinator>/v1/boot`.
+    boot_url: String,
+    /// A boot id probe is running.
+    probing: Arc<AtomicBool>,
     tip: watch::Receiver<u64>,
     metrics: Arc<Metrics>,
     min_backoff: Duration,
@@ -77,6 +84,9 @@ struct Ctx {
     /// The command the lock hint tells the operator to run.
     lock_command: Arc<str>,
 }
+
+/// How long a boot id probe may take.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Boot ids remembered, so answers alternating between known ones re-post
 /// nothing.
@@ -155,6 +165,8 @@ impl Poster {
             ctx: Ctx {
                 client,
                 url: format!("{}/v1/attestations", coordinator.trim_end_matches('/')),
+                boot_url: format!("{}/v1/boot", coordinator.trim_end_matches('/')),
+                probing: Arc::default(),
                 tip,
                 metrics,
                 min_backoff: Duration::from_millis(250),
@@ -219,6 +231,48 @@ impl Poster {
         self.ctx.shared.lock().unwrap().lock_hints > 0
     }
 
+    /// Ask the coordinator for its boot id, in the background, while any post
+    /// is kept: a restart is then noticed within a poll, not at the next
+    /// post's answer. The answer goes through the same path as a post's
+    /// (seen boot ids, in-flight slots), so it re-posts at most once per new
+    /// boot id. At most one probe runs at a time; a failed one is ignored.
+    /// Never blocks.
+    pub fn probe_boot_id(&self) {
+        let tip = *self.ctx.tip.borrow();
+        if !self
+            .ctx
+            .shared
+            .lock()
+            .unwrap()
+            .kept
+            .keys()
+            .any(|&s| !expired(s, tip))
+        {
+            return;
+        }
+        if self.ctx.probing.swap(true, Relaxed) {
+            return;
+        }
+        let ctx = self.ctx.clone();
+        tokio::spawn(async move {
+            let r = ctx
+                .client
+                .get(&ctx.boot_url)
+                .timeout(PROBE_TIMEOUT)
+                .send()
+                .await
+                .and_then(|r| r.error_for_status());
+            match r {
+                Ok(r) => match r.json::<BootId>().await {
+                    Ok(b) => ctx.boot_id_seen(&b.boot_id, None),
+                    Err(e) => tracing::debug!("boot id probe: {e}"),
+                },
+                Err(e) => tracing::debug!("boot id probe: {e}"),
+            }
+            ctx.probing.store(false, Relaxed);
+        });
+    }
+
     /// Start delivering `p`. Returns `None` (and does nothing) if `p.slot`
     /// already has a task. The handle resolves when delivery ends.
     pub fn post(&mut self, p: AttestationPost) -> Option<&JoinHandle<PostOutcome>> {
@@ -256,21 +310,30 @@ impl Ctx {
     /// first time, and re-post every other kept post when the boot id
     /// changed.
     fn answered(&self, a: &AttestationAccepted, slot: u64) {
-        let mut g = self.shared.lock().unwrap();
-        if a.lock_recommended && g.lock_hints == 0 {
-            g.lock_hints += 1;
-            tracing::warn!(
-                "Falcon key proven onchain; lock it against BLS takeover: {}",
-                self.lock_command
-            );
+        {
+            let mut g = self.shared.lock().unwrap();
+            if a.lock_recommended && g.lock_hints == 0 {
+                g.lock_hints += 1;
+                tracing::warn!(
+                    "Falcon key proven onchain; lock it against BLS takeover: {}",
+                    self.lock_command
+                );
+            }
         }
-        if g.boot_id.as_deref() == Some(a.boot_id.as_str()) {
+        self.boot_id_seen(&a.boot_id, Some(slot));
+    }
+
+    /// The coordinator answers under `boot_id` (to the post for `except`, or
+    /// to a probe): re-post every other kept post if it is new.
+    fn boot_id_seen(&self, boot_id: &str, except: Option<u64>) {
+        let mut g = self.shared.lock().unwrap();
+        if g.boot_id.as_deref() == Some(boot_id) {
             return;
         }
-        let old = g.boot_id.replace(a.boot_id.clone());
-        let known = g.seen_boot_ids.contains(&a.boot_id);
+        let old = g.boot_id.replace(boot_id.to_owned());
+        let known = g.seen_boot_ids.iter().any(|b| b == boot_id);
         if !known {
-            g.remember_boot_id(&a.boot_id);
+            g.remember_boot_id(boot_id);
         }
         g.save();
         // First answer of this run with nothing saved, or a boot id already
@@ -283,7 +346,7 @@ impl Ctx {
         let again: Vec<AttestationPost> = g
             .kept
             .values()
-            .filter(|p| p.slot != slot)
+            .filter(|p| Some(p.slot) != except)
             .cloned()
             .collect();
         // Not a slot whose delivery is still running: it reaches the new
@@ -299,7 +362,7 @@ impl Ctx {
         drop(g);
         tracing::info!(
             old,
-            new = %a.boot_id,
+            new = %boot_id,
             reposts = again.len(),
             "the coordinator restarted; re-posting the signatures it lost"
         );
@@ -373,7 +436,7 @@ async fn deliver(ctx: Ctx, p: AttestationPost) -> PostOutcome {
 mod tests {
     use super::*;
     use crate::testutil::{serve, wait_until};
-    use axum::{http::StatusCode, routing::post, Json, Router};
+    use axum::{http::StatusCode, response::IntoResponse, routing::post, Json, Router};
     use std::sync::atomic::AtomicUsize;
 
     fn sample(slot: u64) -> AttestationPost {
@@ -598,6 +661,68 @@ mod tests {
         delivered(&mut p, 319).await;
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(slots.lock().unwrap().len(), 8);
+    }
+
+    #[tokio::test]
+    async fn boot_probe_needs_kept_posts_and_ignores_failures() {
+        let probes = Arc::new(AtomicUsize::new(0));
+        let fail = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let slots: Arc<std::sync::Mutex<Vec<u64>>> = Default::default();
+        let (pr, f, s2) = (probes.clone(), fail.clone(), slots.clone());
+        let app = Router::new()
+            .route(
+                "/v1/attestations",
+                post(move |Json(p): Json<AttestationPost>| {
+                    s2.lock().unwrap().push(p.slot);
+                    let body = AttestationAccepted {
+                        signed_stake: 1,
+                        total_stake: 2,
+                        boot_id: "a".into(),
+                        lock_recommended: false,
+                    };
+                    async move { (StatusCode::ACCEPTED, Json(body)) }
+                }),
+            )
+            .route(
+                "/v1/boot",
+                axum::routing::get(move || {
+                    pr.fetch_add(1, Relaxed);
+                    let failing = f.load(Relaxed);
+                    async move {
+                        if failing {
+                            StatusCode::SERVICE_UNAVAILABLE.into_response()
+                        } else {
+                            Json(BootId {
+                                boot_id: "b".into(),
+                            })
+                            .into_response()
+                        }
+                    }
+                }),
+            );
+        let url = serve(app).await;
+        let (_tip_tx, tip) = watch::channel(300);
+        let (mut p, m) = poster(&url, tip);
+        // Nothing kept: no probe at all.
+        p.probe_boot_id();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(probes.load(Relaxed), 0);
+        p.post(sample(255)).unwrap();
+        delivered(&mut p, 255).await;
+        // A failing probe changes nothing.
+        p.probe_boot_id();
+        wait_until("probe", || async { probes.load(Relaxed) == 1 }).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(m.reposts.load(Relaxed), 0);
+        // A new boot id from the probe re-posts the kept post, once.
+        fail.store(false, Relaxed);
+        p.probe_boot_id();
+        wait_until("re-post", || async { count(&slots, 255) == 2 }).await;
+        p.probe_boot_id();
+        wait_until("probe", || async { probes.load(Relaxed) == 3 }).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(count(&slots, 255), 2);
+        assert_eq!(m.reposts.load(Relaxed), 1);
     }
 
     #[tokio::test]

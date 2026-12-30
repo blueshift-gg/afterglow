@@ -195,6 +195,8 @@ pub async fn run_loop(
     tracing::info!(mark = ?mark.slot(), "newest slot signed before");
     loop {
         poll.tick().await;
+        // In the background: a coordinator restart is noticed within a poll.
+        poster.probe_boot_id();
         let (cursor, baseline) = match session {
             Some(s) => (Some(s.cursor), s.baseline),
             // The first poll of a session signs nothing.
@@ -370,9 +372,12 @@ mod tests {
     use crate::signer::{FalconKeypair, Signer};
     use crate::testutil::{serve, wait_until, Node};
     use afterglow_client::quorum::signature_valid;
-    use afterglow_core::api::AttestationPost;
+    use afterglow_core::api::{AttestationAccepted, AttestationPost, BootId};
     use afterglow_core::Attestation;
-    use axum::{routing::post, Json};
+    use axum::{
+        routing::{get, post},
+        Json,
+    };
     use solana_pubkey::Pubkey;
     use std::sync::Mutex;
 
@@ -385,6 +390,8 @@ mod tests {
         tip: watch::Sender<u64>,
         metrics: Arc<Metrics>,
         posts: Arc<Mutex<Vec<AttestationPost>>>,
+        /// The mock coordinator's boot id: set it to "restart" it.
+        boot: Arc<Mutex<String>>,
         dir: tempfile::TempDir,
     }
 
@@ -392,14 +399,29 @@ mod tests {
 
     async fn rig() -> Rig {
         let posts: Arc<Mutex<Vec<AttestationPost>>> = Default::default();
-        let p2 = posts.clone();
-        let app = Router::new().route(
-            "/v1/attestations",
-            post(move |Json(p): Json<AttestationPost>| {
-                p2.lock().unwrap().push(p);
-                async { StatusCode::OK }
-            }),
-        );
+        let boot = Arc::new(Mutex::new("a".to_string()));
+        let (p2, b2, b3) = (posts.clone(), boot.clone(), boot.clone());
+        let app = Router::new()
+            .route(
+                "/v1/attestations",
+                post(move |Json(p): Json<AttestationPost>| {
+                    p2.lock().unwrap().push(p);
+                    let body = AttestationAccepted {
+                        signed_stake: 1,
+                        total_stake: 2,
+                        boot_id: b2.lock().unwrap().clone(),
+                        lock_recommended: false,
+                    };
+                    async { (StatusCode::ACCEPTED, Json(body)) }
+                }),
+            )
+            .route(
+                "/v1/boot",
+                get(move || {
+                    let boot_id = b3.lock().unwrap().clone();
+                    async { Json(BootId { boot_id }) }
+                }),
+            );
         let url = serve(app).await;
         let kp = FalconKeypair::generate();
         let prepared = kp.prepared().unwrap();
@@ -424,6 +446,7 @@ mod tests {
             tip,
             metrics,
             posts,
+            boot,
             dir,
         }
     }
@@ -561,6 +584,36 @@ mod tests {
             "exactly one POST per window"
         );
         assert_eq!(r.signed(), 4);
+    }
+
+    #[tokio::test]
+    async fn boot_probe_reposts_without_waiting_for_next_post() {
+        let mut r = rig().await;
+        let m = r.metrics.clone();
+        let node = Node::new(GENESIS, 10, same);
+        let rpc = node.serve().await;
+        let (posts, boot) = (r.posts.clone(), r.boot.clone());
+        r.drive(&rpc, async {
+            node.polls_after(1).await;
+            node.tip.store(200, Relaxed);
+            reaches(&m, 3).await;
+            wait_until("posts", || async { posts.lock().unwrap().len() == 3 }).await;
+            // The coordinator restarts; no window closes from here on, so
+            // no post of the sidecar's own would carry the new boot id.
+            *boot.lock().unwrap() = "b".into();
+            wait_until("re-posts", || async { posts.lock().unwrap().len() >= 6 }).await;
+            node.polls_after(5).await;
+        })
+        .await;
+        let posts = r.posts.lock().unwrap().clone();
+        assert_eq!(posts.len(), 6, "each kept post re-sent once");
+        let mut first = posts[..3].to_vec();
+        let mut again = posts[3..].to_vec();
+        first.sort_by_key(|p| p.slot);
+        again.sort_by_key(|p| p.slot);
+        assert_eq!(first, again, "byte-identical re-posts");
+        assert_eq!(r.signed(), 3, "nothing signed again");
+        assert_eq!(m.reposts.load(Relaxed), 3);
     }
 
     #[tokio::test]

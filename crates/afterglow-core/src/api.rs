@@ -36,6 +36,14 @@ pub struct AttestationAccepted {
     pub lock_recommended: bool,
 }
 
+/// Response of `GET /v1/boot`: the coordinator's boot id, the same value
+/// [`AttestationAccepted::boot_id`] carries, so a sidecar can notice a
+/// restart without waiting for its next post.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BootId {
+    pub boot_id: String,
+}
+
 /// Body of `POST /v1/key-actions`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KeyActionPost {

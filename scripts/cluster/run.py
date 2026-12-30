@@ -262,19 +262,17 @@ def run():
     time.sleep(2)
     start("coordinator-2", coordinator, "--config", cfg)
     wait("restarted coordinator", lambda: get("latest"))
-    # The new process holds all three of y's signatures again: retried
-    # posts and re-posts (a sidecar learns of the restart from the answer to
-    # its next post, so the re-post races the next window's checkpoint).
+    # The new process gets all three of y's signatures back: retried posts,
+    # and re-posts once each sidecar's boot id probe (every poll) sees the
+    # new process. y must finalize, before the next window's checkpoint.
     wait("re-posted checkpoint", lambda: (y, "final_offchain", 3) in [e[:3] for e in list(events)], 300)
     reposts = {i: reposted(i) for i in (1, 2, 3)}
     assert any(reposts.values()), "no sidecar re-posted after the restart"
     print("Re-posts by sidecar", reposts, flush=True)
-    # Then three consecutive checkpoints finalize: y itself, or the next
-    # window's if it won the race (y is then superseded, and Latest still
-    # commits to it through the bank hash chain).
     first = check(wait("first checkpoint after the restart", lambda: newer(s), 300))
-    assert first == y or (first // 64 == y // 64 + 1 and wait("y superseded", lambda: "superseded" in states(y))), (first, states(y))
+    assert first == y, ("checkpoint lost across the restart", y, states(y), first)
     print("Stream", y, " -> ".join(states(y)), flush=True)
+    # Then two more, so three consecutive checkpoints finalize from y on.
     for _ in range(2):
         nxt = check(wait("next checkpoint", lambda: newer(done[-1][0])))
         assert nxt // 64 == done[-2][0] // 64 + 1, ("not consecutive", done)

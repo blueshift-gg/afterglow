@@ -16,6 +16,9 @@
 //! limited, or this vote already had a submission this epoch), 503 (RPC
 //! down, no stake set yet, or no payer configured).
 //!
+//! `GET /v1/boot` answers 200 `{"boot_id"}` (from memory: no RPC), so
+//! sidecars can notice a restart between their posts.
+//!
 //! `GET /health` answers 200, or 503 with a plain-text reason when RPC showed
 //! no new slot for `slot_stale_after` (60 s) or the payer's balance is under
 //! `low_balance_lamports`.
@@ -26,7 +29,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use afterglow_core::api::{
-    AttestationAccepted, AttestationPost, KeyActionPost, LatestResponse, SignedRegistration,
+    AttestationAccepted, AttestationPost, BootId, KeyActionPost, LatestResponse, SignedRegistration,
 };
 use axum::body::Bytes;
 use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRequestParts, Path, State as AxState};
@@ -370,6 +373,13 @@ async fn health<C: Chain>(AxState(app): AxState<Arc<App<C>>>) -> Response {
     "ok\n".into_response()
 }
 
+/// The process's boot id. Touches no RPC and takes no lock.
+async fn get_boot<C: Chain>(AxState(app): AxState<Arc<App<C>>>) -> Json<BootId> {
+    Json(BootId {
+        boot_id: app.state.boot_id().to_owned(),
+    })
+}
+
 async fn metrics<C: Chain>(AxState(app): AxState<Arc<App<C>>>) -> Response {
     let n = app.state.lock().candidates.len() as u64;
     app.state.metrics.candidates.store(n, Relaxed);
@@ -380,6 +390,41 @@ async fn metrics<C: Chain>(AxState(app): AxState<Arc<App<C>>>) -> Response {
         .into_response()
 }
 
+/// Serves `router` on `listener` until `shutdown` resolves, then stops
+/// accepting and gives the requests in flight at most `grace` to finish.
+/// `/v1/stream` responses never finish on their own, so without the bound
+/// one subscriber would keep the process alive after SIGTERM.
+pub async fn serve_until(
+    listener: tokio::net::TcpListener,
+    router: Router,
+    shutdown: impl std::future::Future<Output = ()>,
+    grace: std::time::Duration,
+) -> std::io::Result<()> {
+    use std::future::IntoFuture;
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let server = axum::serve(
+        listener,
+        router.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(async {
+        let _ = stopped.await;
+    })
+    .into_future();
+    tokio::pin!(server);
+    tokio::select! {
+        r = &mut server => return r,
+        _ = shutdown => {}
+    }
+    let _ = stop.send(());
+    match tokio::time::timeout(grace, server).await {
+        Ok(r) => r,
+        Err(_) => {
+            tracing::info!("stopping with connections still open (/v1/stream)");
+            Ok(())
+        }
+    }
+}
+
 pub fn router<C: Chain>(app: Arc<App<C>>) -> Router {
     Router::new()
         .route("/health", get(health::<C>))
@@ -388,6 +433,7 @@ pub fn router<C: Chain>(app: Arc<App<C>>) -> Router {
         .route("/v1/registrations", post(post_registration::<C>))
         .route("/v1/key-actions", post(post_key_action::<C>))
         .route("/v1/latest", get(get_latest::<C>))
+        .route("/v1/boot", get(get_boot::<C>))
         .route("/v1/checkpoints/{slot}", get(get_checkpoint::<C>))
         .route("/v1/stream", get(crate::stream::stream::<C>))
         .layer(DefaultBodyLimit::max(BODY_LIMIT))

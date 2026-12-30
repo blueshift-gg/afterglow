@@ -355,7 +355,10 @@ The sidecar keeps every attestation it posted for 448 slots, also in
 (an unreadable file is ignored with a warning). When the coordinator answers
 with a `boot_id` it has not seen before (it restarted and lost its in-memory
 candidates), it posts them again, skipping any still being delivered; this
-re-sends existing signatures and never signs anything twice.
+re-sends existing signatures and never signs anything twice. The answer to a
+post comes only a window later, so while it keeps any post the sidecar also
+asks `GET /v1/boot` on every poll (in the background, 2 s timeout; a failed
+probe is ignored), and a restart is noticed within about 3 s.
 
 <a id="lock-prompt"></a>**Lock prompt.** Once the coordinator answers
 `lock_recommended: true` (one of this vote's signatures is in a finalized
@@ -400,10 +403,9 @@ submits registrations and key actions for validators after checking
 everything the program would check. State is in memory. Every answer to
 `POST /v1/attestations` carries a `boot_id`, random per process, and a
 sidecar that sees a new one re-posts the signatures it holds for the last 448
-slots, so a restart loses no signature still useful. The checkpoint being
-collected at the restart can still be skipped: a sidecar hears of the new
-`boot_id` only from its next post, a window later, and by then the next
-checkpoint competes with the re-posted one (see [Live runs](#runs-for-the-split-design-2026-12-30)).
+slots. Sidecars also poll `GET /v1/boot`, so they re-post within a poll of
+the restart, before the next window's checkpoint competes with the one that
+was being collected (see [Live runs](#runs-for-the-split-design-2026-12-30)).
 Quorums the payer opened are found again onchain.
 
 Each candidate moves `pending` → `final_offchain` (verified signatures hold
@@ -458,6 +460,7 @@ Endpoints (errors are `{"code": "<Code>", "message": "..."}`):
 | `POST /v1/attestations` `{vote, slot, message, signature}` (hex) | 202 `{signed_stake, total_stake, boot_id, lock_recommended}` stored; 409 already stored (same body); `boot_id` is random per process, so sidecars re-post their signatures when it changes; `lock_recommended` is true once one of the vote's signatures is in a finalized candidate while its key still has BLS recovery on; 400 malformed or slot mismatch; 422 wrong cluster, more than 448 slots behind the tip, not newer than `Latest`, bad signature, or a third candidate in one window; 425 more than 64 slots ahead of the tip the coordinator sees (retry); 404 vote not in the epoch's stake set, or no Falcon key registered by the message's slot; 503 no stake set for the epoch yet, RPC down or key changed mid-check (retry); 429 rate limited |
 | `POST /v1/registrations` (`SignedRegistration`, from `register --out`) | 202 `{signature, confirmed}`; 400 malformed; 404 not in the current stake set; 409 already registered; 422 the program would reject it (bad signature or hints, bad key, no BLS key) or did; 429 rate limited or already one with this authorization this epoch; 503 RPC down, no stake set, or no payer |
 | `POST /v1/key-actions` `{vote, action}` (rotate, set/clear BLS recovery, request/cancel/finish re-registration) | as registrations; 404 also for an unregistered vote; 422 also for recovery disabled, nothing pending, wrong pending key, or too early |
+| `GET /v1/boot` | 200 `{boot_id}`, the same value attestation answers carry; served from memory (no RPC), for sidecars to notice a restart |
 | `GET /v1/latest` | 200 `{slot, quorum, message_hash}` (the onchain `Latest`; slot 0 before the first quorum); 404 `Latest` not initialized; 503 RPC down |
 | `GET /v1/checkpoints/{slot}` | 200 `{slot, message_hash, bank_hash, signed_stake, locked_stake, signers, total_stake, state}`; `state` is `pending` (below 60%), `final_offchain` (verified signatures hold 60%), `finalized` (`Latest` is or was its quorum), `superseded` (`Latest` reached the slot with another bank hash, or passed it) or `expired` (given up after repeated failed finalizations, or its quorum can no longer be opened: more than 448 slots old, or `open` failed `UnknownSlotHash`); `locked_stake` counts signers whose key has BLS recovery off and no re-registration pending; 404 no candidate |
 | `GET /v1/stream` | Server-Sent Events: one `checkpoint` event at once per state change, and per stake change at most every 200 ms per candidate (the last value is always sent); `data` is `{slot, message_hash, bank_hash, state, signed_stake, locked_stake, total_stake, signers, tx?}`, `tx` being the finalizing transaction once known. Keep-alive every 15 s; a subscriber more than 1,024 events behind skips the ones it missed |
@@ -623,9 +626,8 @@ the next one, and `/v1/stream` must show it go `pending` → `final_offchain` �
 `finalized`. Then the coordinator is stopped while the next checkpoint is
 still collecting and started again: the new process must get all three of
 its signatures back (retried posts, and re-posts on the new `boot_id`,
-counted in `afterglow_sidecar_reposts`), and then three consecutive
-checkpoints must finalize, starting with that one or, if the next window's
-won the race, with the next window's (the old one then `superseded`).
+counted in `afterglow_sidecar_reposts`), that checkpoint must be the next to
+finalize, and the next two windows' checkpoints must follow.
 For each finalized checkpoint, every node's `SlotHashes` must hold the bank
 hash in the quorum's message. `NONVOTING=1` turns ordinary voting off on the
 fourth validator, whose endorsement must still count. The stream is saved to
@@ -651,38 +653,42 @@ metrics. Logs and throwaway keys stay in the printed work directory.
 Agave 4.5.0-rc.1 `LocalCluster` (debug build), release coordinator and
 sidecars, epoch-stakes @ a14dd59. Every program call is a TXv1 transaction.
 
-**Four validators** (`scripts/cluster/run.py`, all four voting): slot 127
-stayed `pending` with two signers (50%) and `Latest` at 0, then five
-consecutive checkpoints finalized with three signers (75%) each, every node's
-`SlotHashes` holding the quorum's bank hash. The coordinator was stopped
-while 319 was `pending` with one signature, and started again 2 s later; the
-sidecars re-posted 3, 2 and 2 signatures on the new `boot_id`, and 319 still
-finalized. `/v1/stream` showed every one `pending` → `final_offchain` →
-`finalized`. Sidecars 1-3 each logged the lock prompt.
+**Four validators** (`scripts/cluster/run.py`), with the sidecars' boot id
+probe: four runs, three with all four voting and one with `NONVOTING=1`, all
+passed. Each time a checkpoint stayed `pending` with two signers (50%) and
+`Latest` at 0, and then every checkpoint after it finalized with three
+signers (75%), every node's `SlotHashes` holding the quorum's bank hash. The
+coordinator was stopped while the next checkpoint was `pending` with one
+signature, and restarted 2 s later. The sidecars re-posted on the new
+`boot_id`, and that checkpoint was the next to finalize every time: no
+checkpoint was lost. `/v1/stream` showed every finalized checkpoint go
+`pending` → `final_offchain` → `finalized`, and sidecars 1-3 logged the lock
+prompt.
 
-| Slot | Signers | Finalizing transaction |
-|---|---|---|
-| 191 | 0, 1, 2 | `4ozN74F9F296mEdw5nux6KjTuGviUNWuMVwduGHzyi9SwMAPuU1Lp8EUpScbdPWmARMoMoiPd8qHAj343UhMCUx8` |
-| 255 | 1, 2, 3 | `5PyEHqcEVEGduSdNmcNpmkacW8DHxzdEnFZAdW6Sx4F2tStr7cE7NmuM6Q9soZsEFEZNCFzLomY51TTjMzcxRJFp` |
-| 319 (across the restart) | 1, 2, 3 | `2eyL4YUVEnWA8p6bhDeuLFiJcADFNmHzw2JzHhX5Q9b73PTFkCDFutsuxhUkjjsFEi5us2CBLYFYzf14HQnjpZMj` |
-| 383 | 1, 2, 3 | `2muWab6RtaDqZSnDehkzRXt4gYSX35ZJDLg1hJiikQaNWAoEE65QzKA3Ux2a2eJzqmChz2mccjsRepaRXinn9MkD` |
-| 447 | 1, 2, 3 | `395B5XcrFP6PLnK6pWagpxoghtksWpwsKT83gDPGru9FsimtmES6vtycFEy2fBHNJ2MG8KnoxazWsTh27eEVCQTN` |
+| Run | Pending | Restart during | Re-posts (sidecars 1, 2, 3) | Finalized |
+|---|---|---|---|---|
+| A | 63 | 255 | 3, 3, 1 | 127, 191, 255, 319, 383 |
+| B | 63 | 255 | 4, 3, 1 | 127, 191, 255, 319, 383 |
+| C | 127 | 319 | 3, 2, 2 | 191, 255, 319, 383, 447 |
+| D (`NONVOTING=1`) | 127 | 319 | 4, 2, 1 | 191, 255, 319, 383, 447 |
 
-The other two restart runs lost that race: an earlier all-voting run (319
-`superseded` by 383) and one with `NONVOTING=1` (the fourth validator not
-voting, its endorsement still counted). In the latter, 63 stayed `pending`,
-127 and 191 finalized, the coordinator was stopped while 255 was `pending`,
-and 255 ended `superseded`: 319, 383 and 447 finalized after the restart
-(`5Xx8KiFcVFdYwGcYmk4jRbs862Ahhz3QHvpWJXeg7pkNM2azKyscr1z7p9mwSzq5WKCKvNd2RXXyQrpcZUptEAo7`,
-`3vuq4TUbF9kAjE1GLyAnmkLZK4yeaSvNpyEKemptYhZDcznn5NTrNg7KqNN9ECHXQ2peTGWsXQcyKqDHq3UtMWrm`,
-`3rifu9rMJ8KTmLGS2nXKdPnPS9dKFAZPb3ikudeoZ2vH5S6UT5137brFLPZgwQf7FqdD5Cy2cdLy9tR5sHtwsAfQ`).
-A sidecar that had its 202 before the restart learns of the new `boot_id`
-only from the answer to its next post, one window later. Its re-post brings
-the old candidate back to three signatures, but the next window's candidate
-reaches three at about the same moment, and the coordinator finalizes the
-newest. `Latest` still commits to the skipped slot through the bank hash
-chain, but that slot never gets a quorum of its own. So today a restart
-loses no signature, but can lose the checkpoint that was being collected.
+Finalizing transactions of the checkpoints collected across the restart:
+
+- A, 255: `51GzhukzLCNJF3emxQFdDe1JqRTFc5gBQ6U1qkVtDebND5aUsb89Usto2xcbz8GfgMHok3m27cYy5o11CbWmYeU1`
+- B, 255: `296DjVrLdykhadA1n8j9piQhMzQpFz4h9owPcov1g5pz13enB9nQQdcHyGSJ3Nqo5DGKEXsc9HvYAjGhDmEvP3uP`
+- C, 319: `3HY6SHyvKDmNuEzMQoc7vLkYAp8sNb7w6rd9gAomCReCeYyS6JepT8bxWNJZ3PmY7odbspBnp1vYc6XNPgaSQJAP`
+- D, 319: `51SsULczAf8bYVUDNiFWBLPMJxD2RRDbFa1C2oe3N61LAmPgoRcbJ2JqMotQWjVGTdsEwgwRPHhrRBdiWuJcjgte`
+
+Run C, the rest: 191 `2NovCH5k36E7yJTDnoHT4beCwJDmMVsRTUSouMecwSYczXwhhWz7BpMCGyDXYLeDNu9B4m5iKbruHGfbXTS6ddq8`,
+255 `5KGoxNaVzGXTm8TYPVHEcUXTBkBa2UBBFJxBnpeMYbtDWGZzCTiy1DZZ8AdPu8qhNLJAhLjseC954iVRYFTvUsdF`,
+383 `5pj8VzjV4VGmqf5aEeMA38tkYrzqmfWVDTVBMLtHxd7SfqS7d8SAZh9tcDFDtit8Xc6Lyfebix9zsyBcLEWpycW1`,
+447 `4PCSN3G7QRsTUbJAVQTMRbC6rNTeXvH8RJkMJJ77bsH2zMzvttecHuNCCedrYC8RgAfkEZo4BJgBsT6XFXSM3Mix`.
+
+Before the probe, two of three restart runs lost the checkpoint being
+collected: a sidecar heard of the new `boot_id` only from the answer to its
+next post, a window later, and by then the next window's checkpoint reached
+60% at the same moment and was finalized instead (the old one ended
+`superseded`; the program never finalizes a slot below `Latest`).
 
 **`e2e-local.sh`** (solana-cli 4.4.1 test validator, `--alpenglow`):
 `Latest` advanced to 703, 767 and 831 in 29 s with no failed transaction, and
