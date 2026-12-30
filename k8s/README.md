@@ -10,7 +10,7 @@ secrets and resource cap. Deploying one never restarts or changes another.
 | Namespace | `afterglow-coordinator-<network>` | `afterglow-api-<network>` |
 | GitHub environment | `coordinator-<network>` | `api-<network>` |
 | Its secrets | `DEPLOY_KUBECONFIG`, `RPC_URL`, `PAYER_KEYPAIR` | `DEPLOY_KUBECONFIG`, `RPC_URL`, `DATABASE_URL`, optional `WS_URL` |
-| Devnet | `https://afterglow-coordinator-devnet.blueshift.gg` | `https://afterglow-api-devnet.blueshift.gg` |
+| Devnet | `https://coordinator-devnet.afterglow.blueshift.gg` | `https://api-devnet.afterglow.blueshift.gg` |
 
 Merging to `master` deploys nothing. Public settings are in
 `k8s/networks/<network>.env`.
@@ -88,9 +88,10 @@ It only adds an issuer, using the Cloudflare token already in
    Then delete the local kubeconfigs, and keep the payer key somewhere
    safe.
 
-5. **DNS.** In Cloudflare, proxied records for both hosts, pointing where the
-   other services' do. Keep hosts one level under `blueshift.gg`: Cloudflare's
-   certificate does not cover deeper names.
+5. **DNS.** Nothing to add: the proxied wildcard record
+   `*.afterglow.blueshift.gg` points at the cluster, and Cloudflare's
+   certificate covers it. Keep hosts exactly one level under
+   `afterglow.blueshift.gg`. Until a service is deployed, its host answers 526.
 
 ## Release and deploy
 
@@ -115,21 +116,21 @@ that release's image and manifests. A released version is never rebuilt.
 Then check from outside:
 
 ```sh
-curl https://afterglow-coordinator-devnet.blueshift.gg/health
-curl https://afterglow-coordinator-devnet.blueshift.gg/v1/boot
-curl https://afterglow-api-devnet.blueshift.gg/health
-curl https://afterglow-api-devnet.blueshift.gg/v1/summary
+curl https://coordinator-devnet.afterglow.blueshift.gg/health
+curl https://coordinator-devnet.afterglow.blueshift.gg/v1/boot
+curl https://api-devnet.afterglow.blueshift.gg/health
+curl https://api-devnet.afterglow.blueshift.gg/v1/summary
 ```
 
 ## Then: a sidecar on a devnet validator
 
 Install it as in the main README ("Install and run"), with
-`coordinator = "https://afterglow-coordinator-devnet.blueshift.gg"`. The vote
+`coordinator = "https://coordinator-devnet.afterglow.blueshift.gg"`. The vote
 account must have a BLS key and be in the epoch's stake set.
 
 ```sh
-curl https://afterglow-api-devnet.blueshift.gg/v1/validators   # the registered key
-curl -N https://afterglow-api-devnet.blueshift.gg/v1/stream    # live
+curl https://api-devnet.afterglow.blueshift.gg/v1/validators   # the registered key
+curl -N https://api-devnet.afterglow.blueshift.gg/v1/stream    # live
 curl -s http://127.0.0.1:9464/metrics                          # on the validator: this one sidecar
 ```
 

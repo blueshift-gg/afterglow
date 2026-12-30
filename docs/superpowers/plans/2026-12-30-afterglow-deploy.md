@@ -17,8 +17,8 @@
 > below, and `k8s/README.md` is now the rollout guide:
 > - one workflow, release tag, namespace, deployer, GitHub environment and set
 >   of secrets per service and network; a push to `master` deploys nothing;
-> - hosts are one level deep (`afterglow-api-devnet.blueshift.gg`), because
->   Cloudflare's certificate does not cover deeper names;
+> - hosts are `<service>-<network>.afterglow.blueshift.gg`, under one wildcard
+>   DNS record and certificate;
 > - Task 3 Step 1: the database is created by hand, not through the
 >   infrastructure repo, whose workflow would upgrade the shared Postgres;
 > - Task 3 Step 2 (the program) is done: README, Deployments;
