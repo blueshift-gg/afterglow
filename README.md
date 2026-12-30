@@ -497,6 +497,16 @@ Per checkpoint: `open` plus about 12 `verify` transactions on mainnet
 `afterglow_coordinator_payer_balance_lamports` and on `tx_failures_total`. The
 first start also sends `init_latest` if `Latest` does not exist.
 
+### API reference
+
+The coordinator documents itself: `GET /openapi.json` is an
+OpenAPI 3.1 document and `GET /docs` a Swagger UI over it, served from
+assets bundled into the binary (no network needed). Every route is there with
+its real request and response types, examples, and a plain description of what
+the coordinator does inside: the checks `POST /v1/attestations` runs in order,
+how stake accrues to 60%, the `pending`, `final_offchain`, `finalized`,
+`expired`, `superseded` states, and how `/v1/stream` coalesces events.
+
 ## Client crate (`crates/afterglow-client/`, `afterglow-client`)
 
 For the sidecar and API; there is no standalone CLI.

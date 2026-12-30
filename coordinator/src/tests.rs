@@ -2552,3 +2552,173 @@ async fn shutdown_completes_with_stream_client_connected() {
     );
     drop(resp);
 }
+
+// ---------------------------------------------------------------- OpenAPI
+
+async fn get_text(r: &axum::Router, uri: &str) -> (StatusCode, String) {
+    let mut req = Request::get(uri).body(Body::empty()).unwrap();
+    req.extensions_mut()
+        .insert(ConnectInfo("10.0.0.1:1234".parse::<SocketAddr>().unwrap()));
+    let resp = r.clone().oneshot(req).await.unwrap();
+    let status = resp.status();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    (status, String::from_utf8_lossy(&bytes).into())
+}
+
+#[tokio::test]
+async fn openapi_documents_every_route() {
+    let (_app, r, _) = stream_app(Env::new(&[10; 4]));
+    let (s, body) = get_text(&r, "/openapi.json").await;
+    assert_eq!(s, StatusCode::OK);
+    let doc: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert!(doc["openapi"].as_str().unwrap().starts_with("3.1"));
+    let mut documented = std::collections::BTreeSet::new();
+    for (path, item) in doc["paths"].as_object().unwrap() {
+        for method in item.as_object().unwrap().keys() {
+            documented.insert((method.clone(), path.clone()));
+            let op = &item[method];
+            assert!(
+                op["description"].as_str().is_some_and(|d| d.len() > 80),
+                "{method} {path} needs a description of what happens inside"
+            );
+        }
+    }
+    let routes: std::collections::BTreeSet<_> = crate::http::ROUTES
+        .iter()
+        .map(|(m, p)| (m.to_string(), p.to_string()))
+        .collect();
+    assert_eq!(documented, routes);
+    assert_eq!(routes.len(), 9);
+    let info = doc["info"]["description"].as_str().unwrap();
+    assert!(info.contains("60%") && info.contains("sidecar"));
+}
+
+#[tokio::test]
+async fn openapi_schemas_match_wire_json() {
+    let (_app, r, _) = stream_app(Env::new(&[10; 4]));
+    let (_, body) = get_text(&r, "/openapi.json").await;
+    let doc: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let schemas = &doc["components"]["schemas"];
+    let keys = |name: &str| -> std::collections::BTreeSet<String> {
+        schemas[name]["properties"]
+            .as_object()
+            .unwrap_or_else(|| panic!("no schema {name}"))
+            .keys()
+            .cloned()
+            .collect()
+    };
+    let wire = |v: serde_json::Value| -> std::collections::BTreeSet<String> {
+        v.as_object().unwrap().keys().cloned().collect()
+    };
+    let status = CheckpointStatus {
+        slot: 1,
+        message_hash: "aa".into(),
+        bank_hash: "bb".into(),
+        signed_stake: 1,
+        locked_stake: 0,
+        signers: 1,
+        total_stake: 2,
+        state: CheckpointState::Pending,
+    };
+    assert_eq!(
+        keys("CheckpointStatus"),
+        wire(serde_json::to_value(&status).unwrap())
+    );
+    let accepted = AttestationAccepted {
+        signed_stake: 1,
+        total_stake: 2,
+        boot_id: "ab".into(),
+        lock_recommended: false,
+    };
+    assert_eq!(
+        keys("AttestationAccepted"),
+        wire(serde_json::to_value(&accepted).unwrap())
+    );
+    // `tx` is skipped when unknown, so compare with it set.
+    let event = CheckpointEvent {
+        slot: 1,
+        message_hash: "aa".into(),
+        bank_hash: "bb".into(),
+        state: CheckpointState::Finalized,
+        signed_stake: 1,
+        locked_stake: 0,
+        total_stake: 2,
+        signers: 1,
+        tx: Some("sig".into()),
+    };
+    assert_eq!(
+        keys("CheckpointEvent"),
+        wire(serde_json::to_value(&event).unwrap())
+    );
+    // The state enum values are the serde names.
+    let states: Vec<String> = schemas["CheckpointState"]["enum"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(
+        states,
+        [
+            "pending",
+            "final_offchain",
+            "finalized",
+            "expired",
+            "superseded"
+        ]
+    );
+    // Every example in the document deserializes into the real type.
+    for (name, ex) in [
+        ("AttestationPost", &schemas["AttestationPost"]),
+        ("AttestationAccepted", &schemas["AttestationAccepted"]),
+        ("CheckpointStatus", &schemas["CheckpointStatus"]),
+        ("CheckpointEvent", &schemas["CheckpointEvent"]),
+        ("LatestResponse", &schemas["LatestResponse"]),
+        ("BootId", &schemas["BootId"]),
+    ] {
+        let ex = ex["examples"][0].clone();
+        assert!(ex.is_object(), "{name} has no example");
+        match name {
+            "AttestationPost" => drop(serde_json::from_value::<AttestationPost>(ex).unwrap()),
+            "AttestationAccepted" => {
+                drop(serde_json::from_value::<AttestationAccepted>(ex).unwrap())
+            }
+            "CheckpointStatus" => drop(serde_json::from_value::<CheckpointStatus>(ex).unwrap()),
+            "CheckpointEvent" => drop(serde_json::from_value::<CheckpointEvent>(ex).unwrap()),
+            "LatestResponse" => {
+                drop(serde_json::from_value::<afterglow_core::api::LatestResponse>(ex).unwrap())
+            }
+            _ => drop(serde_json::from_value::<afterglow_core::api::BootId>(ex).unwrap()),
+        }
+    }
+}
+
+#[tokio::test]
+async fn docs_page_is_served_offline() {
+    let (_app, r, _) = stream_app(Env::new(&[10; 4]));
+    let (s, html) = get_text(&r, "/docs/").await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(html.contains("<html") && html.contains("swagger"));
+    assert!(
+        !html.contains("src=\"http://") && !html.contains("src=\"https://"),
+        "the page must not load scripts from elsewhere"
+    );
+    // The page's initializer points the UI at our document.
+    let (s, init) = get_text(&r, "/docs/swagger-initializer.js").await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(init.contains("/openapi.json"), "{init}");
+    // The bundled script is served from this origin too.
+    let (s, js) = get_text(&r, "/docs/swagger-ui-bundle.js").await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(js.len() > 100_000);
+    // `/docs` itself leads there.
+    let mut req = Request::get("/docs").body(Body::empty()).unwrap();
+    req.extensions_mut()
+        .insert(ConnectInfo("10.0.0.1:1234".parse::<SocketAddr>().unwrap()));
+    let resp = r.clone().oneshot(req).await.unwrap();
+    assert!(
+        resp.status() == StatusCode::OK || resp.status().is_redirection(),
+        "{}",
+        resp.status()
+    );
+}

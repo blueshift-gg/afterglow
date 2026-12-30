@@ -19,6 +19,9 @@
 //! `GET /v1/boot` answers 200 `{"boot_id"}` (from memory: no RPC), so
 //! sidecars can notice a restart between their posts.
 //!
+//! `GET /openapi.json` is the OpenAPI document and `/docs` a Swagger UI over it
+//! (see [`crate::openapi`]).
+//!
 //! `GET /health` answers 200, or 503 with a plain-text reason when RPC showed
 //! no new slot for `slot_stale_after` (60 s) or the payer's balance is under
 //! `low_balance_lamports`.
@@ -425,17 +428,42 @@ pub async fn serve_until(
     }
 }
 
+/// Every route of [`router`] as `(method, path)`: the one list the router
+/// is built from and the OpenAPI document is checked against.
+pub const ROUTES: [(&str, &str); 9] = [
+    ("get", "/health"),
+    ("get", "/metrics"),
+    ("post", "/v1/attestations"),
+    ("post", "/v1/registrations"),
+    ("post", "/v1/key-actions"),
+    ("get", "/v1/latest"),
+    ("get", "/v1/boot"),
+    ("get", "/v1/checkpoints/{slot}"),
+    ("get", "/v1/stream"),
+];
+
+fn handler<C: Chain>(method: &str, path: &str) -> axum::routing::MethodRouter<Arc<App<C>>> {
+    match (method, path) {
+        ("get", "/health") => get(health::<C>),
+        ("get", "/metrics") => get(metrics::<C>),
+        ("post", "/v1/attestations") => post(post_attestation::<C>),
+        ("post", "/v1/registrations") => post(post_registration::<C>),
+        ("post", "/v1/key-actions") => post(post_key_action::<C>),
+        ("get", "/v1/latest") => get(get_latest::<C>),
+        ("get", "/v1/boot") => get(get_boot::<C>),
+        ("get", "/v1/checkpoints/{slot}") => get(get_checkpoint::<C>),
+        ("get", "/v1/stream") => get(crate::stream::stream::<C>),
+        _ => unreachable!("ROUTES lists {method} {path} without a handler"),
+    }
+}
+
+/// The coordinator's routes, plus `GET /openapi.json` and the Swagger UI at
+/// `/docs` (see [`crate::openapi`]).
 pub fn router<C: Chain>(app: Arc<App<C>>) -> Router {
-    Router::new()
-        .route("/health", get(health::<C>))
-        .route("/metrics", get(metrics::<C>))
-        .route("/v1/attestations", post(post_attestation::<C>))
-        .route("/v1/registrations", post(post_registration::<C>))
-        .route("/v1/key-actions", post(post_key_action::<C>))
-        .route("/v1/latest", get(get_latest::<C>))
-        .route("/v1/boot", get(get_boot::<C>))
-        .route("/v1/checkpoints/{slot}", get(get_checkpoint::<C>))
-        .route("/v1/stream", get(crate::stream::stream::<C>))
+    ROUTES
+        .iter()
+        .fold(Router::new(), |r, (m, p)| r.route(p, handler::<C>(m, p)))
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
         .with_state(app)
+        .merge(crate::openapi::docs_router())
 }

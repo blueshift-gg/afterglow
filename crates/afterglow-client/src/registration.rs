@@ -18,14 +18,23 @@ const PROGRAM: [u8; 32] = afterglow::ID;
 /// A Falcon key plus the BLS authorization for it. Binary fields serialize
 /// as hex strings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct SignedRegistration {
+    /// Vote account, base58.
     #[serde(with = "pubkey_str")]
+    #[cfg_attr(feature = "openapi", schema(value_type = String, example = "7Np41oeYqPefeNQEHSv1UDhYrehxin3NStELsSKCT4K2"))]
     pub vote: Pubkey,
+    /// Falcon-512 public key, 897 bytes, hex.
     #[serde(with = "hex_vec")]
+    #[cfg_attr(feature = "openapi", schema(value_type = String, example = "<hex of the 897-byte public key>"))]
     pub falcon_pubkey: Vec<u8>,
+    /// BLS signature by the vote's authorized voter over the registration message, 96 bytes, hex.
     #[serde(with = "hex_array")]
+    #[cfg_attr(feature = "openapi", schema(value_type = String, example = "<hex of 96 bytes>"))]
     pub bls_signature: [u8; 96],
+    /// BLS hints for the program's signature check, 576 bytes, hex.
     #[serde(with = "hex_array")]
+    #[cfg_attr(feature = "openapi", schema(value_type = String, example = "<hex of 576 bytes>"))]
     pub hints: [u8; 576],
 }
 

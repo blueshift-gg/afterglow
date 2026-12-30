@@ -6,7 +6,12 @@ edition.workspace = true
 license.workspace = true
 publish = false
 
+[features]
+# Derives `utoipa::ToSchema` for `SignedRegistration` (the coordinator's OpenAPI document).
+openapi = ["dep:utoipa"]
+
 [dependencies]
+utoipa = { version = "6", optional = true }
 hex = "0.4"
 afterglow = { path = "../afterglow" }
 solana-bls = { workspace = true }

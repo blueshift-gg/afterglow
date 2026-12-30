@@ -22,7 +22,7 @@ path = "src/main.rs"
 afterglow = { path = "../crates/afterglow" }
 solana-bls = { workspace = true }
 afterglow-client = { path = "../crates/afterglow-client" }
-afterglow-core = { path = "../crates/afterglow-core" }
+afterglow-core = { path = "../crates/afterglow-core", features = ["openapi"] }
 anyhow = "1"
 axum = "0.8"
 base64 = "0.22"
@@ -47,6 +47,8 @@ getrandom = "0.3"
 futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal"] }
 toml = "1"
+utoipa = "6"
+utoipa-swagger-ui = { version = "10", features = ["axum", "vendored"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 

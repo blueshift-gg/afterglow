@@ -4,12 +4,21 @@
 //! messages, keys and signatures in lowercase hex.
 
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "openapi")]
+use utoipa::ToSchema;
 
 /// Body of `POST /v1/registrations`.
 pub use afterglow_client::registration::SignedRegistration;
 
 /// Body of `POST /v1/attestations`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "openapi", schema(examples(json!({
+    "vote": "7Np41oeYqPefeNQEHSv1UDhYrehxin3NStELsSKCT4K2",
+    "slot": 1088,
+    "message": "<hex of the 72-byte Afterglow v2 message>",
+    "signature": "<hex of the 666-byte padded Falcon-512 signature>"
+}))))]
 pub struct AttestationPost {
     /// Vote account, base58.
     pub vote: String,
@@ -23,6 +32,13 @@ pub struct AttestationPost {
 /// Response of `POST /v1/attestations`: 202 when stored, and the same body
 /// with 409 when this vote had already signed the checkpoint.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "openapi", schema(examples(json!({
+    "signed_stake": 6200000,
+    "total_stake": 10000000,
+    "boot_id": "9f1c2ab34d5e6f708192a3b4c5d6e7f8",
+    "lock_recommended": false
+}))))]
 pub struct AttestationAccepted {
     /// Stake of the verified signatures the candidate holds.
     pub signed_stake: u64,
@@ -40,12 +56,19 @@ pub struct AttestationAccepted {
 /// [`AttestationAccepted::boot_id`] carries, so a sidecar can notice a
 /// restart without waiting for its next post.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "openapi", schema(examples(json!({"boot_id": "9f1c2ab34d5e6f708192a3b4c5d6e7f8"}))))]
 pub struct BootId {
     pub boot_id: String,
 }
 
 /// Body of `POST /v1/key-actions`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "openapi", schema(examples(json!({
+    "vote": "7Np41oeYqPefeNQEHSv1UDhYrehxin3NStELsSKCT4K2",
+    "action": {"type": "set_bls_recovery", "enabled": false, "signature": "<hex Falcon signature>"}
+}))))]
 pub struct KeyActionPost {
     /// Vote account, base58.
     pub vote: String,
@@ -56,6 +79,7 @@ pub struct KeyActionPost {
 /// `request_reregister`, authorized by BLS). Serialized with a `"type"` tag
 /// in snake_case, e.g. `{"type":"rotate","new_falcon_pubkey":"..","signature":".."}`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum KeyAction {
     Rotate {
@@ -77,6 +101,12 @@ pub enum KeyAction {
 
 /// Response of `GET /v1/latest`: the onchain `Latest` account.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "openapi", schema(examples(json!({
+    "slot": 1024,
+    "quorum": "Gk3rZ7q1ZQmK6bKXqZ5n2C9yq3wV8f1m4t7u5B6dJx2H",
+    "message_hash": "3f2a9c0de1b84a77c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c"
+}))))]
 pub struct LatestResponse {
     pub slot: u64,
     /// Quorum account address, base58.
@@ -87,6 +117,7 @@ pub struct LatestResponse {
 
 /// Lifecycle of a checkpoint candidate on the coordinator.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum CheckpointState {
     /// Verified signatures hold less than 60% of the epoch's stake.
@@ -104,6 +135,17 @@ pub enum CheckpointState {
 
 /// Response of `GET /v1/checkpoints/:slot`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "openapi", schema(examples(json!({
+    "slot": 1088,
+    "message_hash": "3f2a9c0de1b84a77c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c",
+    "bank_hash": "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90",
+    "signed_stake": 6200000,
+    "locked_stake": 4100000,
+    "signers": 41,
+    "total_stake": 10000000,
+    "state": "final_offchain"
+}))))]
 pub struct CheckpointStatus {
     pub slot: u64,
     /// Hex.
@@ -123,6 +165,18 @@ pub struct CheckpointStatus {
 /// One `checkpoint` event of `GET /v1/stream`: a candidate's state or stake
 /// changed.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "openapi", schema(examples(json!({
+    "slot": 1088,
+    "message_hash": "3f2a9c0de1b84a77c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c",
+    "bank_hash": "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90",
+    "state": "finalized",
+    "signed_stake": 6200000,
+    "locked_stake": 4100000,
+    "total_stake": 10000000,
+    "signers": 41,
+    "tx": "5VERv8NMvzbJMEkV8xnrLkEaWRtSz9CosKDYjCJjBRnbJLgp8uirBgmQpjKhoR4tjF3ZpRzrFmBV6UjKdiSZkQUW"
+}))))]
 pub struct CheckpointEvent {
     pub slot: u64,
     /// Hex.
