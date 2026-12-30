@@ -1,0 +1,22 @@
+//! The Afterglow validator sidecar, shared by its two binaries:
+//! `afterglow-agave` (checkpoints from the node's JSON-RPC) and
+//! `afterglow-firedancer` (checkpoints from `afterglow-fd-tap`). Each signs
+//! every 64-slot window's finalized checkpoint with the validator's
+//! Falcon-512 key and posts it to the Afterglow coordinator.
+//!
+//! Everything that keeps a signature safe lives here, the same for both:
+//! the session baseline and cursor, the rooted check, the slot record
+//! (`<vote>.slot`), kept posts and the boot probe, health and metrics, and
+//! the key commands. A binary adds only its config and its checkpoint
+//! source, which the `agave` and `firedancer` features turn on.
+
+pub mod check;
+pub mod cli;
+pub mod commands;
+pub mod config;
+pub mod poster;
+pub mod run;
+pub mod signer;
+pub mod source;
+#[cfg(any(test, feature = "testutil"))]
+pub mod testutil;

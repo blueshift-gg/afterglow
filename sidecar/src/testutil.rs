@@ -224,3 +224,21 @@ pub mod firedancer {
         std::str::from_utf8(raw).unwrap().trim().parse().unwrap()
     }
 }
+
+/// The `getAccountInfo` value of `vote`'s `FalconKey` holding raw public key
+/// `pk` (counter 0, BLS recovery on, registered at slot 1234).
+pub fn falcon_key_account(vote: &solana_pubkey::Pubkey, pk: &[u8]) -> Value {
+    let mut data = vec![0u8; afterglow::FALCON_KEY_LEN];
+    data[..8].copy_from_slice(&afterglow::FALCON_KEY_DISC);
+    data[afterglow::FK_VOTE..afterglow::FK_VOTE + 32].copy_from_slice(&vote.to_bytes());
+    data[afterglow::FK_BLS_RECOVERY] = 1;
+    data[afterglow::FK_REGISTERED_SLOT..afterglow::FK_REGISTERED_SLOT + 8]
+        .copy_from_slice(&1234u64.to_le_bytes());
+    data[afterglow::FK_PREPARED..afterglow::FK_PREPARED + afterglow::PREPARED_LEN]
+        .copy_from_slice(&crate::signer::prepared_key(pk).unwrap());
+    json!({
+        "data": [B64.encode(&data), "base64"],
+        "owner": bs58::encode(afterglow::ID).into_string(),
+        "lamports": 1, "executable": false, "rentEpoch": 0, "space": data.len(),
+    })
+}

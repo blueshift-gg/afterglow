@@ -10,8 +10,11 @@ use axum::{extract::State, http::StatusCode, routing::get, Router};
 use tokio::sync::watch;
 use tokio::time::MissedTickBehavior;
 
+use tokio::signal::unix::{signal, SignalKind};
+
+use crate::config::{parse_hash, Client, Config};
 use crate::poster::{expired, Poster};
-use crate::signer::{HighWater, Signer};
+use crate::signer::{FalconKeypair, HighWater, Signer};
 use crate::source::CheckpointSource;
 
 /// How often the finalized tip is read.
@@ -247,9 +250,15 @@ pub async fn run_loop<S: CheckpointSource>(
         let (newest, checkpoints) = match source.finalized(cursor, baseline).await {
             Ok(r) => r,
             Err(e) => {
+                // A wait the source logged once already is not logged per poll.
+                let quiet = crate::source::is_waiting(&e);
                 if session.take().is_some() {
-                    tracing::warn!("reading finalized checkpoints: {e:#}; starting a new session");
-                } else {
+                    if !quiet {
+                        tracing::warn!(
+                            "reading finalized checkpoints: {e:#}; starting a new session"
+                        );
+                    }
+                } else if !quiet {
                     tracing::warn!("reading finalized checkpoints: {e:#}");
                 }
                 continue;
@@ -329,6 +338,89 @@ pub async fn run_loop<S: CheckpointSource>(
             poster.post(post);
         }
     }
+}
+
+/// How often `run` looks at its own FalconKey.
+const KEY_CHECK_EVERY: Duration = Duration::from_secs(60);
+
+/// `run`: sign and post checkpoints from the source `source` builds, until
+/// SIGTERM or Ctrl-C. `client` names the binary in logs and hints.
+pub async fn run<S, F>(cfg: Config, client: Client, source: F) -> Result<()>
+where
+    S: CheckpointSource,
+    F: FnOnce(Arc<Metrics>) -> Result<S>,
+{
+    let vote = cfg.vote_pubkey()?;
+    let falcon = FalconKeypair::load(&cfg.falcon_key)?;
+    let genesis = parse_hash(&cfg.genesis_hash)?;
+    if let Some(rpc) = &cfg.rpc {
+        anyhow::ensure!(
+            crate::commands::fetch_genesis_hash(rpc)
+                .await
+                .context("fetching genesis hash")?
+                == genesis,
+            "`rpc` is on another cluster than `genesis_hash`"
+        );
+    }
+    let registered = falcon.prepared()?;
+    let mut mark = HighWater::load(&cfg.falcon_key, &vote)?;
+    let signer = Signer {
+        falcon_sk: falcon.secret,
+        vote,
+        genesis,
+    };
+    let metrics = Arc::new(Metrics::default());
+    let mut source = source(metrics.clone())?;
+    serve_http(cfg.metrics_bind, metrics.clone()).await?;
+    if let Some(rpc) = cfg.rpc.clone() {
+        let metrics = metrics.clone();
+        tokio::spawn(async move {
+            loop {
+                // A stalled connection must not end the checks for good.
+                if tokio::time::timeout(
+                    KEY_CHECK_EVERY,
+                    check_key(&rpc, &vote, &registered, &metrics),
+                )
+                .await
+                .is_err()
+                {
+                    tracing::warn!("checking the FalconKey: timed out");
+                }
+                tokio::time::sleep(KEY_CHECK_EVERY).await;
+            }
+        });
+    } else {
+        tracing::warn!(
+            "no `rpc`: the FalconKey alarm (pending re-registration, key mismatch) is off"
+        );
+    }
+    let (tip_tx, tip_rx) = watch::channel(0u64);
+    let lock_command = format!(
+        "{} disable-bls-recovery --key {} --vote {vote} --coordinator {} --rpc <RPC URL>",
+        client.binary(),
+        cfg.falcon_key.display(),
+        cfg.coordinator
+    );
+    // Beside the slot record (`<vote>.slot`), so a restart can still re-post
+    // what it signed before.
+    let store = cfg.falcon_key.with_file_name(format!("{vote}.posts.json"));
+    let mut poster = Poster::new(&cfg.coordinator, tip_rx, metrics.clone())
+        .with_lock_command(lock_command)
+        .with_store(store);
+    // What was still retrying when the last run ended goes out again now,
+    // whether or not the coordinator restarted.
+    poster.redeliver_kept();
+    tracing::info!(%vote, coordinator = %cfg.coordinator, "{} running", client.binary());
+
+    // SIGTERM is what `systemctl stop` sends.
+    let mut term = signal(SignalKind::terminate()).context("SIGTERM handler")?;
+    let result = tokio::select! {
+        r = run_loop(&mut source, &signer, &mut mark, &mut poster, &tip_tx, &metrics) => r,
+        _ = tokio::signal::ctrl_c() => Ok(()),
+        _ = term.recv() => Ok(()),
+    };
+    tracing::info!("shutting down");
+    result
 }
 
 /// Reads `vote`'s FalconKey and raises the alarm while a re-registration is
@@ -534,7 +626,20 @@ mod tests {
             let spare = HighWater::load(&spare, &Pubkey::new_unique()).unwrap();
             drop(std::mem::replace(&mut self.mark, spare));
             let key = self.dir.path().join(key);
-            self.mark = HighWater::load(&key, &self.signer.vote).unwrap();
+            // Seen once in ~4 full-workspace runs on macOS: the released
+            // lock still briefly held ("in use"). Retry for up to 5 s; a
+            // lock that stays held still fails.
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            self.mark = loop {
+                match HighWater::load(&key, &self.signer.vote) {
+                    Ok(m) => break m,
+                    Err(e) if std::time::Instant::now() < deadline => {
+                        assert!(format!("{e:#}").contains("in use"), "{e:#}");
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    Err(e) => panic!("{e:#}"),
+                }
+            };
         }
 
         fn signed(&self) -> u64 {
@@ -1047,6 +1152,70 @@ mod tests {
             })
             .await;
             assert_eq!(r.signed(), 0);
+        }
+
+        /// Log lines, captured.
+        #[derive(Clone, Default)]
+        struct Captured(Arc<Mutex<Vec<u8>>>);
+
+        thread_local! {
+            static CAPTURE: std::cell::RefCell<Option<Captured>> = const { std::cell::RefCell::new(None) };
+        }
+
+        /// Writes to this thread's capture, if any.
+        struct ThreadWriter;
+        impl std::io::Write for ThreadWriter {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                CAPTURE.with(|c| {
+                    if let Some(c) = c.borrow().as_ref() {
+                        c.0.lock().unwrap().extend_from_slice(b);
+                    }
+                });
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        /// Captures what this thread logs from now on. One global subscriber
+        /// for the whole test binary: a thread-scoped one can miss events
+        /// whose callsite interest another test thread cached first.
+        fn capture() -> Captured {
+            static INIT: std::sync::Once = std::sync::Once::new();
+            INIT.call_once(|| {
+                let _ = tracing::subscriber::set_global_default(
+                    tracing_subscriber::fmt()
+                        .with_ansi(false)
+                        .with_writer(|| ThreadWriter)
+                        .finish(),
+                );
+            });
+            let c = Captured::default();
+            CAPTURE.with(|t| *t.borrow_mut() = Some(c.clone()));
+            c
+        }
+
+        /// While the loop waits out a tap's restart backoff it polls many
+        /// times; the wait is logged once, not on every poll.
+        #[tokio::test]
+        async fn tap_backoff_logged_once_per_wait() {
+            let logs = capture();
+            let mut r = rig().await;
+            let m = r.metrics.clone();
+            let taps = Taps::default();
+            let wait = Duration::from_millis(800);
+            let mut fd = taps.source(m.clone()).with_backoff(wait, wait);
+            r.drive_source(&mut fd, async {
+                wait_until("tap", || async { taps.count() == 1 }).await;
+                taps.end("tap exited (exit status: 1)");
+                wait_until("new tap", || async { taps.count() == 2 }).await;
+            })
+            .await;
+            let text = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+            let n = |s: &str| text.lines().filter(|l| l.contains(s)).count();
+            assert_eq!(n("restarting the tap after a delay"), 1, "{text}");
+            assert_eq!(n("restarting the tap in"), 0, "{text}");
         }
 
         #[tokio::test]

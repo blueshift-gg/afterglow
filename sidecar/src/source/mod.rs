@@ -15,9 +15,36 @@ use std::future::Future;
 use afterglow_core::Attestation;
 use anyhow::Result;
 
+#[cfg(feature = "agave")]
 pub mod agave;
+#[cfg(feature = "firedancer")]
 pub mod firedancer;
+#[cfg(feature = "firedancer")]
 pub mod tap;
+
+/// Where `afterglow-firedancer` runs the tap from. Not configurable: the
+/// sidecar signs what the tap reports, so the tap is wherever the installer
+/// put it, root-owned (`scripts/install.sh`).
+pub const FD_TAP_PATH: &str = "/usr/local/libexec/afterglow/afterglow-fd-tap";
+
+/// An error a source has already logged, once, for a wait it is in (the
+/// tap's restart backoff): the loop ends the session as for any error but
+/// does not log it again on every poll.
+#[derive(Debug)]
+pub struct Waiting(pub String);
+
+impl std::fmt::Display for Waiting {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Waiting {}
+
+/// True if `e` is a [`Waiting`]: logged by the source already.
+pub fn is_waiting(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<Waiting>().is_some()
+}
 
 /// A window's checkpoint, and the slot of the block that closed the window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

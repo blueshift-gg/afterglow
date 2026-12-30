@@ -1,0 +1,25 @@
+[package]
+name = "afterglow-firedancer"
+description = "Afterglow sidecar for a Firedancer validator: signs its rooted checkpoints, read by afterglow-fd-tap from the validator's shared memory, with Falcon-512, and posts them to the Afterglow coordinator."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "afterglow-firedancer"
+path = "src/main.rs"
+
+[dependencies]
+afterglow-sidecar = { path = "../sidecar", default-features = false, features = ["firedancer"] }
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+toml = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[dev-dependencies]
+afterglow-sidecar = { path = "../sidecar", default-features = false, features = ["firedancer", "testutil"] }
+tempfile = "3"

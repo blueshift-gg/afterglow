@@ -1,0 +1,149 @@
+//! `afterglow-agave`: the Afterglow sidecar for an Agave validator. Signs
+//! each 64-slot window's finalized checkpoint, read from the node's own
+//! JSON-RPC, with the validator's Falcon-512 key and posts it to the
+//! Afterglow coordinator. Also `check`, `status` and the key commands.
+
+mod config;
+
+use std::path::PathBuf;
+
+use afterglow_sidecar::check;
+use afterglow_sidecar::cli::KeyCommand;
+use afterglow_sidecar::config::{parse_hash, Client};
+use afterglow_sidecar::source::agave::Agave;
+use anyhow::{Context, Result};
+use clap::{Parser, Subcommand};
+
+const DEFAULT_CONFIG: &str = "/etc/afterglow/agave.toml";
+
+#[derive(Parser)]
+#[command(name = "afterglow-agave", version, about)]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Option<Cmd>,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Sign and post checkpoints (default).
+    Run {
+        #[arg(long, default_value = DEFAULT_CONFIG)]
+        config: PathBuf,
+    },
+    /// Check everything `run` needs, signing nothing: config, key files,
+    /// slot-record directory, lock, RPC and genesis hash, coordinator,
+    /// registration. Exits non-zero if any check fails.
+    Check {
+        #[arg(long, default_value = DEFAULT_CONFIG)]
+        config: PathBuf,
+    },
+    /// Print the vote's onchain Falcon key state against the configured key.
+    Status {
+        #[arg(long, default_value = DEFAULT_CONFIG)]
+        config: PathBuf,
+    },
+    #[command(flatten)]
+    Key(KeyCommand),
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
+        )
+        .init();
+    let cmd = Cli::parse().cmd.unwrap_or(Cmd::Run {
+        config: DEFAULT_CONFIG.into(),
+    });
+    match cmd {
+        Cmd::Run { config } => {
+            let cfg = config::load(&config)?;
+            let rpc = cfg.rpc.clone().context("`rpc` is required")?;
+            afterglow_sidecar::run::run(cfg, Client::Agave, |_| Ok(Agave { rpc })).await
+        }
+        Cmd::Check { config } => {
+            let cfg = config::load(&config)?;
+            println!("ok       config: {}", config.display());
+            let rpc = cfg.rpc.clone().context("`rpc` is required")?;
+            let genesis = parse_hash(&cfg.genesis_hash)?;
+            let report = check::check(
+                &cfg,
+                Client::Agave.binary(),
+                ("rpc", check::agave_source(&rpc, genesis)),
+            )
+            .await;
+            print!("{report}");
+            let failed = report.failed();
+            anyhow::ensure!(failed.is_empty(), "check failed: {}", failed.join(", "));
+            Ok(())
+        }
+        Cmd::Status { config } => {
+            print!(
+                "{}",
+                afterglow_sidecar::commands::status(&config::load(&config)?).await?
+            );
+            Ok(())
+        }
+        Cmd::Key(k) => k.execute().await,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_config_path() {
+        assert_eq!(DEFAULT_CONFIG, Client::Agave.default_config());
+        let c = Cli::try_parse_from(["afterglow-agave", "check"]).unwrap();
+        assert!(
+            matches!(c.cmd, Some(Cmd::Check { config }) if config.as_os_str() == DEFAULT_CONFIG)
+        );
+    }
+
+    #[test]
+    fn register_coordinator_is_optional_with_out() {
+        let base = [
+            "afterglow-agave",
+            "register",
+            "--voter",
+            "v.json",
+            "--vote",
+            "Vote111111111111111111111111111111111111111",
+            "--falcon",
+            "f.key",
+        ];
+        let with = |extra: &[&str]| Cli::try_parse_from(base.iter().chain(extra.iter()));
+        assert!(with(&["--out", "r.json"]).is_ok());
+        assert!(with(&["--coordinator", "http://s"]).is_ok());
+        assert!(with(&["--server", "http://s"]).is_ok(), "deprecated alias");
+        assert!(with(&[]).is_err());
+    }
+
+    #[test]
+    fn status_and_key_alias_parse() {
+        let c = Cli::try_parse_from(["afterglow-agave", "status", "--config", "s.toml"]).unwrap();
+        assert!(matches!(c.cmd, Some(Cmd::Status { .. })));
+        // The lock hint's `--key` names the Falcon key file.
+        let c = Cli::try_parse_from([
+            "afterglow-agave",
+            "disable-bls-recovery",
+            "--key",
+            "f.key",
+            "--vote",
+            "Vote111111111111111111111111111111111111111",
+            "--coordinator",
+            "http://c",
+            "--rpc",
+            "http://r",
+        ])
+        .unwrap();
+        match c.cmd {
+            Some(Cmd::Key(KeyCommand::DisableBlsRecovery { key })) => {
+                assert_eq!(key.falcon, PathBuf::from("f.key"))
+            }
+            _ => panic!("parsed another command"),
+        }
+    }
+}

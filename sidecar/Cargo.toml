@@ -1,14 +1,22 @@
 [package]
 name = "afterglow-sidecar"
-description = "Afterglow validator sidecar: signs one finalized checkpoint per 64-slot window with Falcon-512 and posts it to the Afterglow coordinator."
+description = "Afterglow validator sidecar library: the signing loop, slot record, poster, health and key commands shared by afterglow-agave and afterglow-firedancer."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish = false
 
-[[bin]]
-name = "afterglow-sidecar"
-path = "src/main.rs"
+[lib]
+path = "src/lib.rs"
+
+# Each binary turns on its own checkpoint source; the library's own tests
+# build both.
+[features]
+default = ["agave", "firedancer"]
+agave = ["dep:solana-slot-hashes", "dep:wincode"]
+firedancer = []
+# Mock coordinator and RPC servers, for the binaries' tests.
+testutil = ["dep:solana-slot-hashes", "dep:wincode"]
 
 [dependencies]
 afterglow = { path = "../crates/afterglow" }
@@ -30,14 +38,14 @@ sha2 = "0.10"
 solana-falcon512 = "0.2.1"
 solana-keypair = "4"
 solana-pubkey = "4.1"
-solana-slot-hashes = { version = "4", features = ["wincode"] }
+solana-slot-hashes = { version = "4", features = ["wincode"], optional = true }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal", "fs", "process", "io-util"] }
 toml = "1"
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-wincode = "0.6"
+wincode = { version = "0.6", optional = true }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }
 solana-bls-signatures = "4.1.0"
 tempfile = "3"
+tracing-subscriber = "0.3"

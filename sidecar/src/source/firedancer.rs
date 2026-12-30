@@ -33,7 +33,7 @@ use tokio::process::Child;
 use tokio::sync::mpsc;
 
 use super::tap::{read_record, Hash, Record, FORMAT_VERSION};
-use super::{Checkpoint, CheckpointSource};
+use super::{Checkpoint, CheckpointSource, Waiting};
 use crate::run::Metrics;
 
 /// Blocks and links older than this many slots below the newest root are
@@ -290,46 +290,96 @@ impl Chain {
 }
 
 /// Checks that `afterglow-fd-tap` can be trusted before the sidecar runs it.
-/// The sidecar typically runs as root and signs whatever the tap reports, so
-/// anyone who can replace the binary can make it sign. After resolving
-/// symlinks, the file must be a regular file owned by root or by this
-/// process's user and not writable by group or others, and so must every
-/// directory from it up to `/` (a directory that others can write lets them
-/// swap the file). A root-owned sticky directory such as `/tmp` is allowed:
-/// there nobody can rename or replace an entry they do not own. Returns the
-/// resolved path, which is what gets run.
+/// The sidecar signs whatever the tap reports, so anyone who can replace the
+/// binary can make it sign. After resolving symlinks, the file must be a
+/// regular file owned by root and not writable by group or others, and so
+/// must every directory from it up to `/` (a directory that others can write
+/// lets them swap the file). A root-owned sticky directory such as `/tmp` is
+/// allowed: there nobody can rename or replace an entry they do not own.
+/// Only root: `afterglow-firedancer` runs as the validator's user, so a tap
+/// that user owns is one the validator's user (or whoever takes it over)
+/// could replace. Returns the resolved path, which is what gets run.
 pub fn trusted_tap(path: &Path) -> Result<PathBuf> {
-    trusted_tap_as(path, unsafe { libc::geteuid() })
+    trusted_tap_as(path, 0)
 }
 
+/// [`trusted_tap`], also trusting files owned by `uid` (the tests' seam:
+/// they cannot chown to root).
 fn trusted_tap_as(path: &Path, uid: u32) -> Result<PathBuf> {
+    trusted_file(
+        path,
+        "fd_tap_path",
+        "run the tap",
+        uid,
+        &format!(
+            "install it root-owned and read-only: `scripts/install.sh firedancer`, or \
+         `install -o root -g root -m 0755 afterglow-fd-tap {}`",
+            super::FD_TAP_PATH
+        ),
+    )
+}
+
+/// Checks the validator's Firedancer config before the tap is pointed at
+/// it: it names the workspace and `genesis.bin` the tap reads, so whoever
+/// can write it could point the tap at a forged workspace and get its
+/// records signed. The same rules as for the tap, except that the file may
+/// also be owned by this process's user (the validator's). Returns the
+/// resolved path, which is what the tap gets.
+pub fn trusted_fd_config(path: &Path) -> Result<PathBuf> {
+    trusted_fd_config_as(path, unsafe { libc::geteuid() })
+}
+
+fn trusted_fd_config_as(path: &Path, uid: u32) -> Result<PathBuf> {
+    trusted_file(
+        path,
+        "fd_config_path",
+        "use the Firedancer config",
+        uid,
+        "make it and every directory above it owned by root (or the validator's user) and \
+         writable by the owner only, e.g. `chmod go-w`",
+    )
+}
+
+/// The metadata of `p`, or an error that names it.
+fn metadata(p: &Path) -> Result<std::fs::Metadata> {
+    std::fs::metadata(p).with_context(|| format!("reading {}", p.display()))
+}
+
+/// `path` resolved, if it and every directory up to `/` are owned by root or
+/// `uid` and writable by their owner only (a root-owned sticky directory
+/// excepted).
+fn trusted_file(path: &Path, key: &str, act: &str, uid: u32, fix: &str) -> Result<PathBuf> {
     use std::os::unix::fs::MetadataExt;
     let real = path
         .canonicalize()
-        .with_context(|| format!("fd_tap_path {}", path.display()))?;
+        .with_context(|| format!("{key} {}", path.display()))?;
     let refuse = |what: &Path, why: String| {
         anyhow!(
-            "refusing to run the tap {}: {} {why}; install it root-owned and read-only, e.g. \
-             `install -o root -g root -m 0755 afterglow-fd-tap /usr/local/bin/`",
+            "refusing to {act} {} ({key}): {} {why}; {fix}",
             real.display(),
             what.display()
         )
     };
-    let meta = std::fs::metadata(&real).with_context(|| format!("reading {}", real.display()))?;
+    let meta = metadata(&real)?;
     if !meta.is_file() {
         return Err(refuse(&real, "is not a regular file".into()));
     }
+    let owners = if uid == 0 {
+        "root".to_string()
+    } else {
+        format!("root or {uid}")
+    };
     let mut at = Some(real.as_path());
     while let Some(p) = at {
         let m = if p == real {
             meta.clone()
         } else {
-            std::fs::metadata(p)?
+            metadata(p)?
         };
         if m.uid() != 0 && m.uid() != uid {
             return Err(refuse(
                 p,
-                format!("is owned by uid {}, not root or {uid}", m.uid()),
+                format!("is owned by uid {}, not {owners}", m.uid()),
             ));
         }
         let sticky_root_dir = m.is_dir() && m.uid() == 0 && m.mode() & 0o1000 != 0;
@@ -449,13 +499,7 @@ impl Firedancer {
             }
         }
         self.chain = Chain::default();
-        self.next_spawn = Some(tokio::time::Instant::now() + self.delay);
-        tracing::warn!(
-            delay_s = self.delay.as_secs_f32(),
-            "restarting the tap after a delay"
-        );
-        self.delay = (self.delay * 2).min(self.backoff.1);
-        self.metrics.source_down.store(1, Relaxed);
+        self.back_off();
         self.metrics.fd_session_resets.fetch_add(1, Relaxed);
         if f.0 == Reset::BankHashMismatch {
             self.metrics.fd_bank_hash_mismatches.fetch_add(1, Relaxed);
@@ -464,21 +508,67 @@ impl Firedancer {
         e.context(format!("tap session ended ({:?})", f.0))
     }
 
+    /// No tap before the current delay has passed; the next delay doubles,
+    /// up to the cap. The wait is logged here, once: the polls it turns away
+    /// are [`Waiting`] errors, which the loop does not log.
+    fn back_off(&mut self) {
+        self.next_spawn = Some(tokio::time::Instant::now() + self.delay);
+        tracing::warn!(
+            delay_s = self.delay.as_secs_f32(),
+            "restarting the tap after a delay"
+        );
+        self.delay = (self.delay * 2).min(self.backoff.1);
+        self.metrics.source_down.store(1, Relaxed);
+    }
+
+    /// `check`: starts a tap and waits up to `timeout` for its hello, then
+    /// stops it (killed and reaped). The tap's Firedancer version and the
+    /// genesis hash it read.
+    pub async fn hello(&mut self, timeout: Duration) -> Result<(String, Option<Hash>)> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        let r = loop {
+            if let Err(e) = self.drain().await {
+                break Err(e);
+            }
+            if self.chain.hello {
+                break Ok((self.chain.fd_version.clone(), self.chain.genesis));
+            }
+            if tokio::time::Instant::now() >= deadline {
+                break Err(anyhow!("no hello from the tap within {timeout:?}"));
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        self.stream = None;
+        if let Some(mut child) = self.child.take() {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+        }
+        r
+    }
+
     /// Apply every record the tap has delivered so far.
     async fn drain(&mut self) -> Result<()> {
         if self.stream.is_none() {
             if let Some(at) = self.next_spawn {
                 let now = tokio::time::Instant::now();
                 if now < at {
-                    bail!(
+                    return Err(Waiting(format!(
                         "restarting the tap in {:.1} s (backoff after a failure)",
                         (at - now).as_secs_f32()
-                    );
+                    ))
+                    .into());
                 }
             }
             self.next_spawn = None;
+            // A tap that cannot be started waits like one that failed.
+            let (stream, child) = match (self.spawn)() {
+                Ok(started) => started,
+                Err(e) => {
+                    self.back_off();
+                    return Err(e.context("starting the tap"));
+                }
+            };
             self.metrics.fd_tap_starts.fetch_add(1, Relaxed);
-            let (stream, child) = (self.spawn)()?;
             self.stream = Some(stream);
             self.child = child;
         }
@@ -967,6 +1057,116 @@ pub mod tests {
         let e = trusted_tap_as(&tap, other).unwrap_err();
         assert!(format!("{e:#}").contains("owned by uid"), "{e:#}");
         assert!(format!("{e:#}").contains("not root or"), "{e:#}");
+    }
+
+    /// The Firedancer service runs as the validator's user, so a tap that
+    /// user owns is one the validator's user could replace: only root may
+    /// own it.
+    #[test]
+    fn fd_tap_rejects_service_user_owned() {
+        if me() == 0 {
+            return; // as root, the file is root-owned
+        }
+        let (_dir, tap) = tap_file(0o755);
+        let e = format!("{:#}", trusted_tap(&tap).unwrap_err());
+        assert!(
+            e.contains(&format!("is owned by uid {}, not root", me())),
+            "{e}"
+        );
+        assert!(!e.contains("not root or"), "{e}");
+        // Root-owned system binaries are what it takes.
+        assert!(trusted_tap(Path::new("/bin/sh")).is_ok());
+    }
+
+    fn fd_config_file(mode: u32) -> (tempfile::TempDir, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("config.toml");
+        std::fs::write(&cfg, "name = \"fd1\"\n").unwrap();
+        std::fs::set_permissions(&cfg, std::fs::Permissions::from_mode(mode)).unwrap();
+        (dir, cfg)
+    }
+
+    /// The validator's config chooses the workspace and genesis the tap
+    /// reads: one that others can write could point the tap at a forged
+    /// workspace and get its records signed.
+    #[test]
+    fn fd_config_rejects_world_writable() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_dir, cfg) = fd_config_file(0o644);
+        assert_eq!(
+            trusted_fd_config_as(&cfg, me()).unwrap(),
+            cfg.canonicalize().unwrap()
+        );
+        for mode in [0o646, 0o664, 0o666] {
+            let (_dir, cfg) = fd_config_file(mode);
+            let e = format!("{:#}", trusted_fd_config_as(&cfg, me()).unwrap_err());
+            assert!(e.contains("writable by group or others"), "{mode:o}: {e}");
+            assert!(e.contains("fd_config_path"), "{mode:o}: {e}");
+        }
+        // A writable directory on the way: anyone could swap the file.
+        let (dir, cfg) = fd_config_file(0o644);
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
+        let e = format!("{:#}", trusted_fd_config_as(&cfg, me()).unwrap_err());
+        assert!(
+            e.contains(&dir.path().canonicalize().unwrap().display().to_string()),
+            "{e}"
+        );
+        assert!(e.contains("writable by group or others"), "{e}");
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(trusted_fd_config_as(&dir.path().join("nope"), me()).is_err());
+    }
+
+    /// Same seam as `fd_tap_rejects_foreign_owner`: trusting another uid
+    /// makes the test's own files foreign-owned.
+    #[test]
+    fn fd_config_rejects_foreign_owner() {
+        let (_dir, cfg) = fd_config_file(0o644);
+        let other = me().wrapping_add(4242);
+        let e = format!("{:#}", trusted_fd_config_as(&cfg, other).unwrap_err());
+        assert!(e.contains("owned by uid"), "{e}");
+        assert!(e.contains(&format!("not root or {other}")), "{e}");
+    }
+
+    /// A directory on the way that cannot be read is named in the error.
+    #[test]
+    fn trust_check_metadata_errors_name_the_path() {
+        let missing = Path::new("/afterglow-no-such-dir/sub");
+        let e = format!("{:#}", metadata(missing).unwrap_err());
+        assert!(e.contains("/afterglow-no-such-dir/sub"), "{e}");
+    }
+
+    /// A tap that cannot even be started waits 3 s, then 6, ... 60, like
+    /// any other tap failure, and a failed start is not counted as a start.
+    #[tokio::test(start_paused = true)]
+    async fn tap_spawn_failure_backs_off() {
+        use std::sync::atomic::AtomicUsize;
+        let tries = Arc::new(AtomicUsize::new(0));
+        let t = tries.clone();
+        let m = Arc::new(Metrics::default());
+        let mut fd = Firedancer::new(
+            Box::new(move || {
+                t.fetch_add(1, Relaxed);
+                Err(anyhow!("No such file or directory (os error 2)"))
+            }),
+            m.clone(),
+        );
+        let e = fd.finalized(None, 0).await.unwrap_err();
+        assert!(format!("{e:#}").contains("No such file"), "{e:#}");
+        assert_eq!(tries.load(Relaxed), 1);
+        let mut n = 1;
+        for delay in [3u64, 6, 12, 24, 48, 60, 60] {
+            tokio::time::advance(Duration::from_millis(delay * 1000 - 100)).await;
+            let e = fd.finalized(None, 0).await.unwrap_err();
+            assert!(e.to_string().contains("restarting the tap in"), "{e:#}");
+            assert_eq!(tries.load(Relaxed), n, "retried before {delay} s");
+            assert_eq!(m.source_down.load(Relaxed), 1, "health stays red");
+            tokio::time::advance(Duration::from_millis(100)).await;
+            assert!(fd.finalized(None, 0).await.is_err());
+            n += 1;
+            assert_eq!(tries.load(Relaxed), n, "not retried after {delay} s");
+        }
+        assert_eq!(m.fd_tap_starts.load(Relaxed), 0, "no tap ever started");
     }
 
     #[test]

@@ -17,6 +17,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "afterglow-agave"
+version = "0.1.0"
+dependencies = [
+ "afterglow-sidecar",
+ "anyhow",
+ "clap",
+ "serde",
+ "tempfile",
+ "tokio",
+ "toml",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "afterglow-api"
 version = "0.1.0"
 dependencies = [
@@ -130,6 +145,21 @@ dependencies = [
  "serde",
  "serde_json",
  "utoipa",
+]
+
+[[package]]
+name = "afterglow-firedancer"
+version = "0.1.0"
+dependencies = [
+ "afterglow-sidecar",
+ "anyhow",
+ "clap",
+ "serde",
+ "tempfile",
+ "tokio",
+ "toml",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

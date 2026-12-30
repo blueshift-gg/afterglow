@@ -121,7 +121,7 @@ pub async fn status(cfg: &crate::config::Config) -> Result<String> {
         crate::poster::load_posts(&cfg.falcon_key.with_file_name(format!("{vote}.posts.json")));
     let finalized = last_finalized_signed(&cfg.coordinator, posts).await;
     let hash = |k: &[u8]| hex::encode(Sha256::digest(k));
-    // Without `rpc` (allowed with client = "firedancer") the onchain part
+    // Without `rpc` (allowed for afterglow-firedancer) the onchain part
     // cannot be read; the rest still can.
     let (registered, bls, pending, onchain) = match cfg.rpc.as_deref() {
         None => {
@@ -754,19 +754,7 @@ mod tests {
         let other_pk = FalconKeypair::load(&other).unwrap().public;
         let hash = |pk: &[u8]| hex::encode(sha2::Sha256::digest(prepared_key(pk).unwrap()));
         let vote = Pubkey::new_unique();
-        let config = |rpc: &str, key: &Path| {
-            let path = dir.path().join("sidecar.toml");
-            std::fs::write(
-                &path,
-                format!(
-                    "coordinator = \"http://c\"\nvote = \"{vote}\"\nfalcon_key = \"{}\"\n\
-                     genesis_hash = \"11111111111111111111111111111111\"\nrpc = \"{rpc}\"\n",
-                    key.display()
-                ),
-            )
-            .unwrap();
-            crate::config::Config::load(&path).unwrap()
-        };
+        let config = |rpc: &str, key: &Path| crate::config::test_config(key, &vote, Some(rpc));
 
         let (rpc, _, _) = rt.block_on(fake_cluster(vote, &cur_pk, 7, None));
         let out = rt.block_on(status(&config(&rpc, &cur))).unwrap();
@@ -811,18 +799,8 @@ mod tests {
         let pk = FalconKeypair::load(&key).unwrap().public;
         let hash = hex::encode(sha2::Sha256::digest(prepared_key(&pk).unwrap()));
         let vote = Pubkey::new_unique();
-        let path = dir.path().join("sidecar.toml");
-        std::fs::write(
-            &path,
-            format!(
-                "coordinator = \"http://127.0.0.1:9\"\nvote = \"{vote}\"\nfalcon_key = \"{}\"\n\
-                 genesis_hash = \"11111111111111111111111111111111\"\nclient = \"firedancer\"\n\
-                 fd_tap_path = \"/t\"\nfd_config_path = \"/c\"\n",
-                key.display()
-            ),
-        )
-        .unwrap();
-        let cfg = crate::config::Config::load(&path).unwrap();
+        let mut cfg = crate::config::test_config(&key, &vote, None);
+        cfg.coordinator = "http://127.0.0.1:9".into();
         let out = status(&cfg).await.unwrap();
         for line in [
             format!("vote: {vote}"),
@@ -920,19 +898,9 @@ mod tests {
         .unwrap();
         let (rpc, _, _) = fake_cluster(vote, &pk, 1, None).await;
         let url = coordinator(true).await;
-        let path = dir.path().join("sidecar.toml");
-        std::fs::write(
-            &path,
-            format!(
-                "coordinator = \"{url}\"\nvote = \"{vote}\"\nfalcon_key = \"{}\"\n\
-                 genesis_hash = \"11111111111111111111111111111111\"\nrpc = \"{rpc}\"\n",
-                key.display()
-            ),
-        )
-        .unwrap();
-        let out = status(&crate::config::Config::load(&path).unwrap())
-            .await
-            .unwrap();
+        let mut cfg = crate::config::test_config(&key, &vote, Some(&rpc));
+        cfg.coordinator = url;
+        let out = status(&cfg).await.unwrap();
         assert!(
             out.lines()
                 .any(|l| l == "last signed checkpoint finalized: 191"),
