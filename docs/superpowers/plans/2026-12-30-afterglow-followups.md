@@ -179,3 +179,63 @@ The user agreed (2026-12-30) that the repo needs CI, since it has no `.github/wo
 - [ ] **Step 1:** Write `ci.yml`.
 - [ ] **Step 2:** Run `actionlint` until clean, then run each job's commands locally and on bella where practical. Record the results.
 - [ ] **Step 3:** Commit: `git commit -am "CI: build, test, lint, IDL, tap compile, shellcheck"`
+
+### Task 6: Production readiness docs and monitoring (after Task 4)
+
+The user asked for all production gaps to be closed (2026-12-30). This task covers the ones that are documents, config files, or measurements. Deploying is Plan 4, which asks at every live step.
+
+**Files (create):**
+- `docs/ops/runbooks.md`, written for operators, per client:
+  - first install (pointing at `install.sh`);
+  - backing up the Falcon key with `<vote>.slot` and `<vote>.posts.json`, and why the slot file must travel with the key;
+  - moving to a new host without double-signing;
+  - key rotation;
+  - locking (`disable-bls-recovery`) and what it changes: post-quantum-final reporting only, while finalization already counts unlocked keys;
+  - lost key with BLS recovery on (the reregister flow, with epochs);
+  - lost key after locking (no recovery; what that means);
+  - each `/health` red reason, with its meaning and fix;
+  - Firedancer upgrade (rerun the installer; what a commit mismatch looks like);
+  - coordinator unreachable.
+
+  Also, for us:
+  - coordinator payer top-up;
+  - coordinator restart/deploy;
+  - epoch-stakes stalls;
+  - a checkpoint stuck in `final_offchain`;
+  - an emergency stop (what to do if a client bug is suspected).
+- `docs/ops/cost-model.md`, the SOL per day to run the coordinator on mainnet. Sources:
+  - CU and size per verify batch: measure with Mollusk (5 signatures per transaction) and use the live numbers from the README.
+  - Transactions per checkpoint as a function of the signer count needed for 60%, using a realistic mainnet stake distribution: fetch `getVoteAccounts` from public mainnet RPC (read-only) and compute the minimum signer count reaching 60%, plus the count if every staked validator signs.
+  - Windows per day (64 slots at about 400 ms).
+  - Base fee plus a priority fee range, and rent locked or reclaimed per quorum.
+
+  Give a table for low, expected and all-sign cases, plus the payer balance to keep and the alert threshold to set. Show the arithmetic.
+- `docs/ops/upgrade-authority.md`: a proposal, not a decision. It covers the options for the program's upgrade authority:
+  - a Squads multisig (threshold and members are the user's to fill);
+  - a timelock;
+  - freezing after a soak period.
+
+  For each, what it protects and what it costs, a recommendation, and the exact CLI steps to transfer authority. Run nothing.
+- `monitoring/prometheus/afterglow-rules.yml`: alert rules for the coordinator, the sidecar (operator-facing examples), the API and epoch-stakes-service. Use the real metric names from the code: grep `metrics.rs` in each crate. Cover:
+  - no finalized checkpoint for N minutes;
+  - payer balance below threshold;
+  - `/health` down;
+  - `finalize_giveups` rising;
+  - stream down;
+  - the sidecar's `posts_rejected` rising, `source_down`, and `rooted_check_waits` rising.
+
+  Check it with `promtool check rules` if available (install into the scratchpad).
+- `monitoring/grafana/afterglow-coordinator.json` and `afterglow-sidecar.json`: dashboards on those metrics.
+- `docs/audit/README.md`, the package an external auditor needs:
+  - scope: the program, the sidecar's signing path, the Firedancer tap, the coordinator's finalizer, and solana-bls 0.0.0 usage;
+  - commit hashes;
+  - the threat model from spec Part 2, with each threat mapped to the code that enforces it;
+  - invariants with file:line;
+  - known limits (phase 2 not built, upgrade authority, Firedancer/Agave divergence);
+  - build and test instructions;
+  - previous internal reviews and what they found (from the ledgers).
+- Modify `README.md`: link these docs.
+
+- [ ] **Step 1:** Write each file from the code, not from memory. Every metric name, command and file:line must exist at HEAD.
+- [ ] **Step 2:** Run `promtool check rules` and validate the dashboard JSON (`jq`). Spot-check the cost model's numbers with one re-measurement.
+- [ ] **Step 3:** Commit: `git commit -am "ops: runbooks, cost model, upgrade authority proposal, monitoring, audit package"`
