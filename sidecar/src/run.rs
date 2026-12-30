@@ -13,10 +13,14 @@ use tokio::time::MissedTickBehavior;
 use crate::commands::fetch_genesis_hash;
 use crate::poster::{expired, Poster};
 use crate::signer::{HighWater, Signer};
-use crate::source::finalized;
+use crate::source::{finalized, rooted};
 
 /// How often the finalized tip is read.
-const POLL_EVERY: Duration = Duration::from_secs(3);
+const POLL_EVERY: Duration = if cfg!(test) {
+    Duration::from_millis(50)
+} else {
+    Duration::from_secs(3)
+};
 /// `/health` reports unhealthy if no root arrived for this long.
 pub const HEALTH_MAX_ROOT_AGE: Duration = Duration::from_secs(30);
 
@@ -114,12 +118,31 @@ fn now_ms() -> u64 {
         .map_or(0, |d| d.as_millis() as u64)
 }
 
+/// One stretch of unbroken polling. Nothing at or below `baseline` is signed.
+#[derive(Clone, Copy, Debug)]
+struct Session {
+    /// The newest finalized slot of the session's first successful poll.
+    baseline: u64,
+    /// The newest finalized slot whose closed windows are all handled.
+    cursor: u64,
+}
+
 /// Poll the node's finalized tip forever: sign the checkpoint of each window
-/// that closes, once, and hand it to the poster. It resumes from `mark`, so
-/// windows that closed while the sidecar was down are signed too. `mark` is
-/// advanced first; failing to write it ends the loop, and so does a node that
-/// is no longer on the signer's cluster. `tip` is the poster's expiry clock. An
-/// RPC failure is retried, and `/health` goes stale while the tip stands still.
+/// that closes, once, and hand it to the poster.
+///
+/// It signs only what it watched the node replay and root (spec 2.4, 6.1). A
+/// session's first successful poll sets its baseline and signs nothing; any
+/// failed poll ends the session, and the next one starts over. So windows
+/// that closed while the sidecar was down, or before a snapshot-booted node
+/// replayed past them, are never signed: their `SlotHashes` entries may come
+/// from the snapshot's producer. Then each batch of checkpoints is signed
+/// only once `getBlocks` lists every checkpoint block and closing block as
+/// rooted; until then nothing is signed and the cursor stays put.
+///
+/// `mark` is the double-sign guard across restarts and forks: it is advanced
+/// before each signature, and failing to write it ends the loop, as does a
+/// node that is no longer on the signer's cluster. `tip` is the poster's
+/// expiry clock, and `/health` goes stale while the tip stands still.
 pub async fn run_loop(
     rpc: &str,
     signer: &Signer,
@@ -130,44 +153,89 @@ pub async fn run_loop(
 ) -> Result<()> {
     let mut poll = tokio::time::interval(POLL_EVERY);
     poll.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    let mut cursor = mark.slot();
+    let mut session: Option<Session> = None;
+    tracing::info!(mark = ?mark.slot(), "newest slot signed before");
     loop {
         poll.tick().await;
-        let (newest, checkpoints) = match finalized(rpc, cursor).await {
+        let (cursor, baseline) = match session {
+            Some(s) => (Some(s.cursor), s.baseline),
+            // The first poll of a session signs nothing.
+            None => (None, u64::MAX),
+        };
+        let (newest, checkpoints) = match finalized(rpc, cursor, baseline).await {
             Ok(r) => r,
             Err(e) => {
-                tracing::warn!("reading finalized SlotHashes: {e:#}");
+                if session.take().is_some() {
+                    tracing::warn!("reading finalized SlotHashes: {e:#}; starting a new session");
+                } else {
+                    tracing::warn!("reading finalized SlotHashes: {e:#}");
+                }
                 continue;
             }
         };
         if cursor.is_some_and(|c| newest <= c) {
             continue;
         }
-        if !checkpoints.is_empty() {
+        let checkpoints: Vec<_> = checkpoints
+            .into_iter()
+            .filter(|c| {
+                let slot = c.attestation.slot;
+                let old = expired(slot, newest);
+                if old {
+                    tracing::warn!(
+                        slot,
+                        newest,
+                        "checkpoint already 640 slots old; not signing"
+                    );
+                }
+                !old
+            })
+            .collect();
+        if session.is_none() || !checkpoints.is_empty() {
             // Another cluster's higher slots would raise `mark` past ours.
             match fetch_genesis_hash(rpc).await {
                 Ok(g) => ensure!(g == signer.genesis, "`rpc` is now on another cluster"),
                 Err(e) => {
-                    tracing::warn!("checking the genesis hash: {e:#}");
+                    tracing::warn!("checking the genesis hash: {e:#}; starting a new session");
+                    session = None;
                     continue;
                 }
             }
         }
-        cursor = Some(newest);
         tip.send_replace(newest);
         metrics.last_root_slot.store(newest, Relaxed);
         metrics.last_root_unix_ms.store(now_ms(), Relaxed);
-        for a in checkpoints {
-            if expired(a.slot, newest) {
-                tracing::warn!(
-                    slot = a.slot,
-                    newest,
-                    "checkpoint already 640 slots old; not signing"
-                );
+        let Some(s) = session.as_mut() else {
+            tracing::info!(
+                baseline = newest,
+                "new session; signing windows closed after it"
+            );
+            session = Some(Session {
+                baseline: newest,
+                cursor: newest,
+            });
+            continue;
+        };
+        let slots: Vec<u64> = checkpoints
+            .iter()
+            .flat_map(|c| [c.attestation.slot, c.child])
+            .collect();
+        match rooted(rpc, &slots).await {
+            Ok(true) => {}
+            Ok(false) => {
+                tracing::info!(?slots, "checkpoints not rooted by the node yet; waiting");
                 continue;
             }
+            Err(e) => {
+                tracing::warn!("checking the checkpoints are rooted: {e:#}");
+                continue;
+            }
+        }
+        s.cursor = newest;
+        for c in checkpoints {
+            let a = c.attestation;
             if !mark.advance(a.slot)? {
-                // Routine after a restart: the block after `mark` closes its window.
+                // After a restart onto a fork, or behind the mark.
                 tracing::info!(slot = a.slot, "window already signed; not signing again");
                 continue;
             }
@@ -253,44 +321,29 @@ pub async fn serve_http(bind: SocketAddr, m: Arc<Metrics>) -> Result<()> {
 mod tests {
     use super::*;
     use crate::signer::{FalconKeypair, Signer};
-    use crate::testutil::{serve, wait_until};
+    use crate::testutil::{serve, wait_until, Node};
     use afterglow_client::quorum::signature_valid;
     use afterglow_core::api::AttestationPost;
     use afterglow_core::Attestation;
     use axum::{routing::post, Json};
-    use base64::{engine::general_purpose::STANDARD as B64, Engine};
-    use serde_json::{json, Value};
     use solana_pubkey::Pubkey;
-    use solana_slot_hashes::SlotHashes;
     use std::sync::Mutex;
 
-    /// A node on cluster `genesis` whose newest `SlotHashes` entry is `tip`,
-    /// with blocks at every slot up to it except 63 and 64.
-    async fn node(
-        genesis: [u8; 32],
-        tip: Arc<AtomicU64>,
-        bank_hash: fn(u64) -> [u8; 32],
-    ) -> String {
-        let app = Router::new().route(
-            "/",
-            post(move |Json(call): Json<Value>| async move {
-                if call["method"] == "getGenesisHash" {
-                    return Json(json!({"result": bs58::encode(genesis).into_string()}));
-                }
-                let hashes: SlotHashes = (0..=tip.load(Relaxed))
-                    .rev()
-                    .filter(|s| ![63, 64].contains(s))
-                    .map(|s| (s, bank_hash(s).into()))
-                    .collect();
-                let data = B64.encode(wincode::serialize(&hashes).unwrap());
-                Json(json!({"result": {"value": {"data": [data]}}}))
-            }),
-        );
-        serve(app).await
+    /// A sidecar wired to a mock coordinator that records every POST.
+    struct Rig {
+        signer: Signer,
+        prepared: [u8; afterglow::PREPARED_LEN],
+        mark: HighWater,
+        poster: Poster,
+        tip: watch::Sender<u64>,
+        metrics: Arc<Metrics>,
+        posts: Arc<Mutex<Vec<AttestationPost>>>,
+        dir: tempfile::TempDir,
     }
 
-    #[tokio::test]
-    async fn run_loop_signs_each_window_once() {
+    const GENESIS: [u8; 32] = [0x6E; 32];
+
+    async fn rig() -> Rig {
         let posts: Arc<Mutex<Vec<AttestationPost>>> = Default::default();
         let p2 = posts.clone();
         let app = Router::new().route(
@@ -301,81 +354,290 @@ mod tests {
             }),
         );
         let url = serve(app).await;
-
         let kp = FalconKeypair::generate();
         let prepared = kp.prepared().unwrap();
-        let genesis = [0x6E; 32];
         let vote = Pubkey::new_unique();
         let signer = Signer {
             falcon_sk: kp.secret,
             vote,
-            genesis,
+            genesis: GENESIS,
         };
         let metrics = Arc::new(Metrics::default());
-        let (tip_tx, tip_rx) = watch::channel(0);
-        let mut poster = Poster::new(&url, tip_rx, metrics.clone());
+        let (tip, tip_rx) = watch::channel(0);
+        let poster = Poster::new(&url, tip_rx, metrics.clone());
         let dir = tempfile::tempdir().unwrap();
         let key = dir.path().join("falcon.key");
         std::fs::write(&key, b"").unwrap();
-        let mut mark = HighWater::load(&key, &vote).unwrap();
+        let mark = HighWater::load(&key, &vote).unwrap();
+        Rig {
+            signer,
+            prepared,
+            mark,
+            poster,
+            tip,
+            metrics,
+            posts,
+            dir,
+        }
+    }
 
+    impl Rig {
+        /// Run the loop against `rpc` until `script` finishes.
+        async fn drive(&mut self, rpc: &str, script: impl std::future::Future<Output = ()>) {
+            let Rig {
+                signer,
+                mark,
+                poster,
+                tip,
+                metrics,
+                ..
+            } = self;
+            tokio::select! {
+                r = run_loop(rpc, signer, mark, poster, tip, metrics) => panic!("{r:?}"),
+                _ = script => {}
+            }
+        }
+
+        /// Release the mark, as a stopped sidecar does, and load it again
+        /// beside `key` (which must exist).
+        fn restart(&mut self, key: &str) {
+            let spare = self.dir.path().join("spare.key");
+            std::fs::write(&spare, b"").unwrap();
+            let spare = HighWater::load(&spare, &Pubkey::new_unique()).unwrap();
+            drop(std::mem::replace(&mut self.mark, spare));
+            let key = self.dir.path().join(key);
+            self.mark = HighWater::load(&key, &self.signer.vote).unwrap();
+        }
+
+        fn signed(&self) -> u64 {
+            self.metrics.windows_signed.load(Relaxed)
+        }
+
+        /// The (slot, bank hash byte) of every POST so far, by slot, each
+        /// checked against the signer's key.
+        async fn posted(&self) -> Vec<(u64, u8)> {
+            let n = self.signed() as usize;
+            wait_until("posts", || async { self.posts.lock().unwrap().len() >= n }).await;
+            let mut got = self.posts.lock().unwrap().clone();
+            got.sort_by_key(|p| p.slot);
+            got.iter()
+                .map(|p| {
+                    assert_eq!(p.vote, self.signer.vote.to_string());
+                    let msg = hex::decode(&p.message).unwrap();
+                    let bank_hash: [u8; 32] = msg[msg.len() - 32..].try_into().unwrap();
+                    let a = Attestation {
+                        slot: p.slot,
+                        bank_hash,
+                    };
+                    let msg = a.message_bytes(&GENESIS);
+                    assert_eq!(hex::encode(msg), p.message);
+                    let sig: [u8; 666] = hex::decode(&p.signature).unwrap().try_into().unwrap();
+                    assert!(
+                        signature_valid(&self.prepared, &msg, &sig),
+                        "slot {}",
+                        p.slot
+                    );
+                    (p.slot, bank_hash[0])
+                })
+                .collect()
+        }
+    }
+
+    /// Wait until `n` checkpoints were signed in all.
+    async fn reaches(m: &Metrics, n: u64) {
+        wait_until("signatures", || async {
+            m.windows_signed.load(Relaxed) >= n
+        })
+        .await;
+    }
+
+    fn same(s: u64) -> [u8; 32] {
+        [s as u8; 32]
+    }
+
+    #[tokio::test]
+    async fn run_loop_signs_each_window_once() {
+        let mut r = rig().await;
+        let m = r.metrics.clone();
         // Started inside window 0: signs 62 (63 and 64 have no block), 127
         // and 191.
-        let tip = Arc::new(AtomicU64::new(10));
-        let rpc = node(genesis, tip.clone(), |s| [s as u8; 32]).await;
-        let signed = |n| {
-            let metrics = metrics.clone();
-            wait_until("signatures", move || {
-                let ok = metrics.posts_ok.load(Relaxed) >= n;
-                async move { ok }
-            })
-        };
-        tokio::select! {
-            r = run_loop(&rpc, &signer, &mut mark, &mut poster, &tip_tx, &metrics) => panic!("{r:?}"),
-            _ = async {
-                wait_until("first poll", || async { metrics.last_root_slot.load(Relaxed) == 10 }).await;
-                tip.store(200, Relaxed);
-                signed(3).await;
-            } => {}
-        }
+        let node = Node::new(GENESIS, 10, same);
+        let rpc = node.serve().await;
+        r.drive(&rpc, async {
+            node.polls_after(1).await;
+            node.tip.store(200, Relaxed);
+            reaches(&m, 3).await;
+        })
+        .await;
         // A second sidecar on the same key, or on a rotated one, is turned away.
-        let rotated = dir.path().join("rotated.key");
+        let vote = r.signer.vote;
+        let key = r.dir.path().join("falcon.key");
+        let rotated = r.dir.path().join("rotated.key");
         std::fs::write(&rotated, b"").unwrap();
         assert!(HighWater::load(&key, &vote).is_err());
         assert!(HighWater::load(&rotated, &vote).is_err());
-        drop(mark);
 
         // Restarted after a rotation. A node on another cluster ends the loop
-        // before the mark moves.
-        let mut mark = HighWater::load(&rotated, &vote).unwrap();
-        let tip = Arc::new(AtomicU64::new(500));
-        let rpc = node([0; 32], tip, |s| [s as u8; 32]).await;
-        let wrong = run_loop(&rpc, &signer, &mut mark, &mut poster, &tip_tx, &metrics);
-        let ended = tokio::time::timeout(Duration::from_secs(10), wrong).await;
+        // at its first poll, before the mark moves.
+        r.restart("rotated.key");
+        let wrong = Node::new([0; 32], 500, same).serve().await;
+        let ended = tokio::time::timeout(
+            Duration::from_secs(10),
+            run_loop(
+                &wrong,
+                &r.signer,
+                &mut r.mark,
+                &mut r.poster,
+                &r.tip,
+                &r.metrics,
+            ),
+        )
+        .await;
         ended.expect("kept running").unwrap_err();
+        assert_eq!(r.mark.slot(), Some(191));
 
-        // On a fork, with 255 closed while the sidecar was down: the mark on
-        // disk remembers window 2, so only 255 is new.
-        let tip = Arc::new(AtomicU64::new(256));
-        let rpc = node(genesis, tip, |s| [!(s as u8); 32]).await;
-        tokio::select! {
-            r = run_loop(&rpc, &signer, &mut mark, &mut poster, &tip_tx, &metrics) => panic!("{r:?}"),
-            _ = signed(4) => {}
-        }
+        // On a fork, with 255 closed while the sidecar was down: a new
+        // session never signs what closed before it began, so only 319 is
+        // new.
+        let node = Node::new(GENESIS, 256, |s| [!(s as u8); 32]);
+        let rpc = node.serve().await;
+        r.drive(&rpc, async {
+            node.polls_after(1).await;
+            node.tip.store(330, Relaxed);
+            reaches(&m, 4).await;
+        })
+        .await;
 
-        let mut got = posts.lock().unwrap().clone();
-        got.sort_by_key(|p| p.slot);
-        let want = [(62, 62), (127, 127), (191, 191), (255, !255)];
-        assert_eq!(got.len(), want.len(), "exactly one POST per window");
-        for (p, (slot, hash)) in got.iter().zip(want) {
-            assert_eq!((p.slot, &p.vote), (slot, &vote.to_string()));
-            let bank_hash = [hash; 32];
-            let msg = Attestation { slot, bank_hash }.message_bytes(&genesis);
-            assert_eq!(p.message, hex::encode(msg));
-            let sig: [u8; 666] = hex::decode(&p.signature).unwrap().try_into().unwrap();
-            assert!(signature_valid(&prepared, &msg, &sig), "slot {slot}");
-        }
-        assert_eq!(metrics.windows_signed.load(Relaxed), 4);
+        assert_eq!(
+            r.posted().await,
+            [(62, 62), (127, 127), (191, 191), (319, !(319u64 as u8))],
+            "exactly one POST per window"
+        );
+        assert_eq!(r.signed(), 4);
+    }
+
+    #[tokio::test]
+    async fn first_poll_signs_nothing() {
+        let mut r = rig().await;
+        let node = Node::new(GENESIS, 300, same);
+        let rpc = node.serve().await;
+        r.drive(&rpc, node.polls_after(4)).await;
+        assert_eq!(r.signed(), 0);
+        assert_eq!(r.mark.slot(), None);
+        assert_eq!(r.metrics.last_root_slot.load(Relaxed), 300);
+    }
+
+    #[tokio::test]
+    async fn baseline_skips_checkpoints_at_or_below_first_poll() {
+        let mut r = rig().await;
+        let m = r.metrics.clone();
+        let node = Node::new(GENESIS, 130, same);
+        let rpc = node.serve().await;
+        r.drive(&rpc, async {
+            node.polls_after(1).await;
+            // The finalized chain now runs 127 -> 131 and 191 -> 193: 127 is
+            // at or below the baseline (130), so its window is not signed.
+            *node.missing.lock().unwrap() = vec![63, 64, 128, 129, 130, 192];
+            node.tip.store(200, Relaxed);
+            reaches(&m, 1).await;
+            node.polls_after(3).await;
+        })
+        .await;
+        assert_eq!(r.posted().await, [(191, 191)]);
+    }
+
+    #[tokio::test]
+    async fn failed_poll_starts_a_new_session() {
+        let mut r = rig().await;
+        let node = Node::new(GENESIS, 100, same);
+        let rpc = node.serve().await;
+        r.drive(&rpc, async {
+            node.polls_after(1).await;
+            node.fail_poll.store(true, Relaxed);
+            node.polls_after(1).await;
+            node.tip.store(400, Relaxed);
+            node.fail_poll.store(false, Relaxed);
+            node.polls_after(4).await;
+        })
+        .await;
+        // 127 .. 383 closed after the first session's baseline, but the new
+        // session's baseline is 400.
+        assert_eq!(r.signed(), 0);
+        assert_eq!(r.metrics.last_root_slot.load(Relaxed), 400);
+    }
+
+    #[tokio::test]
+    async fn unrooted_child_waits() {
+        let mut r = rig().await;
+        let m = r.metrics.clone();
+        let node = Node::new(GENESIS, 100, same);
+        let rpc = node.serve().await;
+        r.drive(&rpc, async {
+            node.polls_after(1).await;
+            // 192 closes 191's window but is not rooted yet.
+            node.rooted.store(191, Relaxed);
+            node.tip.store(200, Relaxed);
+            node.polls_after(3).await;
+            assert_eq!(m.windows_signed.load(Relaxed), 0);
+            assert!(node.block_calls.load(Relaxed) > 0);
+            node.rooted.store(u64::MAX, Relaxed);
+            reaches(&m, 2).await;
+            node.polls_after(3).await;
+        })
+        .await;
+        assert_eq!(r.posted().await, [(127, 127), (191, 191)]);
+    }
+
+    #[tokio::test]
+    async fn rooted_check_failure_signs_nothing() {
+        let mut r = rig().await;
+        let m = r.metrics.clone();
+        let node = Node::new(GENESIS, 100, same);
+        let rpc = node.serve().await;
+        r.drive(&rpc, async {
+            node.polls_after(1).await;
+            node.blocks.store(1, Relaxed);
+            node.tip.store(200, Relaxed);
+            node.polls_after(3).await;
+            assert_eq!(m.windows_signed.load(Relaxed), 0, "getBlocks failed");
+            node.blocks.store(2, Relaxed);
+            node.polls_after(3).await;
+            assert_eq!(m.windows_signed.load(Relaxed), 0, "getBlocks empty");
+            // The cursor stayed put, so both windows are still signed.
+            node.blocks.store(0, Relaxed);
+            reaches(&m, 2).await;
+            node.polls_after(3).await;
+        })
+        .await;
+        assert_eq!(r.posted().await, [(127, 127), (191, 191)]);
+    }
+
+    #[tokio::test]
+    async fn restart_does_not_resign_marked_slot() {
+        let mut r = rig().await;
+        let m = r.metrics.clone();
+        let node = Node::new(GENESIS, 100, same);
+        let rpc = node.serve().await;
+        r.drive(&rpc, async {
+            node.polls_after(1).await;
+            node.tip.store(200, Relaxed);
+            reaches(&m, 2).await;
+        })
+        .await;
+        // Restarted on a fork whose finalized tip is behind the mark: the new
+        // session's baseline (150) is below 191, but the mark still refuses it.
+        r.restart("falcon.key");
+        assert_eq!(r.mark.slot(), Some(191));
+        let node = Node::new(GENESIS, 150, |s| [!(s as u8); 32]);
+        let rpc = node.serve().await;
+        r.drive(&rpc, async {
+            node.polls_after(1).await;
+            node.tip.store(200, Relaxed);
+            node.polls_after(4).await;
+        })
+        .await;
+        assert_eq!(r.signed(), 2);
+        assert_eq!(r.posted().await, [(127, 127), (191, 191)]);
     }
 
     #[tokio::test]
