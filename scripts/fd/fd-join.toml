@@ -1,0 +1,102 @@
+# Firedancer joining the local Agave cluster of scripts/fd/cluster.sh as a
+# staked voting validator. Same host rules as fd.toml (socket provider on lo,
+# ports off the defaults, idle tiles sleep, telemetry off); cluster.sh fills
+# in @GENESIS@, @ENTRYPOINT@, @RPC@ and @WORK@.
+name = "afterglow-fd"
+# Firedancer refuses to run as root and drops to this user after its
+# privileged setup. `nobody` avoids adding a user to a shared host.
+user = "nobody"
+
+# No reports to the Firedancer event server from a throwaway test node.
+telemetry = false
+
+[paths]
+    base = "@WORK@/fd-run"
+    identity_key = "@WORK@/keys/fd-identity.json"
+    vote_account = "@WORK@/keys/fd-vote.json"
+
+[hugetlbfs]
+    mount_path = "@WORK@/hugetlbfs"
+    max_page_size = "huge"
+
+[accounts]
+    max_accounts = 1048576
+
+[runtime]
+    max_live_slots = 512
+
+[layout]
+    mode = "efficient"
+    verify_tile_count = 1
+    execrp_tile_count = 1
+
+[net]
+    provider = "socket"
+    interface = "lo"
+    bind_address = "127.0.0.1"
+
+[gossip]
+    port = 18001
+    entrypoints = ["@ENTRYPOINT@"]
+
+# Firedancer's genesis client fetches from the entrypoint's IP at port 8899,
+# which on a shared host can be someone else's node: cluster.sh copies the
+# cluster's genesis.bin into place instead. Snapshots come only from this
+# cluster's RPC, never from peers found on gossip.
+[snapshots]
+    genesis_download = false
+
+[snapshots.sources]
+    servers = ["@RPC@"]
+
+[snapshots.sources.gossip]
+    allow_any = false
+
+[snapshots.server]
+    http_listen_port = 18902
+
+[consensus]
+    expected_genesis_hash = "@GENESIS@"
+
+[tiles.quic]
+    regular_transaction_listen_port = 19001
+    quic_transaction_listen_port = 19007
+
+[tiles.shred]
+    shred_listen_port = 18003
+    max_pending_shred_sets = 512
+
+[tiles.repair]
+    repair_client_listen_port = 18701
+
+[tiles.rserve]
+    repair_serve_listen_port = 18702
+
+[tiles.metric]
+    prometheus_listen_address = "127.0.0.1"
+    prometheus_listen_port = 17999
+
+[tiles.gui]
+    enabled = false
+
+[tiles.rpc]
+    enabled = true
+    rpc_listen_address = "127.0.0.1"
+    rpc_listen_port = 18899
+    send_buffer_size_mb = 64
+    max_http_connections = 64
+    max_websocket_connections = 8
+
+[failover]
+    listen_port = 18010
+
+[development.votor]
+    quic_client_listen_port = 18005
+    quic_server_listen_port = 18004
+
+[development.gossip]
+    allow_private_address = true
+
+[development.genesis]
+    # A local cluster, not mainnet, testnet or devnet.
+    validate_genesis_hash = false

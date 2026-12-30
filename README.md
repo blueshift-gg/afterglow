@@ -196,19 +196,18 @@ would close the gap.
 
 ## Operator guide
 
-`afterglow-sidecar` runs next to an unmodified validator and needs only its
-JSON-RPC. One binary and one config serve both clients:
+`afterglow-sidecar` runs next to an unmodified validator. One binary serves
+both clients; `client` in the config picks how it learns what its node
+rooted (spec 6.1):
 
-- **Agave:** start the validator with `--rpc-port` and keep RPC on
-  localhost (`--rpc-bind-address 127.0.0.1`).
-- **Firedancer: not supported yet.** Its RPC tile answers HTTP 501 to
-  `getBlocks` (checked at v26.12.2 and `main` on 2026-12-30), so the rooted
-  check below never passes and the sidecar signs nothing. It fails safe, and
-  its `/health` goes red after two minutes. See
-  [Firedancer, 2026-12-30](#firedancer-2026-12-30-blocked-on-getblocks). The
-  end-to-end run against a Firedancer node is still an open release gate.
+- **Agave** (`client = "agave"`, the default): the node's JSON-RPC. Start
+  the validator with `--rpc-port` and keep RPC on localhost
+  (`--rpc-bind-address 127.0.0.1`). Described below.
+- **Firedancer** (`client = "firedancer"`): `afterglow-fd-tap`, which reads
+  the replay tile's rooted blocks from Firedancer's shared memory,
+  read-only. No RPC needed. See [Firedancer](#firedancer) below.
 
-The sidecar calls only `getAccountInfo` (`SlotHashes`, at `finalized`),
+The `agave` adapter calls only `getAccountInfo` (`SlotHashes`, at `finalized`),
 `getBlocks` (at `finalized`) and `getGenesisHash`, plus `getAccountInfo` on
 its own `FalconKey`. Every 3 seconds it reads the `SlotHashes` sysvar with
 `getAccountInfo` at `finalized` commitment. The entries are the finalized
@@ -235,7 +234,59 @@ compute.
 `finalized` commitment whether the node rooted both the checkpoint and the
 closing block. If not, it signs nothing that poll and retries on the next.
 
-**Point `rpc` at your own node.** The sidecar signs what that node calls
+### Firedancer
+
+Firedancer's RPC tile answers HTTP 501 to `getBlocks` (and to most methods
+that write or scan), so the `agave` path cannot run there: its rooted check
+never passes and it signs nothing. With `client = "firedancer"` the sidecar
+runs `afterglow-fd-tap --config <validator config> tap` instead. The tap
+rebuilds the validator's topology from its config like `firedancer monitor`,
+maps the replay tile's `replay_out` link read-only (the pages are mapped
+`PROT_READ`) and polls it as an unregistered consumer, so the validator
+never waits on it. It streams each replayed block (`slot_completed`: slot,
+parent, block id, parent block id, bank hash) and each new root
+(`root_advanced`). Firedancer roots a block only when it is both finalized
+and replayed by this node (`try_advance_root`), so on each new root the
+sidecar walks the block ids back to the previous root and signs the
+windows closed on that path, with the same sessions, baseline and slot
+record as on Agave. If the tap is overrun, exits, sends anything it cannot
+parse, or a root's bank hash differs from its replayed block's, the session
+ends and a new tap starts with a new baseline. The genesis hash comes from
+the validator's own `genesis.bin`, which the tap hashes; a mismatch with
+`genesis_hash` stops the sidecar.
+
+Build the tap inside your Firedancer checkout, **at the exact commit the
+validator runs** (it reads the validator's memory with the struct layouts it
+was compiled with, and refuses to attach to another commit or topology
+layout). Rebuild it whenever you upgrade Firedancer:
+
+```sh
+# in your Firedancer checkout, after its ./deps.sh, as for the validator:
+/path/to/afterglow/firedancer-tap/build.sh .   # prints the binary's path
+```
+
+`build.sh` copies `firedancer-tap/` to `src/app/afterglow-fd-tap/` and runs
+`make afterglow-fd-tap`; nothing else in the checkout changes. Run the
+sidecar as root or as the validator's user (the tap must read the
+validator's hugetlbfs files; it drops to the validator's user after
+mapping them). The validator needs no RPC tile for the sidecar.
+
+```toml
+client = "firedancer"
+fd_tap_path = "/opt/firedancer/build/native/gcc/bin/afterglow-fd-tap"
+fd_config_path = "/etc/firedancer/config.toml"   # the validator's own config
+# rpc = "http://127.0.0.1:8899"   # optional: any RPC of the cluster, read only
+#                                 # for the FalconKey alarm (pending
+#                                 # re-registration, key mismatch)
+```
+
+Tested with Firedancer v26.12.2 (`afdbf90`), full client, Alpenglow, in a
+mixed cluster with Agave 4.4.1: see
+[Firedancer, 2026-12-30](#firedancer-2026-12-30-mixed-cluster-tap).
+
+### Both clients
+
+**Point `rpc` at your own node** (`agave`). The sidecar signs what that node calls
 finalized; anyone else's node could have you sign another chain. It reads the
 genesis hash before each signature and exits unless it equals `genesis_hash`,
 so a restart on the wrong cluster fails too.
@@ -347,9 +398,10 @@ Config (TOML):
 coordinator = "https://afterglow.example.com"
 vote = "<vote account>"
 falcon_key = "/etc/afterglow/falcon.key"       # public key at falcon.key.pub
-rpc = "http://127.0.0.1:8899"                  # your own node
-genesis_hash = "<base58>"                      # startup and signing fail if `rpc` disagrees
+rpc = "http://127.0.0.1:8899"                  # your own node (agave)
+genesis_hash = "<base58>"                      # startup and signing fail if the node disagrees
 metrics_bind = "127.0.0.1:9464"                # /health and /metrics (this default)
+client = "agave"                               # or "firedancer", with fd_tap_path and fd_config_path
 ```
 
 Metrics (`afterglow_sidecar_*`): `windows_signed`, `posts_ok`,
@@ -357,9 +409,12 @@ Metrics (`afterglow_sidecar_*`): `windows_signed`, `posts_ok`,
 `NotNewerThanLatest` or `TooOld`: benign, common after a coordinator
 restart, not counted as rejected), `posts_expired`,
 `last_root_slot`, `pending_reregister`, `key_mismatch`, `reposts`,
-`rooted_check_waits`. `/health` returns 503 if the finalized tip has not
-advanced in 30 s, or if checkpoints have waited on the rooted check for
-120 s without one passing (`rooted check failing for <n>s`).
+`rooted_check_waits`, and for `firedancer` `source_down` (1 while no tap is
+attached), `fd_tap_starts`, `fd_session_resets` (gap, tap exit, bad record,
+bank hash mismatch) and `fd_bank_hash_mismatches`. `/health` returns 503 if
+the finalized tip has not advanced in 30 s, if checkpoints have waited on
+the rooted check for 120 s without one passing (`rooted check failing for
+<n>s`), or while the Firedancer tap is down.
 
 The sidecar keeps every attestation it posted for 416 slots (finalized tip), also in
 `<vote>.posts.json` beside the slot record, so they survive its own restart
@@ -739,25 +794,70 @@ the stream showed each go `pending` → `final_offchain` → `finalized`.
 self-CPI event, so both are larger than in the runs below. The bootstrap
 validator holds most of the stake, so one signature finalizes.
 
-### Firedancer, 2026-12-30: blocked on `getBlocks`
+### Firedancer, 2026-12-30: mixed cluster, tap
 
-The Part 10 gate, one sidecar against a Firedancer node with its signatures
-accepted, **did not pass. No checkpoint was signed, so none was finalized.**
-Firedancer v26.12.2 (`afdbf90cb074df301550fed6f7a5c9d543d8d76c`, full client)
-ran as a single-node development cluster (Alpenglow votor, socket networking on
-loopback) and served `getAccountInfo` on `SlotHashes` and `getGenesisHash`
-like Agave. But its RPC tile answers **HTTP 501 to `getBlocks`** for any range.
-The method is dispatched to a stub at that tag, at `main` 8b3a838, and at
-2182226, the commit spec 6.1 cites. So the sidecar's rooted check never passes.
+**Passed.** A staked Firedancer validator's sidecar, with `client =
+"firedancer"`, read only `afterglow-fd-tap` (no RPC at all). Its signatures
+were needed for 60%, and the coordinator's `/v1/checkpoints/{slot}` showed
+them `finalized`.
 
-Against the node's RPC, the release sidecar polled for 150 s from baseline 77.
-All 46 rooted checks failed on the 501. It ended with `windows_signed 0` and
-`/health` 503 (`rooted check failing for 137s`). Restarted, it began a new
-session at baseline 885 with no slot mark and signed nothing again. No
-coordinator ran: the tile also answers 501 to `sendTransaction` and
-`getProgramAccounts`, and with nothing signed there was nothing to accept. The recorded answers, the
-fixture tests (`firedancer_fixtures_parse`, `firedancer_node_signs_nothing`)
-and the script are in [`scripts/fd`](scripts/fd/README.md).
+- **Cluster.** Agave 4.4.1 `solana-test-validator --alpenglow` was the
+  bootstrap with both programs, 512-slot epochs, 127.0.0.1 only. Its RPC
+  served the coordinator and the epoch-stakes crank (@ a14dd59).
+- **Firedancer.** v26.12.2 `afdbf90`, full client, socket networking on lo.
+  Alpenglow votor voted at the tip. It joined over gossip from the test
+  validator's snapshot.
+- **Stake.** Its vote account (node = authorized voter = identity, BLS key
+  derived from it) had 900,000 SOL delegated, 47.3% once active. The
+  bootstrap held 52.7%, so no checkpoint finalizes without Firedancer.
+- **Tap.** Built with `firedancer-tap/build.sh` against the same checkout.
+  Driver: [`scripts/fd/cluster.sh`](scripts/fd/cluster.sh), host shared with
+  other users.
+
+Results:
+
+- **Tap alone, 30 s on the live node.** `hello` carried the cluster's
+  genesis hash and the commit. 158 `slot_completed` and 158
+  `root_advanced`, roots monotonic, 0 gaps. Every root's bank hash equals
+  the test validator's `SlotHashes` entry for that slot (158 of 158). The
+  replay tile spent 0 ns in backpressure, and its consumers had no overruns.
+- **Gate.** Checkpoints 5310, 5375 and 5439 were `finalized`, with
+  Firedancer at 40.4% (the rest 59.6%). After the restart and the tap kill
+  below, 6463, 6527 and 6591 followed at 47.3%. Both signers were in each
+  time, and each Firedancer signature was logged by its sidecar from the
+  tap. In all, the coordinator finalized 35 checkpoints (4415 to 6655, one
+  per window), accepted 71 attestations and finalized every window but one. One of its transactions failed (custom error 16); no checkpoint was lost to it.
+- **Sidecar restart.** It loaded its slot record (5567) and started a new
+  session at baseline 5646. It never signed 5631, the window that closed
+  while it was down: that checkpoint ended `superseded`, since 52.7% was not
+  enough. Its first new signature was 5695. Nothing was signed twice, and
+  `posts_rejected` stayed 0.
+- **Tap kill** (`SIGKILL`). The sidecar logged `tap session ended
+  (TapExited): tap exited (signal: 9 (SIGKILL))`, and `/health` answered
+  503 at the next poll. A new tap attached 6 s later with baseline 6140, and
+  signing resumed at 6143. `fd_tap_starts 2`, `fd_session_resets 1`,
+  `fd_bank_hash_mismatches 0`.
+
+Two Firedancer interop findings, both fail-safe:
+
+- **Vote account creation diverges.** Firedancer computed another bank hash
+  than Agave for slot 2254. The block's only transaction is the vote
+  account creation: `system createAccount` + vote `InitializeAccountV2`
+  with a BLS key, tx
+  `29bajVztDVRSqeeETyFho7infHGhYj2BwJ7PgLJK6KajYCKWvhHCumwGYra7p7sPdpHVPGnubx2SwwCqGqk6ZbGf`.
+  Its log reads: footer declares `3m3Qin5t…` but executed `58xLSsFZ…`, then
+  "HARD FORK DETECTED", and the replay tile exited. It rooted and signed
+  nothing past it.
+- **Rejoining.** Restarted from a snapshot after that block, it followed
+  and voted. Started too early in the test validator's life, it once never
+  appeared in the validator's gossip and received no shreds. Started again,
+  it did. `cluster.sh up` retries.
+
+Before the tap, the `agave` adapter against Firedancer's RPC signed nothing.
+`getBlocks` answers HTTP 501, so its rooted check never passed: 46 failed
+checks in 150 s, `windows_signed 0`, `/health` 503. That run's fixtures and
+script are in [`scripts/fd`](scripts/fd/README.md), and the test
+`firedancer_node_signs_nothing` keeps that result.
 
 ### Runs with message version 2, 2026-12-29
 

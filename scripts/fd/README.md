@@ -1,12 +1,61 @@
-# Firedancer check
+# Firedancer
 
-The release gate (spec Part 10) asks for one sidecar against a Firedancer node
-whose signatures the coordinator accepts. This directory holds what was run
-toward it on 2026-12-30, and why it stops short: **Firedancer's RPC tile does
-not implement `getBlocks`**, so the sidecar's rooted check (spec 6.1) can never
-pass against a Firedancer node, and the sidecar signs nothing. That is the safe
-outcome. Accepting a Firedancer sidecar needs either `getBlocks` in Firedancer
-or a reviewed change to the rooted check. Nothing here weakens it.
+Spec Part 10's release gate asks for one sidecar against a Firedancer node
+whose signatures the coordinator accepts. It passed on 2026-12-30 in a mixed
+Agave + Firedancer cluster, with the sidecar's `firedancer` adapter reading
+`afterglow-fd-tap` ([`firedancer-tap/`](../../firedancer-tap/), spec 6.1);
+results in the README's live runs. This directory holds both runs:
+
+- [`cluster.sh`](cluster.sh), [`fd-join.toml`](fd-join.toml),
+  [`watch.py`](watch.py): the mixed cluster and the gate (below).
+- [`run.sh`](run.sh), [`fd.toml`](fd.toml), [`fixtures/`](fixtures/): the
+  first try, the `agave` adapter on Firedancer's RPC, which signs nothing
+  because the RPC tile does not implement `getBlocks`.
+- [`UPSTREAM-getBlocks.md`](UPSTREAM-getBlocks.md): a draft issue for the
+  Firedancer team (not posted).
+
+## The mixed cluster
+
+On an x86_64 Linux host, as root (Firedancer drops to `nobody`):
+
+```sh
+git clone https://github.com/firedancer-io/firedancer && cd firedancer
+git checkout v26.12.2 && git submodule update --init --recursive
+./deps.sh check && make -j firedancer-dev
+/path/to/afterglow/firedancer-tap/build.sh .
+# In this repository (and epoch-stakes-program @ a14dd59, built):
+scripts/check-sbf-frames.sh
+cargo build --release -p afterglow-sidecar -p afterglow-coordinator --bins
+cargo build --release -p afterglow-client --example e2e
+for step in prep up stake afterglow "watch 3" restart tapkill "watch 3" down; do
+  scripts/fd/cluster.sh $step
+done
+```
+
+`cluster.sh` documents each step. The test validator (Agave 4.4.1,
+`--alpenglow`) is the bootstrap and serves the coordinator and crank;
+Firedancer joins it over gossip from its snapshot and gets 900,000 SOL of
+stake (47% once active), so every checkpoint needs both. Firedancer's
+sidecar has `client = "firedancer"` and no `rpc`. `watch` reads each
+finalized checkpoint from `/v1/checkpoints/{slot}` and counts it only if
+Firedancer's sidecar signed it and the other stake is under 60%.
+
+Things found on the way, handled by the script:
+
+- Firedancer's genesis client asks the entrypoint's IP on port 8899. On a
+  shared host that is someone else's node, so the script copies the
+  cluster's `genesis.bin` into place and sets `genesis_download = false`.
+  Snapshots come only from the test validator's RPC.
+- Firedancer 26.12.2 and Agave 4.4.1 compute different bank hashes for the
+  block holding the vote program's `InitializeAccountV2`. Firedancer halts
+  with "HARD FORK DETECTED", so `stake` restarts it from a snapshot taken
+  after that block.
+- Started early in the test validator's life, Firedancer once never showed
+  up in the validator's gossip and got no shreds. `up` retries.
+
+`prep` records the host and `down` diffs it (listening ports, hugepages,
+the two socket buffer sysctls, `/root`'s ACL); only `configure init
+hugetlbfs sysctl` runs, never XDP or ethtool.
 
 ## What the RPC tile answers
 
@@ -32,9 +81,9 @@ branch of the repository implements it. The tile also answers 501 to
 Firedancer RPC either. A cluster led by Firedancer would need an Agave RPC
 node following it for those.
 
-## The sidecar against it
+## The `agave` adapter against Firedancer's RPC (first try)
 
-`sidecar/src/source.rs` `firedancer_fixtures_parse` and `sidecar/src/run.rs`
+`sidecar/src/source/agave.rs` `firedancer_fixtures_parse` and `sidecar/src/run.rs`
 `firedancer_node_signs_nothing` replay the recorded answers byte for byte
 (`testutil::Recorded`). The first checks `SlotHashes`, the genesis hash and
 both `getBlocks` answers. The second runs the sidecar's loop on two
@@ -53,15 +102,9 @@ The session started at baseline 77. After 150 s the sidecar had
 record was ever written. An earlier hand-run session (baseline 505, restart at
 1233) gave the same result.
 
-## Running it
-
-On an x86_64 Linux host, as root (Firedancer drops to `nobody`):
+## Running the first try
 
 ```sh
-git clone https://github.com/firedancer-io/firedancer && cd firedancer
-git checkout v26.12.2 && git submodule update --init --recursive
-./deps.sh check && make -j firedancer-dev
-# Then, in this repository:
 cargo build --release -p afterglow-sidecar
 scripts/fd/run.sh <firedancer>/build/native/gcc/*/bin/firedancer-dev \
   target/release/afterglow-sidecar /root/afterglow-fd
