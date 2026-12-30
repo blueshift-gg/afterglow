@@ -153,11 +153,10 @@ async fn follow(
     hub: &Hub,
     health: &Health,
 ) -> anyhow::Result<()> {
-    let resp = http
-        .get(url)
-        .header("accept", "text/event-stream")
-        .send()
+    let get = http.get(url).header("accept", "text/event-stream").send();
+    let resp = tokio::time::timeout(READ_TIMEOUT, get)
         .await
+        .map_err(|_| anyhow::anyhow!("no answer for {}s", READ_TIMEOUT.as_secs()))?
         .map_err(reqwest::Error::without_url)?
         .error_for_status()
         .map_err(reqwest::Error::without_url)?;

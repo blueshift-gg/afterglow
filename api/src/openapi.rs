@@ -132,8 +132,8 @@ fn health() {}
 /// `afterglow_api_indexed_slot` (slot of the newest transaction the gap fill
 /// applied in order: the resume cursor); `afterglow_api_chain_slot` (the
 /// finalized slot the last complete gap fill caught up to);
-/// `afterglow_api_index_lag_seconds` (seconds since that gap fill finished,
-/// `NaN` before the first); `afterglow_api_stream_up` (1 while connected to
+/// `afterglow_api_index_lag_seconds` (seconds since a gap fill last caught
+/// up to a new finalized slot, `NaN` before the first); `afterglow_api_stream_up` (1 while connected to
 /// the coordinator's stream).
 #[utoipa::path(get, path = "/metrics", tag = "operations", responses(
     (status = 200, description = "Metrics in Prometheus text format.", content_type = "text/plain; version=0.0.4", body = String),
@@ -219,7 +219,7 @@ fn validator() {}
 #[utoipa::path(get, path = "/v1/checkpoints", tag = "checkpoints",
     params(
         ("before" = Option<u64>, Query, description = "Only checkpoints with a smaller slot."),
-        ("limit" = Option<u32>, Query, description = "At most this many (default 50, max 500)."),
+        ("limit" = Option<u32>, Query, description = "At most this many (default 50, max 100)."),
     ),
     responses(
         (status = 200, description = "Checkpoints.", body = [Checkpoint]),

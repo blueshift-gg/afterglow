@@ -25,7 +25,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, ensure, Result};
 use futures_util::StreamExt;
 use sha2::{Digest, Sha256};
 use solana_epoch_schedule::EpochSchedule;
@@ -33,7 +33,7 @@ use solana_pubkey::Pubkey;
 use tokio::sync::mpsc;
 use tokio::time::{interval, sleep_until, Instant, MissedTickBehavior};
 
-use crate::chain::{Chain, Note, SigInfo};
+use crate::chain::{Chain, Note, SigInfo, SIGNATURE_PAGE};
 use crate::decode::decode;
 use crate::keys::{falcon_key_address, KeyState};
 use crate::locked::derive;
@@ -60,7 +60,9 @@ pub fn now_ms() -> u64 {
 #[derive(Debug, Default)]
 pub struct Health {
     /// Wall-clock time (ms) of the last gap fill that reached the chain's
-    /// finalized tip; 0 before the first.
+    /// finalized tip *and found it moved*; 0 before the first. A node stuck
+    /// at one slot answers every call, so reaching its tip again proves
+    /// nothing.
     pub last_indexed_unix_ms: AtomicU64,
     /// The finalized slot that gap fill caught up to.
     pub chain_slot: AtomicU64,
@@ -71,7 +73,7 @@ pub struct Health {
 }
 
 impl Health {
-    /// Seconds since the indexer last reached the tip (`None` before it
+    /// Seconds since the indexer last reached a new tip (`None` before it
     /// ever did).
     pub fn lag_secs(&self) -> Option<u64> {
         match self.last_indexed_unix_ms.load(Relaxed) {
@@ -145,6 +147,17 @@ impl<C: Chain> Indexer<C> {
         let schedule = chain.epoch_schedule().await?;
         if let Some((slot, _)) = store.cursor().await? {
             health.indexed_slot.store(slot, Relaxed);
+        } else {
+            match chain.first_available_block().await {
+                Ok(first) if first > from_slot => tracing::warn!(
+                    first,
+                    from_slot,
+                    "the RPC node's history starts after INDEX_FROM_SLOT: anything older is \
+                     missing from this index; use a node with full history if that matters"
+                ),
+                Ok(_) => {}
+                Err(e) => tracing::warn!("reading the node's first available block: {e:#}"),
+            }
         }
         Ok(Self {
             chain,
@@ -168,7 +181,9 @@ impl<C: Chain> Indexer<C> {
     /// Applies every program transaction newer than the cursor, oldest
     /// first. Returns how many it applied. A transaction that cannot be
     /// read (missing on the node, or without its status) fails the gap fill
-    /// before the cursor passes it: the next one retries.
+    /// before the cursor passes it: the next one retries. So does a node that
+    /// does not list the cursor's own transaction right below the new ones:
+    /// it pruned that range, or lags behind, and its list may have a hole.
     pub async fn gap_fill(&self) -> Result<usize> {
         let tip = self.chain.slot().await?;
         let cursor = self.store.cursor().await?;
@@ -178,8 +193,19 @@ impl<C: Chain> Indexer<C> {
         'pages: loop {
             // Page until an empty page, not a short one: some RPC
             // providers cap the page below `SIGNATURE_PAGE`.
-            let page = self.chain.signatures(before, until).await?;
-            let Some(last) = page.last() else { break };
+            let page = self.chain.signatures(before, until, SIGNATURE_PAGE).await?;
+            let Some(last) = page.last() else {
+                if let (Some(oldest), Some(cursor)) = (before, until) {
+                    let below = self.chain.signatures(Some(oldest), None, 1).await?;
+                    ensure!(
+                        below.first().is_some_and(|s| s.signature == cursor),
+                        "the RPC node's transaction history does not reach back to {cursor}, \
+                         where the index stopped; not skipping the hole. Use a node with older \
+                         history"
+                    );
+                }
+                break;
+            };
             before = Some(last.signature);
             for s in page {
                 if s.slot < self.from_slot {
@@ -211,8 +237,9 @@ impl<C: Chain> Indexer<C> {
             self.store.set_cursor(s.slot, &s.signature).await?;
             self.health.indexed_slot.store(s.slot, Relaxed);
         }
-        self.health.chain_slot.store(tip, Relaxed);
-        self.health.last_indexed_unix_ms.store(now_ms(), Relaxed);
+        if tip > self.health.chain_slot.fetch_max(tip, Relaxed) {
+            self.health.last_indexed_unix_ms.store(now_ms(), Relaxed);
+        }
         Ok(applied)
     }
 
@@ -575,6 +602,39 @@ mod tests {
             settle().await;
         }
         assert_eq!(chain.0.lock().unwrap().subscribes, 1);
+    }
+
+    /// A node whose finalized slot stands still is not "caught up".
+    #[tokio::test]
+    async fn frozen_node_does_not_reset_the_lag() {
+        let chain = Arc::new(FakeChain::new());
+        chain.push(recovery_tx(1, 101, pk(1), false));
+        let (_, ix) = setup(chain.clone(), 0).await;
+        ix.gap_fill().await.unwrap();
+        ix.health
+            .last_indexed_unix_ms
+            .store(now_ms() - 400_000, Relaxed);
+        ix.gap_fill().await.unwrap();
+        assert!(ix.health.lag_secs().unwrap() >= 400);
+        chain.0.lock().unwrap().slot += 1;
+        ix.gap_fill().await.unwrap();
+        assert!(ix.health.lag_secs().unwrap() < 5);
+    }
+
+    /// The node no longer has the transaction the index stopped at: what it
+    /// lists may have a hole, so nothing is applied and the cursor stays.
+    #[tokio::test]
+    async fn pruned_history_fails_instead_of_leaving_a_hole() {
+        let chain = Arc::new(FakeChain::new());
+        chain.push(recovery_tx(1, 101, pk(1), false));
+        let (store, ix) = setup(chain.clone(), 0).await;
+        ix.gap_fill().await.unwrap();
+        let cursor = store.cursor().await.unwrap();
+        chain.0.lock().unwrap().txs.clear();
+        chain.push(recovery_tx(3, 300, pk(3), false));
+        let e = format!("{:#}", ix.gap_fill().await.unwrap_err());
+        assert!(e.contains("history"), "{e}");
+        assert_eq!(store.cursor().await.unwrap(), cursor);
     }
 
     #[tokio::test]

@@ -47,6 +47,7 @@ pub trait Chain: Send + Sync + 'static {
         &self,
         before: Option<Signature>,
         until: Option<Signature>,
+        limit: usize,
     ) -> Result<Vec<SigInfo>>;
     /// `getTransaction` at `finalized`; `None` if the node does not have it.
     async fn transaction(&self, signature: &Signature) -> Result<Option<RpcTransaction>>;
@@ -58,6 +59,8 @@ pub trait Chain: Send + Sync + 'static {
     async fn stake_sets(&self) -> Result<Vec<Vec<u8>>>;
     /// Every `FalconKey` account's data, with the slot it was read at.
     async fn falcon_keys(&self) -> Result<(u64, Vec<Vec<u8>>)>;
+    /// The oldest slot the node still has the block of.
+    async fn first_available_block(&self) -> Result<u64>;
     /// Notes from `logsSubscribe` for the program at `finalized`. The
     /// channel closes when the subscription fails; dropping the receiver
     /// ends the subscription.
@@ -165,6 +168,7 @@ impl Chain for RpcChain {
         &self,
         before: Option<Signature>,
         until: Option<Signature>,
+        limit: usize,
     ) -> Result<Vec<SigInfo>> {
         #[derive(Deserialize)]
         struct Wire {
@@ -172,7 +176,7 @@ impl Chain for RpcChain {
             slot: u64,
             err: Option<Value>,
         }
-        let mut cfg = json!({"limit": SIGNATURE_PAGE, "commitment": "finalized"});
+        let mut cfg = json!({"limit": limit, "commitment": "finalized"});
         if let Some(b) = before {
             cfg["before"] = json!(b.to_string());
         }
@@ -209,6 +213,10 @@ impl Chain for RpcChain {
     async fn slot(&self) -> Result<u64> {
         self.call("getSlot", json!([{"commitment": "finalized"}]))
             .await
+    }
+
+    async fn first_available_block(&self) -> Result<u64> {
+        self.call("getFirstAvailableBlock", json!([])).await
     }
 
     async fn epoch_schedule(&self) -> Result<EpochSchedule> {
@@ -286,21 +294,31 @@ impl Chain for RpcChain {
 /// connection alive (the pong is a frame) and a dead one fails a write.
 pub const PING_EVERY: Duration = Duration::from_secs(20);
 
+/// How long connecting and subscribing may take.
+pub const SUBSCRIBE_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// `logsSubscribe` for the program on `url`. The reader task ends, closing
 /// the socket, when the websocket fails or the receiver is dropped.
 pub async fn subscribe_ws(url: &str, ping_every: Duration) -> Result<mpsc::Receiver<Note>> {
     use tokio_tungstenite::tungstenite::Message;
-    // The URL may carry an API key: keep it out of the error.
-    let (mut ws, _) = tokio_tungstenite::connect_async(url)
-        .await
-        .map_err(|e| anyhow!("websocket connect failed: {}", ws_error(&e)))?;
     let sub = json!({
         "jsonrpc": "2.0", "id": 1, "method": "logsSubscribe",
         "params": [{"mentions": [program()]}, {"commitment": "finalized"}]
     });
-    ws.send(Message::text(sub.to_string()))
-        .await
-        .map_err(|e| anyhow!("websocket send failed: {}", ws_error(&e)))?;
+    // Bounded: a server that accepts TCP and never answers the upgrade would
+    // stop the indexer's loop, which waits for this.
+    let mut ws = tokio::time::timeout(SUBSCRIBE_TIMEOUT, async {
+        // The URL may carry an API key: keep it out of the error.
+        let (mut ws, _) = tokio_tungstenite::connect_async(url)
+            .await
+            .map_err(|e| anyhow!("websocket connect failed: {}", ws_error(&e)))?;
+        ws.send(Message::text(sub.to_string()))
+            .await
+            .map_err(|e| anyhow!("websocket send failed: {}", ws_error(&e)))?;
+        Ok::<_, anyhow::Error>(ws)
+    })
+    .await
+    .map_err(|_| anyhow!("websocket connect timed out"))??;
     let (tx, rx) = mpsc::channel(64);
     tokio::spawn(async move {
         let mut ping =
@@ -400,6 +418,7 @@ pub mod fake {
             &self,
             before: Option<Signature>,
             until: Option<Signature>,
+            limit: usize,
         ) -> Result<Vec<SigInfo>> {
             let g = self.0.lock().unwrap();
             let newest_first = g.txs.iter().rev();
@@ -411,7 +430,7 @@ pub mod fake {
                     started = Some(s) == before;
                     continue;
                 }
-                if Some(s) == until || out.len() == g.page {
+                if Some(s) == until || out.len() == g.page.min(limit) {
                     break;
                 }
                 out.push(SigInfo {
@@ -430,6 +449,10 @@ pub mod fake {
 
         async fn slot(&self) -> Result<u64> {
             Ok(self.0.lock().unwrap().slot)
+        }
+
+        async fn first_available_block(&self) -> Result<u64> {
+            Ok(0)
         }
 
         async fn epoch_schedule(&self) -> Result<EpochSchedule> {
@@ -464,6 +487,20 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(3), f)
             .await
             .unwrap_or_else(|_| panic!("timed out: {what}"))
+    }
+
+    /// A server that accepts TCP and never answers the upgrade.
+    #[tokio::test(start_paused = true)]
+    async fn websocket_handshake_times_out() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let r = tokio::time::timeout(
+            Duration::from_secs(60),
+            subscribe_ws(&url, Duration::from_secs(20)),
+        )
+        .await
+        .expect("still waiting after 60 s");
+        assert!(format!("{:#}", r.unwrap_err()).contains("timed out"));
     }
 
     #[tokio::test]
