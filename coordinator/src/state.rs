@@ -660,9 +660,28 @@ impl Inner {
     }
 
     /// Drops candidates (and per-vote window counts) more than
-    /// `CANDIDATE_LIFETIME` slots behind `current_slot`.
+    /// `CANDIDATE_LIFETIME` slots behind `current_slot`. A `Pending` or
+    /// `FinalOffchain` one is published as `Expired` first, so the stream
+    /// never leaves it open.
     pub fn purge(&mut self, current_slot: u64) {
         let oldest = current_slot.saturating_sub(CANDIDATE_LIFETIME);
+        let aged: Vec<CandidateKey> = self
+            .candidates
+            .range(..(oldest, [0; 32]))
+            .filter(|(_, c)| {
+                matches!(
+                    c.status,
+                    CheckpointState::Pending | CheckpointState::FinalOffchain
+                )
+            })
+            .map(|(k, _)| *k)
+            .collect();
+        for k in aged {
+            if let Some(c) = self.candidates.get_mut(&k) {
+                c.status = CheckpointState::Expired;
+            }
+            self.publish(&k, None);
+        }
         self.candidates = self.candidates.split_off(&(oldest, [0; 32]));
         let candidates = &self.candidates;
         self.finalize_failures
@@ -771,5 +790,53 @@ mod tests {
         assert_eq!(left, vec![127, 1000]);
         assert!(!g.vote_windows.contains_key(&(v, 0)));
         assert!(g.vote_windows.contains_key(&(v, 1)));
+    }
+
+    fn aged(
+        status: CheckpointState,
+    ) -> (
+        Inner,
+        tokio::sync::broadcast::Receiver<afterglow_core::api::CheckpointEvent>,
+    ) {
+        let mut g = Inner::default();
+        let rx = g.events.subscribe();
+        g.candidates.insert(
+            (63, [0; 32]),
+            Candidate {
+                message: [0; MESSAGE_LEN],
+                epoch: 0,
+                total_stake: 1,
+                signers: BTreeMap::new(),
+                signed_stake: 0,
+                status,
+            },
+        );
+        g.purge(63 + CANDIDATE_LIFETIME + 1);
+        assert!(g.candidates.is_empty());
+        (g, rx)
+    }
+
+    #[test]
+    fn purged_pending_candidate_emits_expired() {
+        let (_g, mut rx) = aged(CheckpointState::Pending);
+        assert_eq!(rx.try_recv().unwrap().state, CheckpointState::Expired);
+    }
+
+    #[test]
+    fn purged_final_offchain_candidate_emits_expired() {
+        let (_g, mut rx) = aged(CheckpointState::FinalOffchain);
+        assert_eq!(rx.try_recv().unwrap().state, CheckpointState::Expired);
+    }
+
+    #[test]
+    fn purged_settled_candidates_emit_nothing() {
+        for st in [
+            CheckpointState::Finalized,
+            CheckpointState::Superseded,
+            CheckpointState::Expired,
+        ] {
+            let (_g, mut rx) = aged(st);
+            assert!(rx.try_recv().is_err());
+        }
     }
 }
