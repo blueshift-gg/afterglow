@@ -33,6 +33,10 @@ pub struct Metrics {
     pub posts_ok: AtomicU64,
     /// Attestations the coordinator permanently rejected (not retried).
     pub posts_rejected: AtomicU64,
+    /// Attestations the coordinator found stale (`NotNewerThanLatest` or
+    /// `TooOld`: already at or below its `Latest`, or too old to open). Not a
+    /// failure: normal when re-posting after a coordinator restart.
+    pub posts_stale: AtomicU64,
     /// Failed delivery attempts (each retry counts).
     pub posts_failed: AtomicU64,
     /// Attestations dropped because they became `CANDIDATE_LIFETIME` (448)
@@ -76,6 +80,12 @@ impl Metrics {
                 "counter",
                 "Attestations permanently rejected by the coordinator.",
                 &self.posts_rejected,
+            ),
+            (
+                "posts_stale",
+                "counter",
+                "Attestations the coordinator found stale (not newer than Latest, or too old); benign.",
+                &self.posts_stale,
             ),
             (
                 "posts_failed",

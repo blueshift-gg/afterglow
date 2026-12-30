@@ -346,7 +346,9 @@ metrics_bind = "127.0.0.1:9464"                # /health and /metrics (this defa
 ```
 
 Metrics (`afterglow_sidecar_*`): `windows_signed`, `posts_ok`,
-`posts_failed` (each failed attempt), `posts_rejected`, `posts_expired`,
+`posts_failed` (each failed attempt), `posts_rejected`, `posts_stale` (422
+`NotNewerThanLatest` or `TooOld`: benign, common after a coordinator
+restart, not counted as rejected), `posts_expired`,
 `last_root_slot`, `pending_reregister`, `key_mismatch`, `reposts`,
 `rooted_check_waits`. `/health` returns 503 if the finalized tip has not
 advanced in 30 s, or if checkpoints have waited on the rooted check for

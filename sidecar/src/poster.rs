@@ -23,6 +23,9 @@ pub enum PostOutcome {
     Expired,
     /// The coordinator permanently rejected it (4xx other than 408/409/425/429).
     Rejected,
+    /// The coordinator found it stale (422 `NotNewerThanLatest` or `TooOld`):
+    /// nothing to deliver, not an error.
+    Stale,
     /// The run loop exited (shutdown) before delivery finished.
     Abandoned,
 }
@@ -32,6 +35,18 @@ pub enum PostOutcome {
 /// stake set is not published yet). Any other 4xx is permanent.
 pub fn retryable(status: reqwest::StatusCode) -> bool {
     status.is_server_error() || matches!(status.as_u16(), 408 | 425 | 429)
+}
+
+/// Whether a 422 body (`{"code": ..}`) says the attestation is stale: at or
+/// below the coordinator's `Latest`, or too old to open. Expected for most
+/// kept posts re-sent after a coordinator restart.
+fn is_stale(body: &str) -> bool {
+    #[derive(Deserialize)]
+    struct Err {
+        code: String,
+    }
+    serde_json::from_str::<Err>(body)
+        .is_ok_and(|e| matches!(e.code.as_str(), "NotNewerThanLatest" | "TooOld"))
 }
 
 /// True if an attestation for `slot` is too old to send when the newest
@@ -412,6 +427,14 @@ async fn deliver(ctx: Ctx, p: AttestationPost) -> PostOutcome {
             Ok(r) if !retryable(r.status()) => {
                 let status = r.status();
                 let body = r.text().await.unwrap_or_default();
+                if status == reqwest::StatusCode::UNPROCESSABLE_ENTITY && is_stale(&body) {
+                    metrics.posts_stale.fetch_add(1, Relaxed);
+                    tracing::info!(
+                        slot = p.slot,
+                        "attestation is stale at the coordinator; done"
+                    );
+                    return PostOutcome::Stale;
+                }
                 metrics.posts_rejected.fetch_add(1, Relaxed);
                 tracing::error!(slot = p.slot, %status, body = %body.chars().take(500).collect::<String>(), "attestation rejected by the coordinator; not retrying");
                 return PostOutcome::Rejected;
@@ -603,6 +626,44 @@ mod tests {
             assert_eq!(hits, 1, "{status}: exactly one request");
             assert_eq!(m.posts_rejected.load(Relaxed), 1);
             assert_eq!(m.posts_ok.load(Relaxed), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn stale_reposts_are_not_rejections() {
+        for (code, stale) in [
+            ("NotNewerThanLatest", true),
+            ("TooOld", true),
+            ("BadSignature", false),
+        ] {
+            let hits = Arc::new(AtomicUsize::new(0));
+            let h = hits.clone();
+            let app = Router::new().route(
+                "/v1/attestations",
+                post(move |Json(_p): Json<AttestationPost>| {
+                    h.fetch_add(1, Relaxed);
+                    async move {
+                        (
+                            StatusCode::UNPROCESSABLE_ENTITY,
+                            Json(serde_json::json!({"code": code, "message": "m"})),
+                        )
+                    }
+                }),
+            );
+            let url = serve(app).await;
+            let (_tip_tx, tip) = watch::channel(100);
+            let (mut p, m) = poster(&url, tip);
+            p.post(sample(63)).unwrap();
+            let out = p.tasks.remove(&63).unwrap().await.unwrap();
+            assert_eq!(hits.load(Relaxed), 1, "{code}: not retried");
+            let want = if stale {
+                PostOutcome::Stale
+            } else {
+                PostOutcome::Rejected
+            };
+            assert_eq!(out, want, "{code}");
+            assert_eq!(m.posts_stale.load(Relaxed), stale as u64, "{code}");
+            assert_eq!(m.posts_rejected.load(Relaxed), !stale as u64, "{code}");
         }
     }
 
