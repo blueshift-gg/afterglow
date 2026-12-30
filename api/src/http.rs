@@ -597,7 +597,7 @@ pub async fn serve_until(
 
 /// Every route of [`router`] as `(method, path)`: the one list the router
 /// is built from and the OpenAPI document is checked against.
-pub const ROUTES: [(&str, &str); 7] = [
+pub const ROUTES: [(&str, &str); 8] = [
     ("get", "/health"),
     ("get", "/metrics"),
     ("get", "/v1/summary"),
@@ -605,6 +605,7 @@ pub const ROUTES: [(&str, &str); 7] = [
     ("get", "/v1/validators/{vote}"),
     ("get", "/v1/checkpoints"),
     ("get", "/v1/checkpoints/{slot}"),
+    ("get", "/v1/stream"),
 ];
 
 fn handler(method: &str, path: &str) -> axum::routing::MethodRouter<Arc<App>> {
@@ -616,6 +617,7 @@ fn handler(method: &str, path: &str) -> axum::routing::MethodRouter<Arc<App>> {
         ("get", "/v1/validators/{vote}") => get(validator),
         ("get", "/v1/checkpoints") => get(checkpoints),
         ("get", "/v1/checkpoints/{slot}") => get(checkpoint),
+        ("get", "/v1/stream") => get(crate::stream::stream),
         _ => unreachable!("ROUTES lists {method} {path} without a handler"),
     }
 }

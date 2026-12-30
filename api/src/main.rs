@@ -65,6 +65,12 @@ async fn main() -> Result<()> {
         }
     });
 
+    tokio::spawn(afterglow_api::stream::relay(
+        cfg.coordinator_url.clone(),
+        hub.clone(),
+        health.clone(),
+    ));
+
     let app = Arc::new(App::new(store, keys, health, hub));
     let listener = tokio::net::TcpListener::bind(("0.0.0.0", cfg.port)).await?;
     tracing::info!(port = cfg.port, from_slot = cfg.index_from_slot, "serving");

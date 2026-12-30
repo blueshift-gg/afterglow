@@ -73,7 +73,7 @@ processed transaction.";
 #[derive(OpenApi)]
 #[openapi(
     info(title = "Afterglow API", license(name = "See the repository")),
-    paths(health, metrics, summary, validators, validator, checkpoints, checkpoint),
+    paths(health, metrics, summary, validators, validator, checkpoints, checkpoint, stream),
     components(schemas(
         Summary,
         Validator,
@@ -239,3 +239,29 @@ fn checkpoints() {}
     ))]
 #[allow(dead_code)]
 fn checkpoint() {}
+
+/// Live checkpoint stream (Server-Sent Events)
+///
+/// The network coordinator's `/v1/stream`, passed through so clients need
+/// only the API. A long-lived `text/event-stream`; every event is named
+/// `checkpoint` and its `data` is a `CheckpointEvent` as JSON, exactly as the
+/// coordinator sent it. It covers checkpoints still collecting signatures
+/// (`pending`), final offchain (`final_offchain`: verified signatures hold 60%
+/// of the epoch's stake, no transaction yet) and their end (`finalized`,
+/// `expired`, `superseded`), including competing bank hashes at one slot,
+/// which the program never finalizes but an offchain viewer sees as a
+/// split. Unlike the coordinator's, a new subscriber first receives the
+/// latest event of every candidate the API holds (one per `(slot,
+/// message_hash)`, kept 448 slots behind the newest slot seen), then live
+/// events. The API holds one connection to the coordinator and reconnects
+/// with backoff (1 s doubling to 30 s) when it drops or is silent for 45 s;
+/// subscribers stay connected meanwhile and hear nothing until it is back
+/// (`/health` is red). Events go through a broadcast channel of 1024 per
+/// subscriber: one that falls further behind skips what it missed. A
+/// keep-alive comment is sent every 15 s of silence. Finalized history is
+/// served from chain by `/v1/checkpoints`, not from this stream.
+#[utoipa::path(get, path = "/v1/stream", tag = "checkpoints", responses(
+    (status = 200, description = "SSE stream. Each event is `event: checkpoint` with a `CheckpointEvent` as `data`.", content_type = "text/event-stream", body = CheckpointEvent),
+))]
+#[allow(dead_code)]
+fn stream() {}
