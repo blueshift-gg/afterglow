@@ -22,9 +22,10 @@
 //! from the `slot_completed` bank hash of the same block.
 
 use std::collections::{HashMap, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::Arc;
+use std::time::Duration;
 
 use afterglow_core::{closes_window, Attestation};
 use anyhow::{anyhow, bail, ensure, Context, Result};
@@ -42,6 +43,10 @@ const KEEP_SLOTS: u64 = 2048;
 /// forgotten even without a root (a finality stall). A walk that reaches a
 /// forgotten block stops there, which only leaves windows unsigned.
 const BLOCK_WINDOW: u64 = 4096;
+/// A failed tap is restarted after this delay, doubling per failure up to
+/// `BACKOFF_MAX`; a tap that says hello and delivers a root resets it.
+pub const BACKOFF_MIN: Duration = Duration::from_secs(3);
+pub const BACKOFF_MAX: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Copy, Debug)]
 struct Block {
@@ -73,10 +78,19 @@ pub enum Reset {
 #[derive(Debug)]
 pub struct Failure(pub Reset, pub anyhow::Error);
 
+/// A string from the tap made safe to log: control characters (newlines,
+/// escape sequences, C1 controls, NUL) removed and at most 128 characters,
+/// so the tap cannot forge log lines or drive a terminal.
+fn sanitize(s: &str) -> String {
+    s.chars().filter(|c| !c.is_control()).take(128).collect()
+}
+
 /// What one tap stream has told us so far.
 #[derive(Default)]
 struct Chain {
     hello: bool,
+    /// The tap's Firedancer version, sanitized.
+    fd_version: String,
     genesis: Option<Hash>,
     blocks: HashMap<Hash, Block>,
     /// The newest root: (slot, block id).
@@ -103,7 +117,8 @@ impl Chain {
                         "tap format version {format_version}, this sidecar reads {FORMAT_VERSION}"
                     )));
                 }
-                tracing::info!(fd_version, ?genesis_hash, "tap attached");
+                self.fd_version = sanitize(&fd_version);
+                tracing::info!(fd_version = %self.fd_version, genesis_hash = ?genesis_hash.map(|g| bs58::encode(g).into_string()), "tap attached");
                 self.hello = true;
                 self.genesis = genesis_hash;
             }
@@ -274,6 +289,64 @@ impl Chain {
     }
 }
 
+/// Checks that `afterglow-fd-tap` can be trusted before the sidecar runs it.
+/// The sidecar typically runs as root and signs whatever the tap reports, so
+/// anyone who can replace the binary can make it sign. After resolving
+/// symlinks, the file must be a regular file owned by root or by this
+/// process's user and not writable by group or others, and so must every
+/// directory from it up to `/` (a directory that others can write lets them
+/// swap the file). A root-owned sticky directory such as `/tmp` is allowed:
+/// there nobody can rename or replace an entry they do not own. Returns the
+/// resolved path, which is what gets run.
+pub fn trusted_tap(path: &Path) -> Result<PathBuf> {
+    trusted_tap_as(path, unsafe { libc::geteuid() })
+}
+
+fn trusted_tap_as(path: &Path, uid: u32) -> Result<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    let real = path
+        .canonicalize()
+        .with_context(|| format!("fd_tap_path {}", path.display()))?;
+    let refuse = |what: &Path, why: String| {
+        anyhow!(
+            "refusing to run the tap {}: {} {why}; install it root-owned and read-only, e.g. \
+             `install -o root -g root -m 0755 afterglow-fd-tap /usr/local/bin/`",
+            real.display(),
+            what.display()
+        )
+    };
+    let meta = std::fs::metadata(&real).with_context(|| format!("reading {}", real.display()))?;
+    if !meta.is_file() {
+        return Err(refuse(&real, "is not a regular file".into()));
+    }
+    let mut at = Some(real.as_path());
+    while let Some(p) = at {
+        let m = if p == real {
+            meta.clone()
+        } else {
+            std::fs::metadata(p)?
+        };
+        if m.uid() != 0 && m.uid() != uid {
+            return Err(refuse(
+                p,
+                format!("is owned by uid {}, not root or {uid}", m.uid()),
+            ));
+        }
+        let sticky_root_dir = m.is_dir() && m.uid() == 0 && m.mode() & 0o1000 != 0;
+        if m.mode() & 0o022 != 0 && !sticky_root_dir {
+            return Err(refuse(
+                p,
+                format!(
+                    "is writable by group or others (mode {:o})",
+                    m.mode() & 0o7777
+                ),
+            ));
+        }
+        at = p.parent();
+    }
+    Ok(real)
+}
+
 /// One running tap: its records, then how it ended.
 pub type Stream = mpsc::Receiver<Result<Record, Failure>>;
 /// Starts a tap: its stream, and its process if it is one (to kill and reap).
@@ -285,6 +358,11 @@ pub struct Firedancer {
     child: Option<Child>,
     chain: Chain,
     metrics: Arc<Metrics>,
+    /// Restart delays: (first, cap), the next one, and when the next tap
+    /// may start.
+    backoff: (Duration, Duration),
+    delay: Duration,
+    next_spawn: Option<tokio::time::Instant>,
 }
 
 impl Firedancer {
@@ -296,7 +374,18 @@ impl Firedancer {
             child: None,
             chain: Chain::default(),
             metrics,
+            backoff: (BACKOFF_MIN, BACKOFF_MAX),
+            delay: BACKOFF_MIN,
+            next_spawn: None,
         }
+    }
+
+    /// Restart delays other than the default 3 s doubling to 60 s.
+    #[cfg(test)]
+    pub fn with_backoff(mut self, first: Duration, cap: Duration) -> Self {
+        self.backoff = (first, cap);
+        self.delay = first;
+        self
     }
 
     /// Spawns `afterglow-fd-tap --config <fd_config> tap` each time a stream
@@ -360,6 +449,12 @@ impl Firedancer {
             }
         }
         self.chain = Chain::default();
+        self.next_spawn = Some(tokio::time::Instant::now() + self.delay);
+        tracing::warn!(
+            delay_s = self.delay.as_secs_f32(),
+            "restarting the tap after a delay"
+        );
+        self.delay = (self.delay * 2).min(self.backoff.1);
         self.metrics.source_down.store(1, Relaxed);
         self.metrics.fd_session_resets.fetch_add(1, Relaxed);
         if f.0 == Reset::BankHashMismatch {
@@ -372,6 +467,16 @@ impl Firedancer {
     /// Apply every record the tap has delivered so far.
     async fn drain(&mut self) -> Result<()> {
         if self.stream.is_none() {
+            if let Some(at) = self.next_spawn {
+                let now = tokio::time::Instant::now();
+                if now < at {
+                    bail!(
+                        "restarting the tap in {:.1} s (backoff after a failure)",
+                        (at - now).as_secs_f32()
+                    );
+                }
+            }
+            self.next_spawn = None;
             self.metrics.fd_tap_starts.fetch_add(1, Relaxed);
             let (stream, child) = (self.spawn)()?;
             self.stream = Some(stream);
@@ -394,6 +499,9 @@ impl Firedancer {
         }
         if self.chain.hello {
             self.metrics.source_down.store(0, Relaxed);
+            if self.chain.root.is_some() {
+                self.delay = self.backoff.0; // healthy: hello and a root
+            }
         }
         Ok(())
     }
@@ -501,6 +609,7 @@ pub mod tests {
                 }),
                 metrics,
             )
+            .with_backoff(Duration::ZERO, Duration::ZERO)
         }
         pub fn count(&self) -> usize {
             self.txs.lock().unwrap().len()
@@ -740,6 +849,148 @@ pub mod tests {
             .expect("the chain hung")
     }
 
+    /// A failing tap is restarted after 3 s, then 6, 12, 24, 48 and at most
+    /// 60 s; health stays red meanwhile; a tap that says hello and roots
+    /// resets the delay.
+    #[tokio::test(start_paused = true)]
+    async fn fd_tap_respawn_backs_off() {
+        use std::time::Duration;
+        let taps = Taps::default();
+        let m = Arc::new(Metrics::default());
+        let mut fd = taps
+            .source(m.clone())
+            .with_backoff(BACKOFF_MIN, BACKOFF_MAX);
+        assert!(fd.finalized(None, 0).await.is_err());
+        assert_eq!(taps.count(), 1);
+        let mut n = 1;
+        for delay in [3u64, 6, 12, 24, 48, 60, 60] {
+            taps.end("tap exited (exit status: 1)");
+            assert!(fd.finalized(None, 0).await.is_err()); // the session ends
+            tokio::time::advance(Duration::from_millis(delay * 1000 - 100)).await;
+            let e = fd.finalized(None, 0).await.unwrap_err();
+            assert!(e.to_string().contains("restarting the tap in"), "{e:#}");
+            assert_eq!(taps.count(), n, "respawned before {delay} s");
+            assert_eq!(m.source_down.load(Relaxed), 1, "health stays red");
+            tokio::time::advance(Duration::from_millis(100)).await;
+            assert!(fd.finalized(None, 0).await.is_err()); // spawned, no hello yet
+            n += 1;
+            assert_eq!(taps.count(), n, "not respawned after {delay} s");
+        }
+        // A healthy tap: hello and a root. Its failure waits 3 s again.
+        taps.send([hello(), completed(10, 9), root(10)]);
+        assert!(fd.finalized(None, 0).await.is_ok());
+        assert_eq!(m.source_down.load(Relaxed), 0);
+        taps.end("tap exited");
+        assert!(fd.finalized(None, 0).await.is_err());
+        tokio::time::advance(Duration::from_millis(2900)).await;
+        assert!(fd.finalized(None, 0).await.is_err());
+        assert_eq!(taps.count(), n);
+        tokio::time::advance(Duration::from_millis(100)).await;
+        assert!(fd.finalized(None, 0).await.is_err());
+        assert_eq!(taps.count(), n + 1);
+        // A hello alone is not healthy yet: the delay keeps growing.
+        taps.send([hello()]);
+        assert!(fd.finalized(None, 0).await.is_err());
+        taps.end("tap exited");
+        assert!(fd.finalized(None, 0).await.is_err());
+        tokio::time::advance(Duration::from_millis(5900)).await;
+        assert!(fd.finalized(None, 0).await.is_err());
+        assert_eq!(taps.count(), n + 1, "hello alone reset the backoff");
+    }
+
+    fn tap_file(mode: u32) -> (tempfile::TempDir, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let tap = dir.path().join("afterglow-fd-tap");
+        std::fs::write(&tap, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&tap, std::fs::Permissions::from_mode(mode)).unwrap();
+        (dir, tap)
+    }
+
+    fn me() -> u32 {
+        unsafe { libc::geteuid() }
+    }
+
+    #[test]
+    fn fd_tap_accepts_owned_readonly() {
+        let (dir, tap) = tap_file(0o755);
+        let ok = trusted_tap_as(&tap, me()).unwrap();
+        assert_eq!(ok, tap.canonicalize().unwrap());
+        // Through a symlink: the real file is checked and returned.
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&tap, &link).unwrap();
+        assert_eq!(
+            trusted_tap_as(&link, me()).unwrap(),
+            tap.canonicalize().unwrap()
+        );
+        // Root-owned system binaries are fine for any sidecar user.
+        assert!(trusted_tap_as(Path::new("/bin/sh"), me()).is_ok());
+    }
+
+    #[test]
+    fn fd_tap_rejects_world_writable() {
+        use std::os::unix::fs::PermissionsExt;
+        for mode in [0o757, 0o775, 0o777] {
+            let (_dir, tap) = tap_file(mode);
+            let e = trusted_tap_as(&tap, me()).unwrap_err();
+            assert!(
+                format!("{e:#}").contains("writable by group or others"),
+                "{mode:o}: {e:#}"
+            );
+        }
+        // A writable directory on the way: anyone could swap the file.
+        let (dir, tap) = tap_file(0o755);
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
+        let e = trusted_tap_as(&tap, me()).unwrap_err();
+        assert!(
+            format!("{e:#}").contains(&dir.path().canonicalize().unwrap().display().to_string()),
+            "{e:#}"
+        );
+        assert!(
+            format!("{e:#}").contains("writable by group or others"),
+            "{e:#}"
+        );
+        // Missing file.
+        assert!(trusted_tap_as(&dir.path().join("nope"), me()).is_err());
+        // A directory is not a tap.
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(trusted_tap_as(dir.path(), me()).is_err());
+    }
+
+    /// Without root the test cannot chown a file to another user, so it asks
+    /// the check to trust another uid instead: then the file (and the temp
+    /// directories, owned by the test's user) are foreign-owned.
+    #[test]
+    fn fd_tap_rejects_foreign_owner() {
+        let (_dir, tap) = tap_file(0o755);
+        let other = me().wrapping_add(4242);
+        let e = trusted_tap_as(&tap, other).unwrap_err();
+        assert!(format!("{e:#}").contains("owned by uid"), "{e:#}");
+        assert!(format!("{e:#}").contains("not root or"), "{e:#}");
+    }
+
+    #[test]
+    fn fd_tap_strings_are_sanitized_before_logging() {
+        assert_eq!(sanitize("26.12.2 (afdbf90)"), "26.12.2 (afdbf90)");
+        assert_eq!(
+            sanitize("v1\x1b[2J\r\nFAKE LOG LINE\u{7}\u{9b}31m\0end"),
+            "v1[2JFAKE LOG LINE31mend"
+        );
+        assert_eq!(sanitize(&"x".repeat(500)).len(), 128);
+        let (chain, r) = apply_all(vec![]);
+        assert!(r.is_ok());
+        assert_eq!(chain.fd_version, "test");
+        let mut chain = Chain::default();
+        chain
+            .apply(Record::Hello {
+                format_version: FORMAT_VERSION,
+                genesis_hash: None,
+                fd_version: "ok\nINFO forged".into(),
+            })
+            .unwrap();
+        assert_eq!(chain.fd_version, "okINFO forged");
+    }
+
     #[test]
     fn fd_cyclic_parent_chain_ends_session() {
         // 10 names 9 as parent, and 9 names 10's block as its parent.
@@ -868,7 +1119,8 @@ pub mod tests {
             ),
         );
         let m = Arc::new(Metrics::default());
-        let mut fd = Firedancer::process(tap, "/etc/fd.toml".into(), m.clone());
+        let mut fd = Firedancer::process(tap, "/etc/fd.toml".into(), m.clone())
+            .with_backoff(std::time::Duration::ZERO, std::time::Duration::ZERO);
         let e = until_err(&mut fd).await;
         assert!(format!("{e:#}").contains("BadRecord"), "{e:#}");
         let first = std::fs::read_to_string(&pids).unwrap();

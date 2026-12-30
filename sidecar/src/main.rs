@@ -293,6 +293,8 @@ async fn run(cfg: Config) -> Result<()> {
                 Client::Firedancer => {
                     let tap = cfg.fd_tap_path.clone().context("`fd_tap_path` is required")?;
                     let fd = cfg.fd_config_path.clone().context("`fd_config_path` is required")?;
+                    // The tap's output is signed: refuse a binary others could replace.
+                    let tap = source::firedancer::trusted_tap(&tap)?;
                     let mut source = Firedancer::process(tap, fd, metrics.clone());
                     run_loop(&mut source, &signer, &mut mark, &mut poster, &tip_tx, &metrics).await
                 }

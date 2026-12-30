@@ -162,6 +162,7 @@ dependencies = [
  "bs58",
  "clap",
  "hex",
+ "libc",
  "pqcrypto-falcon",
  "pqcrypto-traits",
  "reqwest",
