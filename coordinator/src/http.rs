@@ -460,6 +460,9 @@ fn handler<C: Chain>(method: &str, path: &str) -> axum::routing::MethodRouter<Ar
 /// The coordinator's routes, plus `GET /openapi.json` and the Swagger UI at
 /// `/docs` (see [`crate::openapi`]).
 pub fn router<C: Chain>(app: Arc<App<C>>) -> Router {
+    // Every route must go through `ROUTES`: axum cannot list a router's
+    // routes, so a route added here directly would be missing from the
+    // OpenAPI document and from the test that checks it.
     ROUTES
         .iter()
         .fold(Router::new(), |r, (m, p)| r.route(p, handler::<C>(m, p)))

@@ -113,8 +113,8 @@ pub fn docs_router() -> Router {
 
 /// Liveness and readiness
 ///
-/// Answers 200 `ok` while the coordinator is healthy. Each call refreshes the
-/// tip from RPC. It answers 503 with a plain-text reason when RPC has shown no
+/// Answers 200 `ok` while the coordinator is healthy. Each call reads the tip
+/// (from the cache, refreshed from RPC once it is older than its TTL). It answers 503 with a plain-text reason when RPC has shown no
 /// new slot for `slot_stale_after` (60 s by default) or, when the coordinator
 /// has a payer, when the payer's balance is below `low_balance_lamports`.
 /// A failed balance read alone does not turn it red: RPC that stays down fails
@@ -128,11 +128,19 @@ fn health() {}
 
 /// Prometheus metrics
 ///
-/// Text exposition format (version 0.0.4) of the coordinator's counters and
-/// gauges: accepted attestations, rejections by code, candidates held,
-/// finalizations, equivocations (two messages signed for one slot by one
-/// vote), Falcon key refetches and the payer's balance. Reads in-memory
-/// counters; the number of candidates is refreshed at scrape time.
+/// Text exposition format (version 0.0.4), all prefixed `afterglow_coordinator_`.
+/// Counters: `attestations_accepted_total`; `attestations_rejected_total`
+/// (one series per rejection code, label `code`); `falcon_key_refetches_total`
+/// (signature checks that failed with the cached key and triggered a refetch);
+/// `equivocations_total` (a vote signed a second message for a slot it had
+/// signed); `finalized_total` (quorums the finalizer made final);
+/// `finalize_giveups_total` (candidates given up after repeated failed
+/// finalization attempts); `tx_failures_total` (transactions that landed with an
+/// error); `epochs_without_stake_set_total` (epochs whose stake set was found
+/// missing, each counted once). Gauges: `candidates` (held now, set at scrape
+/// time); `finalize_latency_slots` (slots from the last finalized checkpoint to
+/// the tip when it finalized); `payer_balance_lamports` (as last read). All are
+/// in-memory atomics and reset on restart.
 #[utoipa::path(get, path = "/metrics", tag = "operations", responses(
     (status = 200, description = "Metrics in Prometheus text format.", content_type = "text/plain; version=0.0.4", body = String),
 ))]
@@ -160,23 +168,26 @@ fn metrics() {}
 ///    vote is not in it.
 /// 6. **Falcon key cache.** The vote's registered key is cached and refetched
 ///    after the key TTL (10 minutes by default). Fetches are rate limited per
-///    vote and globally (429 `RateLimited`). No key registered by the
-///    checkpoint slot is 404 `NotRegistered`.
+///    vote and globally (429 `RateLimited`). A vote with no Falcon key at all
+///    is 404 `NotRegistered`.
 /// 7. **Duplicates and the per-window cap.** A vote that already signed this
-///    candidate with its current key is a duplicate (409). A vote may sign at
-///    most 2 different candidates per 64-slot window: a third is 422
+///    candidate with its current key, with the same signature bytes, is a
+///    duplicate (409), answered without verifying. A vote may sign at most 2
+///    different candidates per 64-slot window: a third is 422
 ///    `TooManyCandidates`.
 /// 8. **Signature.** Falcon-512 verification against the cached key. If a
 ///    cached key fails it is refetched once in case it was rotated. A bad
-///    signature is 422 `BadSignature`.
-/// 9. **Store.** Under the state lock the key's generation is re-checked: if
-///    the key changed meanwhile the post is 503 `KeyChanged` (retry). Two
-///    messages from one vote for one slot are both kept and counted as
-///    equivocation.
+///    signature is 422 `BadSignature`. Then, if the key was registered after
+///    the checkpoint slot, 404 `NotRegistered`.
+/// 9. **Store.** Under the state lock the key's generation and the
+///    duplicate/cap checks are re-done: if the key changed meanwhile the post
+///    is 503 `KeyChanged` (retry). Two messages from one vote for one slot are
+///    both kept and counted as equivocation.
 ///
 /// **Stake accrues** per candidate `(slot, sha256(message))`: each verified
-/// signature adds its vote's stake once; a signature made under a key that
-/// was later replaced is dropped and re-counted when re-posted.
+/// signature adds its vote's stake once. When a vote posts again for the same
+/// candidate under a new key (its key was replaced), the signature made under
+/// the old key is replaced and its stake counted once.
 ///
 /// **Candidate states.** `pending` (under 60% of the epoch's stake, i.e.
 /// `signed*10000 < total*6000`) becomes `final_offchain` at 60%. The
@@ -213,24 +224,35 @@ fn post_attestation() {}
 /// Register a Falcon key (the coordinator pays)
 ///
 /// The body is the BLS-authorized registration the vote's authorized voter
-/// signed offline. The coordinator checks that the vote is in the current
-/// stake set (404 `NotStaked`), that it has no Falcon key yet (409
-/// `AlreadyRegistered`) and that the key and BLS hints are well formed and
-/// verify (422), then builds, signs with its payer and sends the program's
-/// register transaction, and waits for confirmation. A vote may have one
-/// registration or key action per epoch (429 `EpochLimit`) and callers are
-/// rate limited per IP (429 `RateLimited`). 503 when RPC is down, no stake set
-/// exists yet, or the coordinator has no payer. The payload only authorizes
-/// this registration: the coordinator cannot register anything else with it.
+/// signed offline. In order, the coordinator: requires a payer (503
+/// `NoPayer`); checks the Falcon key is a valid 897-byte key (400
+/// `BadEncoding`, 422 `BadFalconKey`); checks the vote is in the stake set of
+/// the current epoch, or of the previous epoch while the current one is not
+/// published yet (404 `NotStaked`, 503 `NoStakeSet`); checks the vote's
+/// BLS-authorized allowance for the epoch is unused (429 `EpochLimit`); checks
+/// the vote has no Falcon key yet (409 `AlreadyRegistered`); and checks the
+/// BLS signature and hints against the vote account's BLS key (422
+/// `NoBlsKey`, `BadSignature`). Then it takes a global rate-limit token, builds
+/// the program's register transaction, signs it with its payer, sends it and
+/// waits for confirmation. Callers are also rate limited per IP (429
+/// `RateLimited`).
+///
+/// **Allowance.** Each vote gets one BLS-authorized and one Falcon-signed paid
+/// submission per epoch. A registration uses the BLS one. It is released when
+/// the transaction is not confirmed (202 with `confirmed: false`) or cannot be
+/// sent, and stays used when the transaction fails onchain (422
+/// `TransactionFailed`), since that cost the payer a fee. Everything the
+/// program checks is checked first, so a request it would reject costs no fee
+/// and does not use the allowance.
 #[utoipa::path(post, path = "/v1/registrations", tag = "sidecar",
     request_body(content = SignedRegistration, description = "A Falcon key with the vote's BLS authorization."),
     responses(
         (status = 202, description = "Submitted. `confirmed` says whether it confirmed in time.", body = Submitted),
         (status = 400, description = "Malformed body.", body = ApiError),
-        (status = 404, description = "`NotStaked`.", body = ApiError),
+        (status = 404, description = "`NotStaked`: not in the epoch's stake set (or the previous epoch's, while the current one is not published).", body = ApiError),
         (status = 409, description = "`AlreadyRegistered`.", body = ApiError),
         (status = 422, description = "The program would reject it (bad BLS signature or hints, bad Falcon key, no BLS key), or it did reject the transaction.", body = ApiError),
-        (status = 429, description = "`RateLimited`, or `EpochLimit`: this vote already had a submission this epoch.", body = ApiError),
+        (status = 429, description = "`RateLimited`, or `EpochLimit`: this vote already used its BLS-authorized allowance this epoch.", body = ApiError),
         (status = 503, description = "RPC down, no stake set yet, or `NoPayer`.", body = ApiError),
     ))]
 #[allow(dead_code)]
@@ -239,23 +261,42 @@ fn post_registration() {}
 /// Submit a key action (the coordinator pays)
 ///
 /// `action.type` is `rotate`, `set_bls_recovery`, `cancel_reregister`,
-/// `finish_reregister` or `request_reregister`. The first three are signed by
-/// the vote's current Falcon key; `request_reregister` carries a
-/// BLS-authorized registration like `/v1/registrations`; `finish_reregister`
-/// completes a pending re-registration after its waiting period (422
-/// `TooEarly` before it). The coordinator checks the vote is staked and
-/// registered (404), checks the action's preconditions against the onchain
-/// key state (422: `NoPending`, `PendingMismatch`, `RecoveryDisabled`,
-/// `TooEarly` and so on), then submits the transaction with its payer. Same
-/// limits and 202 body as `/v1/registrations`.
+/// `finish_reregister` or `request_reregister`. `rotate`, `set_bls_recovery`
+/// and `cancel_reregister` are signed by the vote's current Falcon key.
+/// `request_reregister` carries a BLS-authorized registration (its `vote` must
+/// match the request's, else 400) and needs BLS recovery on. `finish_reregister`
+/// needs no signature: it completes the pending re-registration with the
+/// pending key once the delay has passed.
+///
+/// In order, the coordinator: requires a payer (503 `NoPayer`); parses the
+/// action (400 `BadEncoding`, 422 `BadFalconKey`); checks the vote is in the
+/// stake set of the current epoch, or of the previous epoch while the current
+/// one is not published yet (404 `NotStaked`, 503 `NoStakeSet`); checks the
+/// allowance (below, 429 `EpochLimit`); checks the vote has a Falcon key (404
+/// `NotRegistered`); then checks what the program would, against the onchain
+/// key state: 422 `BadSignature` (Falcon signature or BLS signature/hints
+/// wrong), `NoBlsKey`, `NoPending` (cancel or finish with nothing pending),
+/// `PendingMismatch` (finish with a key other than the pending one),
+/// `RecoveryDisabled` (request while BLS recovery is off) and `TooEarly`
+/// (finish before the re-registration delay of two full epochs has passed, or
+/// request when one is already pending from this epoch). Then it sends the
+/// transaction with its payer, as `/v1/registrations` does, with the same
+/// per-IP and global rate limits and the same 202 body.
+///
+/// **Allowance.** One BLS-authorized and one Falcon-signed paid submission per
+/// vote per epoch. `finish_reregister` and `request_reregister` use the BLS
+/// allowance; `rotate`, `set_bls_recovery` and `cancel_reregister` the Falcon
+/// one. The allowance is released when the transaction is not confirmed or
+/// cannot be sent, and stays used when it fails onchain (422
+/// `TransactionFailed`).
 #[utoipa::path(post, path = "/v1/key-actions", tag = "sidecar",
     request_body(content = KeyActionPost, description = "A key action for a vote."),
     responses(
         (status = 202, description = "Submitted. `confirmed` says whether it confirmed in time.", body = Submitted),
         (status = 400, description = "Malformed body.", body = ApiError),
         (status = 404, description = "`NotStaked` or `NotRegistered`.", body = ApiError),
-        (status = 422, description = "The program would reject it, or it did reject the transaction.", body = ApiError),
-        (status = 429, description = "`RateLimited`, or `EpochLimit`.", body = ApiError),
+        (status = 422, description = "The program would reject it (`BadSignature`, `BadFalconKey`, `NoBlsKey`, `NoPending`, `PendingMismatch`, `RecoveryDisabled`, `TooEarly`), or it did reject the transaction (`TransactionFailed`).", body = ApiError),
+        (status = 429, description = "`RateLimited`, or `EpochLimit` (this vote already used this authorization's allowance this epoch).", body = ApiError),
         (status = 503, description = "RPC down, no stake set yet, or `NoPayer`.", body = ApiError),
     ))]
 #[allow(dead_code)]
@@ -316,7 +357,7 @@ fn checkpoint() {}
 /// (or the finalizing transaction becoming known) is sent immediately. A
 /// change of **stake** only (a new signer) is coalesced: at most one event per
 /// candidate every 200 ms, and the last value is always delivered. A
-/// `: keep-alive` comment is sent every 15 s of silence. Events come from a
+/// keep-alive comment line is sent every 15 s of silence. Events come from a
 /// broadcast channel of 1024 per subscriber: a subscriber that falls further
 /// behind skips what it missed and carries on from the oldest event still held
 /// (it does not slow others down), so clients that need the current state read
