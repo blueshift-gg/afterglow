@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Live end-to-end run on a local Alpenglow test validator: one sidecar per
-# vote account reading finalized SlotHashes over RPC, the server finalizing
+# vote account reading finalized SlotHashes over RPC, the coordinator finalizing
 # quorums onchain, the epoch-stakes crank keeping `current` up to date.
 #
 # Usage: scripts/e2e-local.sh <work-dir>
@@ -14,7 +14,7 @@
 #   ADVANCES          how many times `GET /v1/latest` must advance (default 3)
 #   TIMEOUT           seconds to wait for registration and for the advances
 #                     (each, default 900)
-#   RPC_PORT          default 18899 (the server listens on RPC_PORT+1181)
+#   RPC_PORT          default 18899 (the coordinator listens on RPC_PORT+1181)
 #
 # Everything (ledger, keypairs, logs, results) stays in <work-dir>. Only the
 # processes this script starts are stopped on exit.
@@ -27,8 +27,8 @@ ADVANCES=${ADVANCES:-3}
 TIMEOUT=${TIMEOUT:-900}
 RPC_PORT=${RPC_PORT:-18899}
 RPC=http://127.0.0.1:$RPC_PORT
-SERVER_PORT=$((RPC_PORT + 1181))
-SERVER=http://127.0.0.1:$SERVER_PORT
+COORDINATOR_PORT=$((RPC_PORT + 1181))
+COORDINATOR=http://127.0.0.1:$COORDINATOR_PORT
 LEDGER=$WORK/ledger
 KEYS=$WORK/keys
 LOGS=$WORK/logs
@@ -39,7 +39,7 @@ STAKES_SO=$EPOCH_STAKES_DIR/target/deploy/epoch_stakes_program.so
 NAMES="val0 val1 val2 val3 bootstrap"
 mkdir -p "$KEYS" "$LOGS"
 
-for f in "$CRANK" "$STAKES_SO" "$BIN/afterglow-server" "$BIN/afterglow-sidecar" "$E2E" \
+for f in "$CRANK" "$STAKES_SO" "$BIN/afterglow-coordinator" "$BIN/afterglow-sidecar" "$E2E" \
          "$ROOT/target/deploy/afterglow_program.so"; do
   [ -e "$f" ] || { echo "missing $f (build first, see README)" >&2; exit 1; }
 done
@@ -79,22 +79,22 @@ log "starting epoch-stakes crank"
 "$CRANK" --url "$RPC" --keypair "$KEYS/local-payer.json" --watch 3 >"$LOGS/crank.log" 2>&1 &
 PIDS+=($!)
 
-solana-keygen new --no-bip39-passphrase -s --force -o "$KEYS/server-payer.json" >/dev/null
-solana -u "$RPC" airdrop 1000 "$KEYS/server-payer.json" >/dev/null
-SERVER_PAYER=$(solana-keygen pubkey "$KEYS/server-payer.json")
-cat >"$WORK/server.toml" <<EOF
+solana-keygen new --no-bip39-passphrase -s --force -o "$KEYS/coordinator-payer.json" >/dev/null
+solana -u "$RPC" airdrop 1000 "$KEYS/coordinator-payer.json" >/dev/null
+COORDINATOR_PAYER=$(solana-keygen pubkey "$KEYS/coordinator-payer.json")
+cat >"$WORK/coordinator.toml" <<EOF
 rpc = "$RPC"
-bind = "127.0.0.1:$SERVER_PORT"
+bind = "127.0.0.1:$COORDINATOR_PORT"
 genesis_hash = "$GENESIS"
-payer = "$KEYS/server-payer.json"
+payer = "$KEYS/coordinator-payer.json"
 priority_fee = 0
 EOF
-log "starting afterglow-server (payer $SERVER_PAYER)"
-RUST_LOG=info,afterglow_server=debug "$BIN/afterglow-server" --config "$WORK/server.toml" >"$LOGS/server.log" 2>&1 &
+log "starting afterglow-coordinator (payer $COORDINATOR_PAYER)"
+RUST_LOG=info,afterglow_coordinator=debug "$BIN/afterglow-coordinator" --config "$WORK/coordinator.toml" >"$LOGS/coordinator.log" 2>&1 &
 PIDS+=($!)
-until curl -sf "$SERVER/health" >/dev/null; do sleep 1; done
+until curl -sf "$COORDINATOR/health" >/dev/null; do sleep 1; done
 
-# Register through the server. 503/404 until the crank has published the
+# Register through the coordinator. 503/404 until the crank has published the
 # epoch that includes the new stake.
 # Commands inside the loop read from /dev/null so they cannot swallow the
 # rest of local-votes.txt.
@@ -102,19 +102,19 @@ i=0; reg_deadline=$((SECONDS + TIMEOUT))
 while read -r name vote voter; do
   "$BIN/afterglow-sidecar" keygen --out "$KEYS/$name.falcon" </dev/null >/dev/null
   until "$BIN/afterglow-sidecar" register --voter "$voter" --vote "$vote" \
-          --falcon "$KEYS/$name.falcon" --server "$SERVER" </dev/null >>"$LOGS/register-$name.log" 2>&1; do
+          --falcon "$KEYS/$name.falcon" --coordinator "$COORDINATOR" </dev/null >>"$LOGS/register-$name.log" 2>&1; do
     kill -0 "${PIDS[0]}" 2>/dev/null || { echo "validator exited:" >&2; tail -20 "$LOGS/validator.out" >&2; exit 1; }
     [ "$SECONDS" -lt "$reg_deadline" ] || { log "registering $name timed out after $TIMEOUT s"; tail -5 "$LOGS/register-$name.log" >&2; exit 1; }
     sleep 3
   done
   log "registered $name ($vote): $(tail -1 "$LOGS/register-$name.log")"
   cat >"$WORK/sidecar-$name.toml" <<EOF
-server = "$SERVER"
+coordinator = "$COORDINATOR"
 vote = "$vote"
 falcon_key = "$KEYS/$name.falcon"
 rpc = "$RPC"
 genesis_hash = "$GENESIS"
-metrics_bind = "127.0.0.1:$((SERVER_PORT + 1 + i))"
+metrics_bind = "127.0.0.1:$((COORDINATOR_PORT + 1 + i))"
 EOF
   "$BIN/afterglow-sidecar" run --config "$WORK/sidecar-$name.toml" </dev/null >"$LOGS/sidecar-$name.log" 2>&1 &
   PIDS+=($!)
@@ -126,7 +126,7 @@ last=""; seen=0; deadline=$((SECONDS + TIMEOUT))
 : >"$WORK/latest.log"
 while [ "$seen" -lt "$ADVANCES" ]; do
   [ "$SECONDS" -lt "$deadline" ] || { log "timed out after $TIMEOUT s"; exit 1; }
-  cur=$(curl -s "$SERVER/v1/latest" || true)
+  cur=$(curl -s "$COORDINATOR/v1/latest" || true)
   slot=$(printf '%s' "$cur" | python3 -c 'import json,sys
 try: print(json.load(sys.stdin).get("slot",""))
 except Exception: print("")')
@@ -140,12 +140,12 @@ except Exception: print("")')
 done
 log "Latest advanced $seen times"
 
-curl -s "$SERVER/metrics" >"$WORK/server-metrics.txt"
+curl -s "$COORDINATOR/metrics" >"$WORK/coordinator-metrics.txt"
 i=0
 for n in $NAMES; do
-  curl -s "http://127.0.0.1:$((SERVER_PORT + 1 + i))/metrics" >"$WORK/sidecar-$n-metrics.txt" || true
+  curl -s "http://127.0.0.1:$((COORDINATOR_PORT + 1 + i))/metrics" >"$WORK/sidecar-$n-metrics.txt" || true
   i=$((i + 1))
 done
-"$E2E" report --rpc "$RPC" --payer-pubkey "$SERVER_PAYER" --dir "$KEYS" >"$WORK/transactions.md"
+"$E2E" report --rpc "$RPC" --payer-pubkey "$COORDINATOR_PAYER" --dir "$KEYS" >"$WORK/transactions.md"
 log "transactions: $WORK/transactions.md"
-grep -E "finalized_total|tx_failures|accepted_total" "$WORK/server-metrics.txt"
+grep -E "finalized_total|tx_failures|accepted_total" "$WORK/coordinator-metrics.txt"

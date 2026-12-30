@@ -1,4 +1,4 @@
-//! The server's in-memory state: checkpoint candidates and the caches in
+//! The coordinator's in-memory state: checkpoint candidates and the caches in
 //! front of RPC. Nothing is persisted; a restart starts empty and the
 //! sidecars' retries refill it.
 
@@ -101,7 +101,7 @@ pub struct Inner {
     /// Epochs whose stake set was absent, and when we last looked.
     missing_stake_sets: HashMap<u64, Instant>,
     tip: Option<Tip>,
-    /// Quorum accounts this server opened, until closed.
+    /// Quorum accounts this coordinator opened, until closed.
     pub opened: BTreeMap<Pubkey, Opened>,
     /// Candidates whose finalization failed, and when to try again.
     pub finalize_failures: HashMap<CandidateKey, Failures>,
@@ -122,7 +122,7 @@ pub enum Auth {
     Falcon,
 }
 
-/// A quorum account this server opened.
+/// A quorum account this coordinator opened.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Opened {
     pub slot: u64,
@@ -160,7 +160,7 @@ pub struct StateConfig {
     pub missing_stake_set_ttl: Duration,
     /// A cached FalconKey older than this is refetched before use (rate
     /// permitting). A rotation does not wait for it: a signature the cached
-    /// key rejects makes the server refetch at once.
+    /// key rejects makes the coordinator refetch at once.
     pub falcon_key_ttl: Duration,
     /// After a failed TTL refetch, the cached key is used this long before
     /// trying again.
@@ -456,7 +456,7 @@ impl State {
                 let finalized = latest.is_some_and(|l| l.slot == *s && l.message_hash == *hash);
                 (finalized, (s, hash), c)
             })
-            // The onchain winner, else one this server finalized, else the
+            // The onchain winner, else one this coordinator finalized, else the
             // best supported.
             .max_by_key(|(finalized, _, c)| {
                 let done = c.status == CheckpointState::Finalized;

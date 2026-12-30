@@ -1,4 +1,4 @@
-//! Test helpers: a local axum server standing in for the Afterglow server
+//! Test helpers: a local axum server standing in for the Afterglow coordinator
 //! or a JSON-RPC node.
 
 use std::future::Future;

@@ -1,4 +1,4 @@
-//! Types shared by the Afterglow sidecar and server: the signed
+//! Types shared by the Afterglow sidecar and coordinator: the signed
 //! attestation message, the per-window checkpoint rule and the HTTP wire
 //! types.
 

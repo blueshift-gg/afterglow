@@ -406,8 +406,7 @@ async fn checkpoint_status_prefers_the_onchain_winner() {
     );
 
     // Still finalized once `Latest` has moved on.
-    e.chain
-        .with(|c| c.latest.as_mut().unwrap().slot = TIP + 64);
+    e.chain.with(|c| c.latest.as_mut().unwrap().slot = TIP + 64);
     e.state.tip(&e.chain).await.unwrap();
     let st = e.state.checkpoint(TIP).unwrap();
     assert_eq!(
@@ -814,11 +813,14 @@ async fn http_returns_codes() {
     assert_eq!(s, StatusCode::OK);
     let text = body.as_str().unwrap();
     assert!(
-        text.contains("afterglow_server_attestations_accepted_total 1"),
+        text.contains("afterglow_coordinator_attestations_accepted_total 1"),
         "{text}"
     );
     assert!(text.contains("code=\"NotStaked\"} 1"), "{text}");
-    assert!(text.contains("afterglow_server_candidates 1"), "{text}");
+    assert!(
+        text.contains("afterglow_coordinator_candidates 1"),
+        "{text}"
+    );
 
     // Epoch 1 has no stake set yet. (Moves the tip on, expiring the above.)
     app.chain.with(|c| c.slot = SLOTS_PER_EPOCH + 1);
@@ -1186,7 +1188,7 @@ async fn failed_attempts_back_off() {
 
 #[tokio::test]
 async fn latest_reaching_the_slot_abandons_the_candidate() {
-    // The server's view of Latest is stale (long tip TTL).
+    // The coordinator's view of Latest is stale (long tip TTL).
     let e = env_with(
         &[10; 10],
         StateConfig {

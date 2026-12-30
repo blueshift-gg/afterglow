@@ -1,4 +1,4 @@
-//! 50 validators, 2 windows, against an in-process server on a FakeChain:
+//! 50 validators, 2 windows, against an in-process coordinator on a FakeChain:
 //! everything is accepted and every window reaches the threshold and
 //! advances `Latest`.
 

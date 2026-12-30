@@ -1,13 +1,13 @@
 [package]
-name = "afterglow-server"
-description = "Afterglow server: collects validators' Falcon-signed checkpoint attestations and finalizes them onchain."
+name = "afterglow-coordinator"
+description = "Afterglow coordinator: collects validators' Falcon-signed checkpoint attestations and finalizes them onchain."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish = false
 
 [lib]
-name = "afterglow_server"
+name = "afterglow_coordinator"
 path = "src/lib.rs"
 
 [features]
@@ -15,7 +15,7 @@ path = "src/lib.rs"
 mock = ["dep:solana-message"]
 
 [[bin]]
-name = "afterglow-server"
+name = "afterglow-coordinator"
 path = "src/main.rs"
 
 [dependencies]

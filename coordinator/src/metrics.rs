@@ -40,32 +40,32 @@ impl Metrics {
         let mut s = String::new();
         let _ = writeln!(
             s,
-            "# TYPE afterglow_server_attestations_accepted_total counter"
+            "# TYPE afterglow_coordinator_attestations_accepted_total counter"
         );
         let _ = writeln!(
             s,
-            "afterglow_server_attestations_accepted_total {}",
+            "afterglow_coordinator_attestations_accepted_total {}",
             self.attestations_accepted.load(Relaxed)
         );
         let _ = writeln!(
             s,
-            "# TYPE afterglow_server_attestations_rejected_total counter"
+            "# TYPE afterglow_coordinator_attestations_rejected_total counter"
         );
         for r in Reject::ALL {
             let _ = writeln!(
                 s,
-                "afterglow_server_attestations_rejected_total{{code=\"{}\"}} {}",
+                "afterglow_coordinator_attestations_rejected_total{{code=\"{}\"}} {}",
                 r.code(),
                 self.rejected[r as usize].load(Relaxed)
             );
         }
         let _ = writeln!(
             s,
-            "# TYPE afterglow_server_falcon_key_refetches_total counter"
+            "# TYPE afterglow_coordinator_falcon_key_refetches_total counter"
         );
         let _ = writeln!(
             s,
-            "afterglow_server_falcon_key_refetches_total {}",
+            "afterglow_coordinator_falcon_key_refetches_total {}",
             self.falcon_key_refetches.load(Relaxed)
         );
         for (name, kind, v) in [
@@ -86,8 +86,8 @@ impl Metrics {
             ),
             ("payer_balance_lamports", "gauge", &self.payer_balance),
         ] {
-            let _ = writeln!(s, "# TYPE afterglow_server_{name} {kind}");
-            let _ = writeln!(s, "afterglow_server_{name} {}", v.load(Relaxed));
+            let _ = writeln!(s, "# TYPE afterglow_coordinator_{name} {kind}");
+            let _ = writeln!(s, "afterglow_coordinator_{name} {}", v.load(Relaxed));
         }
         s
     }

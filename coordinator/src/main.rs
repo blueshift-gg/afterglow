@@ -1,4 +1,4 @@
-//! `afterglow-server`: collects validators' Falcon-signed checkpoint
+//! `afterglow-coordinator`: collects validators' Falcon-signed checkpoint
 //! attestations, checks them against the registered Falcon keys and the
 //! epoch stake set, and keeps candidates for 640 slots; with a payer
 //! configured, finalizes them onchain, closes superseded quorums and submits
@@ -13,21 +13,21 @@ use anyhow::{bail, Result};
 use clap::Parser;
 use tokio::signal::unix::{signal, SignalKind};
 
-use afterglow_server::chain::{Chain, RpcChain};
-use afterglow_server::config::{parse_hash, read_keypair, Config};
-use afterglow_server::http::{router, App};
-use afterglow_server::state::State;
-use afterglow_server::tx::Payer;
-use afterglow_server::{finalizer, purger};
+use afterglow_coordinator::chain::{Chain, RpcChain};
+use afterglow_coordinator::config::{parse_hash, read_keypair, Config};
+use afterglow_coordinator::http::{router, App};
+use afterglow_coordinator::state::State;
+use afterglow_coordinator::tx::Payer;
+use afterglow_coordinator::{finalizer, purger};
 
-const DEFAULT_CONFIG: &str = "/etc/afterglow/server.toml";
+const DEFAULT_CONFIG: &str = "/etc/afterglow/coordinator.toml";
 /// How often the finalizer looks for a candidate (about one slot).
 const FINALIZE_EVERY: Duration = Duration::from_millis(400);
 /// How often the purger runs.
 const PURGE_EVERY: Duration = Duration::from_secs(10);
 
 #[derive(Parser)]
-#[command(name = "afterglow-server", version, about)]
+#[command(name = "afterglow-coordinator", version, about)]
 struct Cli {
     #[arg(long, default_value = DEFAULT_CONFIG)]
     config: PathBuf,

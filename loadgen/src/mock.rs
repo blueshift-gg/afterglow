@@ -1,17 +1,17 @@
 //! An in-process server on a [`FakeChain`] seeded with the validators, for
-//! `--mock-chain` and tests. The server code is the real one; only the
+//! `--mock-chain` and tests. The coordinator code is the real one; only the
 //! chain is modelled (including the program, so finalization runs).
 
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use afterglow_server::chain::LatestInfo;
-use afterglow_server::fake::{stake_set_data, FakeChain};
-use afterglow_server::finalizer;
-use afterglow_server::http::{router, App};
-use afterglow_server::state::{State, StateConfig};
-use afterglow_server::tx::Payer;
+use afterglow_coordinator::chain::LatestInfo;
+use afterglow_coordinator::fake::{stake_set_data, FakeChain};
+use afterglow_coordinator::finalizer;
+use afterglow_coordinator::http::{router, App};
+use afterglow_coordinator::state::{State, StateConfig};
+use afterglow_coordinator::tx::Payer;
 use anyhow::Result;
 use solana_keypair::Keypair;
 use solana_pubkey::Pubkey;
@@ -60,7 +60,7 @@ pub struct Mock {
 }
 
 impl Mock {
-    /// Starts the server on `127.0.0.1:0` with `vals` registered and staked.
+    /// Starts the coordinator on `127.0.0.1:0` with `vals` registered and staked.
     pub async fn start(vals: &[Validator], base_slot: u64) -> Result<Mock> {
         let chain = FakeChain::new(GENESIS, SLOTS_PER_EPOCH);
         let entries: Vec<(Pubkey, u64)> = vals

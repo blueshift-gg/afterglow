@@ -1,7 +1,7 @@
 //! `run` configuration (TOML).
 //!
 //! ```toml
-//! server = "https://afterglow.example.com"
+//! coordinator = "https://afterglow.example.com"
 //! vote = "Vote111111111111111111111111111111111111111"
 //! falcon_key = "/etc/afterglow/falcon.key"   # public key at falcon.key.pub
 //! genesis_hash = "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d"  # `rpc` must agree
@@ -19,8 +19,10 @@ use solana_pubkey::Pubkey;
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
-    /// Afterglow server base URL.
-    pub server: String,
+    /// Afterglow coordinator base URL.
+    /// Formerly `server`, still accepted (with a warning).
+    #[serde(alias = "server")]
+    pub coordinator: String,
     /// Vote account, base58.
     pub vote: String,
     /// Falcon-512 secret key file (public key at `<file>.pub`).
@@ -44,17 +46,26 @@ impl Config {
     pub fn load(path: &Path) -> Result<Self> {
         let text =
             std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+        if text
+            .parse::<toml::Table>()
+            .is_ok_and(|t| t.contains_key("server"))
+        {
+            tracing::warn!(
+                "{}: the `server` key is deprecated; rename it to `coordinator`",
+                path.display()
+            );
+        }
         let c: Config =
             toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
         c.vote_pubkey()?;
         parse_hash(&c.genesis_hash)?;
-        // Otherwise every post fails as if the server were down, while the
+        // Otherwise every post fails as if the coordinator were down, while the
         // high-water mark keeps advancing. "host:port" parses, as a scheme.
-        let server = reqwest::Url::parse(&c.server).ok();
+        let coordinator = reqwest::Url::parse(&c.coordinator).ok();
         anyhow::ensure!(
-            server.is_some_and(|u| matches!(u.scheme(), "http" | "https") && u.has_host()),
-            "server {:?} is not an http(s) URL",
-            c.server
+            coordinator.is_some_and(|u| matches!(u.scheme(), "http" | "https") && u.has_host()),
+            "coordinator {:?} is not an http(s) URL",
+            c.coordinator
         );
         Ok(c)
     }
@@ -86,7 +97,7 @@ mod tests {
         std::fs::write(
             &p,
             r#"
-server = "http://s"
+coordinator = "http://s"
 vote = "Vote111111111111111111111111111111111111111"
 falcon_key = "/k"
 rpc = "http://localhost:8899"
@@ -101,25 +112,40 @@ genesis_hash = "11111111111111111111111111111111"
 
         std::fs::write(
             &p,
-            "server = \"http://s\"\nvote = \"x\"\nfalcon_key = \"/k\"\nrpc = \"http://r\"\n",
+            "coordinator = \"http://s\"\nvote = \"x\"\nfalcon_key = \"/k\"\nrpc = \"http://r\"\n",
         )
         .unwrap();
         assert!(Config::load(&p).is_err(), "bad vote");
 
         std::fs::write(
             &p,
-            "server = \"localhost:8080\"\nvote = \"Vote111111111111111111111111111111111111111\"\nfalcon_key = \"/k\"\nrpc = \"http://r\"\ngenesis_hash = \"11111111111111111111111111111111\"\n",
+            "coordinator = \"localhost:8080\"\nvote = \"Vote111111111111111111111111111111111111111\"\nfalcon_key = \"/k\"\nrpc = \"http://r\"\ngenesis_hash = \"11111111111111111111111111111111\"\n",
         )
         .unwrap();
-        assert!(Config::load(&p).is_err(), "server without a scheme");
+        assert!(Config::load(&p).is_err(), "coordinator without a scheme");
 
         for body in ["rpc = \"http://r\"\nsocket = \"/s\"\n", ""] {
             std::fs::write(
                 &p,
-                format!("server = \"http://s\"\nvote = \"Vote111111111111111111111111111111111111111\"\nfalcon_key = \"/k\"\ngenesis_hash = \"11111111111111111111111111111111\"\n{body}"),
+                format!("coordinator = \"http://s\"\nvote = \"Vote111111111111111111111111111111111111111\"\nfalcon_key = \"/k\"\ngenesis_hash = \"11111111111111111111111111111111\"\n{body}"),
             )
             .unwrap();
             assert!(Config::load(&p).is_err(), "{body:?}");
         }
+    }
+
+    #[test]
+    fn accepts_deprecated_server_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("c.toml");
+        let body = "vote = \"Vote111111111111111111111111111111111111111\"\nfalcon_key = \"/k\"\nrpc = \"http://r\"\ngenesis_hash = \"11111111111111111111111111111111\"\n";
+        std::fs::write(&p, format!("server = \"http://old\"\n{body}")).unwrap();
+        assert_eq!(Config::load(&p).unwrap().coordinator, "http://old");
+        std::fs::write(
+            &p,
+            format!("server = \"http://a\"\ncoordinator = \"http://b\"\n{body}"),
+        )
+        .unwrap();
+        assert!(Config::load(&p).is_err(), "both keys");
     }
 }

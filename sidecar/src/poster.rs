@@ -12,24 +12,24 @@ use tokio::task::JoinHandle;
 use crate::run::Metrics;
 
 /// An attestation is useless once its slot is this many slots behind the
-/// newest finalized slot (the server keeps candidates for 640 slots).
+/// newest finalized slot (the coordinator keeps candidates for 640 slots).
 pub const EXPIRY_SLOTS: u64 = 640;
 
 /// How one attestation's delivery ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PostOutcome {
     Accepted,
-    /// Gave up: the slot became [`EXPIRY_SLOTS`] old before the server
+    /// Gave up: the slot became [`EXPIRY_SLOTS`] old before the coordinator
     /// accepted it.
     Expired,
-    /// The server permanently rejected it (4xx other than 408/409/425/429).
+    /// The coordinator permanently rejected it (4xx other than 408/409/425/429).
     Rejected,
     /// The run loop exited (shutdown) before delivery finished.
     Abandoned,
 }
 
 /// Whether a non-success status is worth retrying.
-/// Retried: 408, 425, 429 and 5xx (the server answers 503 while an epoch's
+/// Retried: 408, 425, 429 and 5xx (the coordinator answers 503 while an epoch's
 /// stake set is not published yet). Any other 4xx is permanent.
 pub fn retryable(status: reqwest::StatusCode) -> bool {
     status.is_server_error() || matches!(status.as_u16(), 408 | 425 | 429)
@@ -45,7 +45,7 @@ pub fn expired(slot: u64, tip: u64) -> bool {
 /// checkpoint. 2xx and 409 (already stored) are success; other 4xx except
 /// 408/425/429 are permanent rejections and are not retried. Transport
 /// errors and [`retryable`] statuses are retried with exponential backoff
-/// until the server accepts or the attestation's slot is [`EXPIRY_SLOTS`] old.
+/// until the coordinator accepts or the attestation's slot is [`EXPIRY_SLOTS`] old.
 pub struct Poster {
     client: reqwest::Client,
     url: String,
@@ -119,7 +119,7 @@ async fn deliver(
             break;
         }
         match client.post(&url).json(&p).send().await {
-            // 409: the server already has this attestation.
+            // 409: the coordinator already has this attestation.
             Ok(r) if r.status().is_success() || r.status() == reqwest::StatusCode::CONFLICT => {
                 metrics.posts_ok.fetch_add(1, Relaxed);
                 tracing::info!(slot = p.slot, "attestation accepted");
@@ -129,7 +129,7 @@ async fn deliver(
                 let status = r.status();
                 let body = r.text().await.unwrap_or_default();
                 metrics.posts_rejected.fetch_add(1, Relaxed);
-                tracing::error!(slot = p.slot, %status, body = %body.chars().take(500).collect::<String>(), "attestation rejected by the server; not retrying");
+                tracing::error!(slot = p.slot, %status, body = %body.chars().take(500).collect::<String>(), "attestation rejected by the coordinator; not retrying");
                 return PostOutcome::Rejected;
             }
             Ok(r) => {
@@ -160,7 +160,7 @@ async fn deliver(
     metrics.posts_expired.fetch_add(1, Relaxed);
     tracing::warn!(
         slot = p.slot,
-        "attestation expired before the server accepted it; dropped"
+        "attestation expired before the coordinator accepted it; dropped"
     );
     PostOutcome::Expired
 }

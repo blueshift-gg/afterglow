@@ -1,9 +1,9 @@
-//! Load generator for the Afterglow server's attestation ingest.
+//! Load generator for the Afterglow coordinator's attestation ingest.
 //!
 //! Synthesizes validators with Falcon keys, posts one attestation per
 //! validator per window to `POST /v1/attestations`, and reports ingest
 //! latency, accepted/rejected counts, the time until the posted stake
-//! crosses the threshold (ingest) and, when the server finalizes, until
+//! crosses the threshold (ingest) and, when the coordinator finalizes, until
 //! `GET /v1/latest` reaches the window's slot (finalized).
 
 pub mod mock;

@@ -41,7 +41,7 @@ pub struct RegisterArgs {
     pub vote: Pubkey,
     pub falcon: PathBuf,
     /// Required unless `out` is set.
-    pub server: Option<String>,
+    pub coordinator: Option<String>,
     pub out: Option<PathBuf>,
 }
 
@@ -57,11 +57,11 @@ pub async fn register(a: &RegisterArgs) -> Result<()> {
         println!("wrote registration for {} to {}", a.vote, out.display());
         return Ok(());
     }
-    let server = a
-        .server
+    let coordinator = a
+        .coordinator
         .as_deref()
-        .context("register: set --server (to submit) or --out (to save)")?;
-    submitted(&post_json(server, "/v1/registrations", &reg).await?);
+        .context("register: set --coordinator (to submit) or --out (to save)")?;
+    submitted(&post_json(coordinator, "/v1/registrations", &reg).await?);
     Ok(())
 }
 
@@ -117,7 +117,7 @@ async fn current_key(rpc: &str, vote: &Pubkey, falcon: &FalconKeypair) -> Result
 pub struct KeyArgs {
     pub falcon: PathBuf,
     pub vote: Pubkey,
-    pub server: String,
+    pub coordinator: String,
     pub rpc: String,
 }
 
@@ -134,7 +134,7 @@ pub async fn rotate(a: &KeyArgs, new_falcon: &Path) -> Result<()> {
         new_falcon_pubkey: hex::encode(&new),
         signature: hex::encode(sig),
     };
-    if submit_key_action(&a.server, &a.vote, action).await? {
+    if submit_key_action(&a.coordinator, &a.vote, action).await? {
         println!(
             "point the sidecar's falcon_key at {} and restart it",
             new_falcon.display()
@@ -158,7 +158,7 @@ pub async fn set_bls_recovery(a: &KeyArgs, enabled: bool) -> Result<()> {
         enabled,
         signature: hex::encode(sig),
     };
-    submit_key_action(&a.server, &a.vote, action).await?;
+    submit_key_action(&a.coordinator, &a.vote, action).await?;
     Ok(())
 }
 
@@ -174,7 +174,7 @@ pub async fn cancel_reregister(a: &KeyArgs) -> Result<()> {
     let action = KeyAction::CancelReregister {
         signature: hex::encode(sig),
     };
-    submit_key_action(&a.server, &a.vote, action).await?;
+    submit_key_action(&a.coordinator, &a.vote, action).await?;
     Ok(())
 }
 
@@ -183,7 +183,7 @@ pub struct ReregisterArgs {
     pub vote: Pubkey,
     pub new_falcon: PathBuf,
     /// Required unless `out` is set.
-    pub server: Option<String>,
+    pub coordinator: Option<String>,
     /// Where to read the FalconKey counter; required unless `counter` is set.
     pub rpc: Option<String>,
     pub counter: Option<u64>,
@@ -221,27 +221,27 @@ pub async fn request_reregister(a: &ReregisterArgs) -> Result<()> {
         std::fs::write(out, serde_json::to_vec_pretty(&body)?)
             .with_context(|| format!("writing {}", out.display()))?;
         println!(
-            "wrote the request to {}: POST it to <server>/v1/key-actions",
+            "wrote the request to {}: POST it to <coordinator>/v1/key-actions",
             out.display()
         );
         return Ok(());
     }
-    let server = a
-        .server
+    let coordinator = a
+        .coordinator
         .as_deref()
-        .context("request-reregister: set --server (to submit) or --out (to save)")?;
-    if submit_key_action(server, &a.vote, action).await? {
+        .context("request-reregister: set --coordinator (to submit) or --out (to save)")?;
+    if submit_key_action(coordinator, &a.vote, action).await? {
         println!("run finish-reregister with the same --new-falcon after two full epochs");
     }
     Ok(())
 }
 
 /// `finish-reregister`: install the requested key once its delay has passed.
-pub async fn finish_reregister(vote: &Pubkey, new_falcon: &Path, server: &str) -> Result<()> {
+pub async fn finish_reregister(vote: &Pubkey, new_falcon: &Path, coordinator: &str) -> Result<()> {
     let action = KeyAction::FinishReregister {
         new_falcon_pubkey: hex::encode(load_public(new_falcon)?),
     };
-    if submit_key_action(server, vote, action).await? {
+    if submit_key_action(coordinator, vote, action).await? {
         println!(
             "point the sidecar's falcon_key at {} and restart it",
             new_falcon.display()
@@ -251,17 +251,17 @@ pub async fn finish_reregister(vote: &Pubkey, new_falcon: &Path, server: &str) -
 }
 
 /// Posts a key action; whether its transaction was confirmed.
-async fn submit_key_action(server: &str, vote: &Pubkey, action: KeyAction) -> Result<bool> {
+async fn submit_key_action(coordinator: &str, vote: &Pubkey, action: KeyAction) -> Result<bool> {
     let body = KeyActionPost {
         vote: vote.to_string(),
         action,
     };
     Ok(submitted(
-        &post_json(server, "/v1/key-actions", &body).await?,
+        &post_json(coordinator, "/v1/key-actions", &body).await?,
     ))
 }
 
-/// Prints the server's answer to a paid submission; whether the
+/// Prints the coordinator's answer to a paid submission; whether the
 /// transaction was confirmed. One that was not may still land or never
 /// will, so nothing that depends on it should be done yet.
 fn submitted(resp: &str) -> bool {
@@ -284,10 +284,10 @@ fn http(secs: u64) -> reqwest::Client {
         .expect("http client")
 }
 
-/// POST `body` as JSON to `<server><path>`; the response body on 2xx.
-async fn post_json(server: &str, path: &str, body: &impl serde::Serialize) -> Result<String> {
-    let url = format!("{}{path}", server.trim_end_matches('/'));
-    // The server answers once the transaction is confirmed or given up on.
+/// POST `body` as JSON to `<coordinator><path>`; the response body on 2xx.
+async fn post_json(coordinator: &str, path: &str, body: &impl serde::Serialize) -> Result<String> {
+    let url = format!("{}{path}", coordinator.trim_end_matches('/'));
+    // The coordinator answers once the transaction is confirmed or given up on.
     let r = http(90)
         .post(&url)
         .json(body)
@@ -378,7 +378,7 @@ mod tests {
             voter: write_keypair(dir.path(), &voter),
             vote,
             falcon: falcon.clone(),
-            server: None,
+            coordinator: None,
             out: Some(out.clone()),
         })
         .await
@@ -405,7 +405,7 @@ mod tests {
     }
 
     /// A JSON-RPC node serving one FalconKey account, and an Afterglow
-    /// server recording key actions.
+    /// coordinator recording key actions.
     async fn fake_cluster(
         vote: Pubkey,
         falcon_pk: &[u8],
@@ -445,14 +445,14 @@ mod tests {
         );
         let posts: Arc<Mutex<Vec<KeyActionPost>>> = Default::default();
         let p2 = posts.clone();
-        let server = Router::new().route(
+        let coordinator = Router::new().route(
             "/v1/key-actions",
             post(move |Json(p): Json<KeyActionPost>| {
                 p2.lock().unwrap().push(p);
                 async { (StatusCode::OK, "{\"signature\":\"x\"}") }
             }),
         );
-        (serve(rpc).await, serve(server).await, posts)
+        (serve(rpc).await, serve(coordinator).await, posts)
     }
 
     fn falcon_verifies(sig_hex: &str, msg: &[u8], pk: &[u8]) -> bool {
@@ -473,11 +473,11 @@ mod tests {
         let cur_pk = FalconKeypair::load(&cur).unwrap().public;
         let new_pk = FalconKeypair::load(&new).unwrap().public;
         let vote = Pubkey::new_unique();
-        let (rpc, server, posts) = fake_cluster(vote, &cur_pk, 7, None).await;
+        let (rpc, coordinator, posts) = fake_cluster(vote, &cur_pk, 7, None).await;
         let args = KeyArgs {
             falcon: cur.clone(),
             vote,
-            server,
+            coordinator,
             rpc,
         };
 
@@ -539,11 +539,11 @@ mod tests {
         let (pid, vb) = (afterglow::ID, vote.to_bytes());
 
         // Nothing pending: the lost-key path, and nothing to cancel or alarm.
-        let (rpc, server, posts) = fake_cluster(vote, &cur_pk, 7, None).await;
+        let (rpc, coordinator, posts) = fake_cluster(vote, &cur_pk, 7, None).await;
         let args = KeyArgs {
             falcon: cur.clone(),
             vote,
-            server: server.clone(),
+            coordinator: coordinator.clone(),
             rpc: rpc.clone(),
         };
         let e = cancel_reregister(&args).await.unwrap_err();
@@ -566,17 +566,17 @@ mod tests {
             voter: voter_path.clone(),
             vote,
             new_falcon: new.clone(),
-            server: Some(server.clone()),
+            coordinator: Some(coordinator.clone()),
             rpc: Some(rpc.clone()),
             counter: None,
             out: None,
         };
         request_reregister(&online).await.unwrap();
-        finish_reregister(&vote, &new, &server).await.unwrap();
+        finish_reregister(&vote, &new, &coordinator).await.unwrap();
         // Offline: the counter is given and the request goes to a file.
         let out = dir.path().join("request.json");
         request_reregister(&ReregisterArgs {
-            server: None,
+            coordinator: None,
             rpc: None,
             counter: Some(7),
             out: Some(out.clone()),
@@ -611,11 +611,11 @@ mod tests {
         }
 
         // One pending: the alarm is up, and the current key can refuse it.
-        let (rpc, server, posts) = fake_cluster(vote, &cur_pk, 8, Some(new_hash)).await;
+        let (rpc, coordinator, posts) = fake_cluster(vote, &cur_pk, 8, Some(new_hash)).await;
         crate::run::check_key(&rpc, &vote, &ours, &metrics).await;
         assert_eq!(metrics.pending_reregister.load(Relaxed), 1);
         cancel_reregister(&KeyArgs {
-            server,
+            coordinator,
             rpc,
             ..args
         })
@@ -658,7 +658,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn register_needs_server_or_out() {
+    async fn register_needs_coordinator_or_out() {
         let dir = tempfile::tempdir().unwrap();
         let falcon = dir.path().join("falcon.key");
         keygen(&falcon).unwrap();
@@ -666,12 +666,12 @@ mod tests {
             voter: write_keypair(dir.path(), &Keypair::new()),
             vote: Pubkey::new_unique(),
             falcon,
-            server: None,
+            coordinator: None,
             out: None,
         })
         .await
         .unwrap_err();
-        assert!(e.to_string().contains("--server"), "{e}");
+        assert!(e.to_string().contains("--coordinator"), "{e}");
     }
 
     #[tokio::test]
@@ -680,11 +680,11 @@ mod tests {
         let k = dir.path().join("k");
         keygen(&k).unwrap();
         let pk = FalconKeypair::load(&k).unwrap().public;
-        let (rpc, server, _) = fake_cluster(Pubkey::new_unique(), &pk, 0, None).await;
+        let (rpc, coordinator, _) = fake_cluster(Pubkey::new_unique(), &pk, 0, None).await;
         let args = KeyArgs {
             falcon: k,
             vote: Pubkey::new_unique(),
-            server,
+            coordinator,
             rpc,
         };
         let e = set_bls_recovery(&args, false).await.unwrap_err();

@@ -9,13 +9,13 @@ stake-weighted Falcon-512 quorums over 64-slot checkpoints, with Falcon keys
 authorized by each vote account's Alpenglow BLS key. **Validator sidecar**
 (`sidecar/`): reads finalized bank hashes from the operator's own node over
 JSON-RPC, signs each window's checkpoint with the validator's Falcon key and
-posts it to the server. The validator itself runs unmodified. **Server**
-(`server/`): collects the signatures, finalizes each checkpoint onchain once
+posts it to the coordinator. The validator itself runs unmodified. **Coordinator**
+(`coordinator/`): collects the signatures, finalizes each checkpoint onchain once
 60% of stake has signed, and submits registrations and key actions for
 validators.
 
 Validators: see the [operator guide](#operator-guide).
-Running the server: see the [server guide](#server-guide).
+Running the coordinator: see the [coordinator guide](#coordinator-guide).
 
 Program id: `9N2YhE1G6m2ZVUj7VTeG1NTEsnQZdgq1zp2pa72xggRc`
 
@@ -123,7 +123,7 @@ Cost: a verify transaction carries 5 signatures, about 878k-918k CU and 3,787 B
 (TXv1, no lookup tables); one signature is about 175k-185k CU and 983 B. On
 mainnet (690 validators) 58 signers reach 60%, so a quorum is about 12 verify
 transactions (plus `open`, 377 B, 3.5k CU), about 10.7M CU, plus about 0.003
-SOL rent until the server closes it, 640 slots after a newer quorum is
+SOL rent until the coordinator closes it, 640 slots after a newer quorum is
 `Latest` (about ten quorums, 0.03 SOL, held at a time). At one
 checkpoint per 64 slots that is about 170k CU per block on average.
 
@@ -131,8 +131,8 @@ checkpoint per 64 slots that is about 170k CU per block on average.
 epoch-stakes `current` account holds E (`open` checks the slot's epoch;
 `previous` holds E-1). The production crank runs every 30 minutes, so up to
 about 30 minutes of checkpoints at the start of each epoch (about every 2
-days) expire unfinalized: the server answers 503 `NoStakeSet` and counts
-`afterglow_server_epochs_without_stake_set_total`, the sidecars retry until
+days) expire unfinalized: the coordinator answers 503 `NoStakeSet` and counts
+`afterglow_coordinator_epochs_without_stake_set_total`, the sidecars retry until
 the checkpoint is 640 slots old. Accepted for now; an epoch-boundary crank
 would close the gap.
 
@@ -172,7 +172,7 @@ The signed message is 94 bytes:
 | 62 | 32 | bank hash |
 
 The sidecar signs each checkpoint once and POSTs it to
-`<server>/v1/attestations`. Before signing it writes the slot to `<vote>.slot` beside the key file (fsynced) and
+`<coordinator>/v1/attestations`. Before signing it writes the slot to `<vote>.slot` beside the key file (fsynced) and
 never signs in that window, or an older one, again: a restart, a rotated key,
 or a validator that comes back on another fork, cannot make it sign two blocks
 for one window. Keep that file with the key; the directory must be writable,
@@ -194,9 +194,9 @@ Getting started:
 afterglow-sidecar keygen --out /etc/afterglow/falcon.key
 
 # 2. Register it, authorized by the vote account's Alpenglow BLS key (derived from the
-#    authorized voter keypair). The server submits and pays for the transaction.
+#    authorized voter keypair). The coordinator submits and pays for the transaction.
 afterglow-sidecar register --voter voter.json --vote <VOTE> \
-  --falcon /etc/afterglow/falcon.key --server <URL>
+  --falcon /etc/afterglow/falcon.key --coordinator <URL>
 #    Or sign offline and let anyone submit the JSON to POST /v1/registrations:
 afterglow-sidecar register --voter voter.json --vote <VOTE> --falcon falcon.key --out reg.json
 
@@ -204,7 +204,7 @@ afterglow-sidecar register --voter voter.json --vote <VOTE> --falcon falcon.key 
 afterglow-sidecar run --config /etc/afterglow/sidecar.toml
 ```
 
-The server only registers votes in the current epoch's stake set (404
+The coordinator only registers votes in the current epoch's stake set (404
 `NotStaked` otherwise). Per vote per epoch it submits at most one
 BLS-authorized transaction (`register`, `request_reregister`, and the
 `finish_reregister` that completes one) and one Falcon-signed key action
@@ -214,14 +214,14 @@ allowance. A transaction the program rejects uses the allowance up (the
 payer paid for it); one that was never confirmed does not.
 
 Key commands, all signed by the current Falcon key and submitted through the
-server (they read the `FalconKey` counter over `--rpc` and refuse to sign if
+coordinator (they read the `FalconKey` counter over `--rpc` and refuse to sign if
 `--falcon` is not the registered key):
 
 ```sh
-afterglow-sidecar rotate --falcon falcon.key --new-falcon new.key --vote <VOTE> --server <URL> --rpc <RPC>
-afterglow-sidecar disable-bls-recovery --falcon falcon.key --vote <VOTE> --server <URL> --rpc <RPC>
-afterglow-sidecar enable-bls-recovery  --falcon falcon.key --vote <VOTE> --server <URL> --rpc <RPC>
-afterglow-sidecar cancel-reregister    --falcon falcon.key --vote <VOTE> --server <URL> --rpc <RPC>
+afterglow-sidecar rotate --falcon falcon.key --new-falcon new.key --vote <VOTE> --coordinator <URL> --rpc <RPC>
+afterglow-sidecar disable-bls-recovery --falcon falcon.key --vote <VOTE> --coordinator <URL> --rpc <RPC>
+afterglow-sidecar enable-bls-recovery  --falcon falcon.key --vote <VOTE> --coordinator <URL> --rpc <RPC>
+afterglow-sidecar cancel-reregister    --falcon falcon.key --vote <VOTE> --coordinator <URL> --rpc <RPC>
 ```
 
 A lost Falcon key (only while BLS recovery is enabled) is replaced with the
@@ -229,17 +229,17 @@ voter's BLS key, in two steps two full epochs apart (a request in epoch `E`
 finishes from `E + 3`):
 
 ```sh
-afterglow-sidecar request-reregister --voter voter.json --vote <VOTE> --new-falcon new.key --server <URL> --rpc <RPC>
-afterglow-sidecar finish-reregister  --vote <VOTE> --new-falcon new.key --server <URL>
+afterglow-sidecar request-reregister --voter voter.json --vote <VOTE> --new-falcon new.key --coordinator <URL> --rpc <RPC>
+afterglow-sidecar finish-reregister  --vote <VOTE> --new-falcon new.key --coordinator <URL>
 ```
 
 `--new-falcon` reads only `new.key.pub`, so the new secret key need not be
 on the host that holds the voter key. For a voter key kept offline, give
-`--counter <n> --out request.json` in place of `--rpc` and `--server`, and
+`--counter <n> --out request.json` in place of `--rpc` and `--coordinator`, and
 POST the file to `/v1/key-actions`. While a request is pending the program
 takes no second one in the same epoch: every request bumps the counter the
 Falcon key signs over, and this keeps a stolen BLS key from outrunning
-`disable-bls-recovery`. When the server answers `"confirmed": false` the
+`disable-bls-recovery`. When the coordinator answers `"confirmed": false` the
 command says so; check the signature before acting on it.
 
 `run` reads its own `FalconKey` once a minute
@@ -261,7 +261,7 @@ unrecoverable. Back up `falcon.key` before you disable it.
 Config (TOML):
 
 ```toml
-server = "https://afterglow.example.com"
+coordinator = "https://afterglow.example.com"
 vote = "<vote account>"
 falcon_key = "/etc/afterglow/falcon.key"       # public key at falcon.key.pub
 rpc = "http://127.0.0.1:8899"                  # your own node
@@ -274,9 +274,9 @@ Metrics (`afterglow_sidecar_*`): `windows_signed`, `posts_ok`,
 `last_root_slot`, `pending_reregister`, `key_mismatch`. `/health` returns 503
 if the finalized tip has not advanced in 30 s.
 
-## Server guide
+## Coordinator guide
 
-`afterglow-server` collects the sidecars' attestations, checks each against
+`afterglow-coordinator` collects the sidecars' attestations, checks each against
 the signer's registered Falcon key and the epoch's stake set, keeps
 candidates for 640 slots and, with a payer configured, finalizes them
 onchain: `open`, then the `verify` batches of up to five signatures, eight
@@ -291,8 +291,8 @@ pending candidates (a sidecar stops retrying an attestation once it got a
 again onchain.
 
 ```sh
-cargo build --release -p afterglow-server
-afterglow-server --config /etc/afterglow/server.toml   # this default path
+cargo build --release -p afterglow-coordinator
+afterglow-coordinator --config /etc/afterglow/coordinator.toml   # this default path
 ```
 
 Config (TOML):
@@ -301,7 +301,7 @@ Config (TOML):
 rpc = "https://<rpc>"                    # may carry an API key; never logged
 bind = "0.0.0.0:8080"                    # this default
 genesis_hash = "<base58>"                # optional; startup fails if RPC disagrees
-payer = "/etc/afterglow/payer.json"      # optional; without it the server only ingests
+payer = "/etc/afterglow/payer.json"      # optional; without it the coordinator only ingests
 priority_fee = 0                         # total lamports per transaction
 ip_rate = [50, 200]                      # attestation posts per client IP: per second, burst
 vote_fetch_rate = [1, 5]                 # FalconKey fetches per vote
@@ -326,26 +326,26 @@ Endpoints (errors are `{"code": "<Code>", "message": "..."}`):
 
 | Endpoint | Answers |
 |---|---|
-| `POST /v1/attestations` `{vote, slot, message, signature}` (hex) | 202 `{signed_stake, total_stake}` stored; 409 already stored; 400 malformed or slot mismatch; 422 wrong cluster, more than 640 slots behind the tip, not newer than `Latest`, bad signature, or a third candidate in one window; 425 more than 64 slots ahead of the tip the server sees (retry); 404 vote not in the epoch's stake set, or no Falcon key registered by the message's slot; 503 no stake set for the epoch yet, RPC down or key changed mid-check (retry); 429 rate limited |
+| `POST /v1/attestations` `{vote, slot, message, signature}` (hex) | 202 `{signed_stake, total_stake}` stored; 409 already stored; 400 malformed or slot mismatch; 422 wrong cluster, more than 640 slots behind the tip, not newer than `Latest`, bad signature, or a third candidate in one window; 425 more than 64 slots ahead of the tip the coordinator sees (retry); 404 vote not in the epoch's stake set, or no Falcon key registered by the message's slot; 503 no stake set for the epoch yet, RPC down or key changed mid-check (retry); 429 rate limited |
 | `POST /v1/registrations` (`SignedRegistration`, from `register --out`) | 202 `{signature, confirmed}`; 400 malformed; 404 not in the current stake set; 409 already registered; 422 the program would reject it (bad signature or hints, bad key, no BLS key) or did; 429 rate limited or already one with this authorization this epoch; 503 RPC down, no stake set, or no payer |
 | `POST /v1/key-actions` `{vote, action}` (rotate, set/clear BLS recovery, request/cancel/finish re-registration) | as registrations; 404 also for an unregistered vote; 422 also for recovery disabled, nothing pending, wrong pending key, or too early |
 | `GET /v1/latest` | 200 `{slot, quorum, message_hash}` (the onchain `Latest`; slot 0 before the first quorum); 404 `Latest` not initialized; 503 RPC down |
 | `GET /v1/checkpoints/{slot}` | 200 `{slot, message_hash, signed_stake, total_stake, state}` (`pending`, `finalizing`, `finalized`, `expired`); 404 no candidate |
 | `GET /health`, `GET /metrics` | `ok`; Prometheus text |
 
-Metrics (`afterglow_server_*`): `attestations_accepted_total`,
+Metrics (`afterglow_coordinator_*`): `attestations_accepted_total`,
 `attestations_rejected_total{code}`, `falcon_key_refetches_total`,
 `equivocations_total` (a vote signed two messages for one slot),
 `finalized_total`, `finalize_giveups_total`, `tx_failures_total`,
 `epochs_without_stake_set_total`, `candidates`, `finalize_latency_slots`
 (tip minus checkpoint slot when it finalized), `payer_balance_lamports`.
 
-**Funding the payer.** The payer signs every transaction the server sends.
+**Funding the payer.** The payer signs every transaction the coordinator sends.
 Per checkpoint: `open` plus about 12 `verify` transactions on mainnet
 (5,000 lamports each plus `priority_fee`), and the quorum's rent (about
 0.003 SOL) until `close` returns it about 640 slots later. Per registration: the `FalconKey` rent
 (1,122 bytes, about 0.0087 SOL at mainnet rent, never returned) plus the fee. Alert on
-`afterglow_server_payer_balance_lamports` and on `tx_failures_total`. The
+`afterglow_coordinator_payer_balance_lamports` and on `tx_failures_total`. The
 first start also sends `init_latest` if `Latest` does not exist.
 
 ## Client crate (`crates/afterglow-client/`, `afterglow-client`)
@@ -433,13 +433,13 @@ the remaining `ceil(bitmapLen / 8)` bytes.
 ```
 scripts/check-sbf-frames.sh        # cargo build-sbf --arch v3 in program/, fails on stack-frame overflows
 cargo test --workspace
-cargo build --release -p afterglow-server -p afterglow-sidecar
+cargo build --release -p afterglow-coordinator -p afterglow-sidecar
 ```
 
 ## Live runs
 
 Three drivers, every program call in a TXv1 transaction:
-`scripts/e2e-local.sh` runs the whole system (sidecars, server, crank) on a
+`scripts/e2e-local.sh` runs the whole system (sidecars, coordinator, crank) on a
 local Alpenglow test validator, `scripts/cluster/run.py` runs it on
 [four validators](#four-validators), and
 `crates/afterglow-client/examples/e2e.rs` has the cluster helpers (`local`,
@@ -448,17 +448,17 @@ local Alpenglow test validator, `scripts/cluster/run.py` runs it on
 ```sh
 # Prerequisites: the program, the release binaries and epoch-stakes @ a14dd59.
 scripts/check-sbf-frames.sh
-cargo build --release -p afterglow-server -p afterglow-sidecar
+cargo build --release -p afterglow-coordinator -p afterglow-sidecar
 cargo build --release -p afterglow-client --example e2e
 git clone https://github.com/blueshift-gg/epoch-stakes-program && cd epoch-stakes-program
 git checkout a14dd59
 cargo build-sbf --manifest-path program/Cargo.toml && cargo build --release -p epoch-stakes-crank
 
-# Local: sidecars -> server -> program, until Latest advances 3 times.
+# Local: sidecars -> coordinator -> program, until Latest advances 3 times.
 EPOCH_STAKES_DIR=../epoch-stakes-program scripts/e2e-local.sh /tmp/afterglow-e2e
 #   ADVANCES=3  SLOTS_PER_EPOCH=128  PROFILE=release
 
-# Devnet: a BLS vote account, then register through the server or directly.
+# Devnet: a BLS vote account, then register through the coordinator or directly.
 cargo run --release -p afterglow-client --example e2e -- devnet --dir <scratch> [--create-only]
 ```
 
@@ -466,12 +466,12 @@ cargo run --release -p afterglow-client --example e2e -- devnet --dir <scratch> 
 at their real addresses; `e2e local-setup` creates 4 BLS vote accounts
 (`InitializeAccountV2`, each with its own node identity and 100 SOL) with
 75,000 SOL of stake each and waits for it to activate; the epoch-stakes crank
-runs with `--watch 3`; the server runs with a fresh payer; each validator
+runs with `--watch 3`; the coordinator runs with a fresh payer; each validator
 gets a Falcon key from `afterglow-sidecar keygen`, registers through the
-server (`afterglow-sidecar register --server`, retried until the crank has
+coordinator (`afterglow-sidecar register --coordinator`, retried until the crank has
 published the epoch) and runs `afterglow-sidecar run`.
-The script then polls `GET /v1/latest` and finally writes the server's and
-sidecars' metrics and `e2e report` (every transaction the server's payer
+The script then polls `GET /v1/latest` and finally writes the coordinator's and
+sidecars' metrics and `e2e report` (every transaction the coordinator's payer
 sent, with instruction, size and CU).
 
 Two Alpenglow details the script handles, found live: a vote account that
@@ -502,8 +502,8 @@ EPOCH_STAKES_DIR=../epoch-stakes-program python3 scripts/cluster/run.py \
   "$agave/target/debug/afterglow-cluster"
 ```
 
-`PROFILE` picks the server, sidecar and crank builds (default `release`);
-`SERVER_PORT` defaults to 20080, and the four ports above it serve sidecar
+`PROFILE` picks the coordinator, sidecar and crank builds (default `release`);
+`COORDINATOR_PORT` defaults to 20080, and the four ports above it serve sidecar
 metrics. Logs and throwaway keys stay in the printed work directory.
 
 ### Runs with message version 2, 2026-12-29
@@ -545,14 +545,14 @@ Whole run 3 min 16 s from a fresh ledger. All five sidecars' attestations
 for those checkpoints were accepted (`attestations_accepted_total` 20).
 The bootstrap validator holds about 77% of stake (the four new accounts do
 not vote, so they must stay below 40% or the single-node cluster stops
-finalizing), so its signature alone reaches 60% and the server, which picks
+finalizing), so its signature alone reaches 60% and the coordinator, which picks
 the fewest signers, verified one signature per quorum. Rejections were
 expected: windows from before the crank started got 503 `NoStakeSet` (the
 plugin queues footers from validator start, so the sidecars first signed old
 windows) and 422 `NotNewerThanLatest` once newer quorums landed; no
 transaction failed (`tx_failures_total` 0).
 
-Transactions sent by the server's payer (from `e2e report`; sizes are wire
+Transactions sent by the coordinator's payer (from `e2e report`; sizes are wire
 bytes, CU from `getTransaction`):
 
 | Transaction | Size (B) | CU | Signature |
@@ -584,13 +584,13 @@ described.
 |---|---|
 | Upgrade | in place, 195 KB -> 292,248 B (`solana program deploy` auto-extends ProgramData); devnet ProgramData now matches `target/deploy/afterglow_program.so` byte for byte (sha256 `12382893…e42797`); last deploy slot 537370860, signature `5thoAnrgP6gyRt2x8muLCyxiSEFUv1Arb1ncMsR46AmjTMa7VpN1BeXAhYqRGGoTnQSzBZdL5WmstwZQuDoNFzbE` |
 | Existing FalconKey | `oRhUD6gMz4TVom5CwybqZZhzsDZoQyMzn7LXBFsxvec` still parses (`check.mjs --url`, all fields) |
-| Server against devnet | `afterglow-server` locally, devnet RPC, the deploy wallet as payer: created `Latest` `HoBjqKSfv72Zo2rrcYcLMq4TVyFsffDuYgoJ5rPk9ChC` (`init_latest` `42Nb9ka1nBTU5Y8CM4SNgbveHnJ7Zn1omDuSTEfM256LyjaLjNDERKjn2nywwa3aeoiTyPL44C9xL3PVZ2K8p2CP`); `GET /v1/latest` answers slot 0 |
-| Registration through the server | new BLS vote account `6V5Em3mJ4kd5RYd5R8JA6Bci92m1mTVifwgT5fRbKNLN` (voter `G7RX4UmNHMyggUHy3hLsLQYD7rS82N3Yh6wurzMTrAzJ`): `POST /v1/registrations` answered 404 `NotStaked`, as designed: the server only pays for votes in the current epoch's stake set, and a new vote account joins devnet's set two epoch boundaries (about 4 days) after its stake activates. 1.01 SOL is delegated to it (stake account `6Jk3WkideJ5xEPRTbvegcoLi5WsuYB5TMisk2CMtgaGm`, activating from epoch 1243) so the server registration can be retried from epoch 1245 |
+| Coordinator against devnet | `afterglow-coordinator` locally, devnet RPC, the deploy wallet as payer: created `Latest` `HoBjqKSfv72Zo2rrcYcLMq4TVyFsffDuYgoJ5rPk9ChC` (`init_latest` `42Nb9ka1nBTU5Y8CM4SNgbveHnJ7Zn1omDuSTEfM256LyjaLjNDERKjn2nywwa3aeoiTyPL44C9xL3PVZ2K8p2CP`); `GET /v1/latest` answers slot 0 |
+| Registration through the coordinator | new BLS vote account `6V5Em3mJ4kd5RYd5R8JA6Bci92m1mTVifwgT5fRbKNLN` (voter `G7RX4UmNHMyggUHy3hLsLQYD7rS82N3Yh6wurzMTrAzJ`): `POST /v1/registrations` answered 404 `NotStaked`, as designed: the coordinator only pays for votes in the current epoch's stake set, and a new vote account joins devnet's set two epoch boundaries (about 4 days) after its stake activates. 1.01 SOL is delegated to it (stake account `6Jk3WkideJ5xEPRTbvegcoLi5WsuYB5TMisk2CMtgaGm`, activating from epoch 1243) so the coordinator registration can be retried from epoch 1245 |
 | Direct registration | vote `2iHNF6JqEFjAexmwyKFFwdBedRXHWeHVJpGCTXDs88tu` (voter `7BRxU6fbjbpuowZZgoccaifE9g62DbHMgZ9JDGUnWU9c`): `register` 1,852 B, 286,440 CU, `4idmgsPQBGbGezSYSZpWYCgKRrpBGxDBEcuRK3vqUqJffydVr429mguvVb4BKvcG6chGxM75hj2zVQefsLEfYnCS`; FalconKey `B9EVUrEULHWNuZKdFJNeZLJJA9jFBd7yZrVa1P5RXsGe` (counter 1, bls_recovery 1, prepared key matches) |
 | IDL | republished in place to the existing metadata account `78Tuk2EAFznjeenML6iRE9TdHKaSBXk6zVFxmQMw4xZy` (seed `idl`); the fetched IDL equals `idl/afterglow.json`; `check.mjs --url` passes on both FalconKeys and `Latest` |
 | Cost | 1.287 SOL from the wallet: upgrade 0.252 (ProgramData extension rent 0.2506 + fees; the temporary buffer is refunded), two vote accounts 0.010 each (rent at devnet's rates), `register` 0.003, `init_latest` and IDL update about 0.0015, and 1.01 SOL delegated stake (recoverable) |
 
-### Earlier runs, 2026-12-26 (e2e `local` / `devnet`, before the server)
+### Earlier runs, 2026-12-26 (e2e `local` / `devnet`, before the coordinator)
 
 These predate Pinocchio 0.12, the faster BLS check and the switch to the live
 epoch-stakes program: they used the earlier per-builder table prototype

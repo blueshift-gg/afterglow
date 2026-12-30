@@ -1,4 +1,4 @@
-//! Server configuration (TOML).
+//! Coordinator configuration (TOML).
 //!
 //! ```toml
 //! rpc = "http://127.0.0.1:8899"
@@ -7,7 +7,7 @@
 //! ip_rate = [50, 200]          # posts per client IP: per second, burst (optional)
 //! vote_fetch_rate = [1, 5]     # FalconKey RPC fetches per vote: per second, burst (optional)
 //! refetch_rate = [100, 200]    # FalconKey RPC fetches in total: per second, burst (optional)
-//! payer = "/etc/afterglow/payer.json"  # optional; without it the server only ingests
+//! payer = "/etc/afterglow/payer.json"  # optional; without it the coordinator only ingests
 //! priority_fee = 0             # lamports per transaction (optional)
 //! paid_ip_rate = [1, 5]        # registrations / key actions per client IP (optional)
 //! paid_rate = [1, 10]          # registrations / key actions in total (optional)

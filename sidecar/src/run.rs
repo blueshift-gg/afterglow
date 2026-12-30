@@ -24,7 +24,7 @@ pub const HEALTH_MAX_ROOT_AGE: Duration = Duration::from_secs(30);
 pub struct Metrics {
     pub windows_signed: AtomicU64,
     pub posts_ok: AtomicU64,
-    /// Attestations the server permanently rejected (not retried).
+    /// Attestations the coordinator permanently rejected (not retried).
     pub posts_rejected: AtomicU64,
     /// Failed delivery attempts (each retry counts).
     pub posts_failed: AtomicU64,
@@ -53,13 +53,13 @@ impl Metrics {
             (
                 "posts_ok",
                 "counter",
-                "Attestations accepted by the server.",
+                "Attestations accepted by the coordinator.",
                 &self.posts_ok,
             ),
             (
                 "posts_rejected",
                 "counter",
-                "Attestations permanently rejected by the server.",
+                "Attestations permanently rejected by the coordinator.",
                 &self.posts_rejected,
             ),
             (

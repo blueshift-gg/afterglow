@@ -1,4 +1,4 @@
-//! HTTP wire types between sidecar and server (JSON).
+//! HTTP wire types between sidecar and coordinator (JSON).
 //!
 //! Binary fields are strings: vote accounts and addresses in base58, hashes,
 //! messages, keys and signatures in lowercase hex.
@@ -61,7 +61,7 @@ pub struct LatestResponse {
     pub message_hash: String,
 }
 
-/// Lifecycle of a checkpoint candidate on the server.
+/// Lifecycle of a checkpoint candidate on the coordinator.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CheckpointState {

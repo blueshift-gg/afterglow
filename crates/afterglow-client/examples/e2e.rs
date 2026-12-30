@@ -6,7 +6,7 @@
 //!     --rpc http://127.0.0.1:18899 --ledger <test-ledger> --dir <scratch>
 //!
 //! # Vote accounts and stake only, for scripts/e2e-local.sh (sidecars,
-//! # server and crank do the rest):
+//! # coordinator and crank do the rest):
 //! cargo run --release -p afterglow-client --example e2e -- local-setup \
 //!     --rpc http://127.0.0.1:18899 --ledger <test-ledger> --dir <scratch>
 //!
@@ -17,7 +17,7 @@
 //! # Devnet registration (program already deployed):
 //! cargo run --release -p afterglow-client --example e2e -- devnet \
 //!     --rpc https://api.devnet.solana.com --dir <scratch> [--payer ~/.config/solana/id.json] \
-//!     [--create-only]   # vote account only, to register through the server
+//!     [--create-only]   # vote account only, to register through the coordinator
 //! ```
 //!
 //! `local` creates 4 vote accounts with BLS keys (vote program
@@ -38,7 +38,6 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use afterglow::stakes::{StakeSet, STAKES_CURRENT, STAKES_PREVIOUS};
 use afterglow::{
     FalconKey, Latest, Quorum, FALCON_SIG_LEN, MESSAGE_BANK_HASH, MESSAGE_GENESIS, MESSAGE_HEADER,
@@ -49,6 +48,7 @@ use afterglow_client::{
     quorum::{plan_batches, signature_valid},
     registration, tx,
 };
+use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use pqcrypto_falcon::falcon512;
 use pqcrypto_traits::sign::{PublicKey as _, SecretKey as _};
 use serde_json::{json, Value};
@@ -570,14 +570,7 @@ fn local_validators(
         let node = keypair_in(dir, &format!("local-{name}-node"))?;
         let vote = vote_kp.pubkey();
         if rpc.account(&vote)?.is_none() {
-            let ixs = create_vote_ixs(
-                rpc,
-                &payer.pubkey(),
-                &vote,
-                &node.pubkey(),
-                &voter,
-                true,
-            )?;
+            let ixs = create_vote_ixs(rpc, &payer.pubkey(), &vote, &node.pubkey(), &voter, true)?;
             let raw = build_v1_multi(
                 &[&payer, &vote_kp, &node],
                 &ixs,
@@ -596,8 +589,18 @@ fn local_validators(
                 &vote,
                 VOTE_FUNDING_SOL * LAMPORTS_PER_SOL - balance,
             );
-            let raw = build_v1_multi(&[&payer], &[ix], rpc.blockhash()?, SETUP_CU, SETUP_LOADED_DATA)?;
-            rpc.send(&format!("fund vote {name} to {VOTE_FUNDING_SOL} SOL"), &raw, log)?;
+            let raw = build_v1_multi(
+                &[&payer],
+                &[ix],
+                rpc.blockhash()?,
+                SETUP_CU,
+                SETUP_LOADED_DATA,
+            )?;
+            rpc.send(
+                &format!("fund vote {name} to {VOTE_FUNDING_SOL} SOL"),
+                &raw,
+                log,
+            )?;
         }
         if rpc.account(&stake_kp.pubkey())?.is_none() {
             let ixs = stake_ix::create_account_and_delegate_stake(
@@ -671,7 +674,7 @@ fn wait_stake_active(rpc: &Rpc, vals: &[Validator]) -> Res<()> {
 }
 
 /// `local-setup`: the vote accounts and stake only. Registration, the quorum
-/// and the epoch-stakes crank are left to the sidecars, the server and the
+/// and the epoch-stakes crank are left to sidecars, the coordinator and the
 /// crank (scripts/e2e-local.sh). Writes `dir/local-votes.txt`: one
 /// `name vote voter-keypair-file` line per validator.
 fn local_setup(rpc: &Rpc, ledger: &Path, dir: &Path) -> Res<()> {
@@ -679,7 +682,11 @@ fn local_setup(rpc: &Rpc, ledger: &Path, dir: &Path) -> Res<()> {
     let alpenglow = feature_active(rpc, ALPENGLOW_FEATURE)?;
     println!(
         "feature Alpenglow (SIMD-0326): {}",
-        if alpenglow { "active" } else { "INACTIVE (TowerBFT)" }
+        if alpenglow {
+            "active"
+        } else {
+            "INACTIVE (TowerBFT)"
+        }
     );
     let (_payer, vals) = local_validators(rpc, ledger, dir, &mut log)?;
     let mut lines = String::new();
@@ -714,7 +721,10 @@ fn report(rpc: &Rpc, payer: &Pubkey) -> Res<()> {
         if page.is_empty() {
             break;
         }
-        before = page.last().and_then(|x| x["signature"].as_str()).map(String::from);
+        before = page
+            .last()
+            .and_then(|x| x["signature"].as_str())
+            .map(String::from);
         sigs.extend(page);
     }
     sigs.reverse();
@@ -737,7 +747,11 @@ fn report(rpc: &Rpc, payer: &Pubkey) -> Res<()> {
             .unwrap_or(0);
         let keys = &t["transaction"]["message"]["accountKeys"];
         let mut names = Vec::new();
-        for i in t["transaction"]["message"]["instructions"].as_array().into_iter().flatten() {
+        for i in t["transaction"]["message"]["instructions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
             let prog = keys[i["programIdIndex"].as_u64().unwrap_or(0) as usize]
                 .as_str()
                 .unwrap_or_default();
@@ -772,7 +786,11 @@ fn report(rpc: &Rpc, payer: &Pubkey) -> Res<()> {
             names.join(" + "),
             size,
             t["meta"]["computeUnitsConsumed"],
-            if t["meta"]["err"].is_null() { "".into() } else { t["meta"]["err"].to_string() },
+            if t["meta"]["err"].is_null() {
+                "".into()
+            } else {
+                t["meta"]["err"].to_string()
+            },
             sig
         );
     }
@@ -1117,7 +1135,12 @@ fn main() -> Res<()> {
             let payer = opt("--payer")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| Path::new(&home).join(".config/solana/id.json"));
-            devnet(&rpc, &payer, &dir, args.iter().any(|a| a == "--create-only"))
+            devnet(
+                &rpc,
+                &payer,
+                &dir,
+                args.iter().any(|a| a == "--create-only"),
+            )
         }
         _ => Err(
             "usage: e2e <local|local-setup|report|devnet> --dir <dir> [--rpc <url>] \

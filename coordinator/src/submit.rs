@@ -64,7 +64,7 @@ pub enum PaidReject {
     NoStakeSet,
     /// RPC failed (retry later).
     ChainUnavailable,
-    /// The server has no payer configured.
+    /// The coordinator has no payer configured.
     NoPayer,
 }
 

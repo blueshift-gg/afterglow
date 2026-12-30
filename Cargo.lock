@@ -44,6 +44,45 @@ dependencies = [
 ]
 
 [[package]]
+name = "afterglow-coordinator"
+version = "0.1.0"
+dependencies = [
+ "afterglow",
+ "afterglow-client",
+ "afterglow-core",
+ "anyhow",
+ "axum",
+ "base64 0.22.1",
+ "bs58",
+ "clap",
+ "futures-util",
+ "hex",
+ "http-body-util",
+ "pqcrypto-falcon",
+ "pqcrypto-traits",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "solana-bls",
+ "solana-bls-signatures",
+ "solana-epoch-schedule",
+ "solana-falcon512",
+ "solana-hash",
+ "solana-instruction 4.0.0",
+ "solana-keypair",
+ "solana-message 6.0.0",
+ "solana-pubkey 4.4.0",
+ "solana-signature",
+ "solana-signer",
+ "tokio",
+ "toml",
+ "tower",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "afterglow-core"
 version = "0.1.0"
 dependencies = [
@@ -59,8 +98,8 @@ version = "0.1.0"
 dependencies = [
  "afterglow",
  "afterglow-client",
+ "afterglow-coordinator",
  "afterglow-core",
- "afterglow-server",
  "anyhow",
  "axum",
  "bs58",
@@ -101,45 +140,6 @@ dependencies = [
  "solana-signer",
  "solana-svm",
  "solana-vote-interface",
-]
-
-[[package]]
-name = "afterglow-server"
-version = "0.1.0"
-dependencies = [
- "afterglow",
- "afterglow-client",
- "afterglow-core",
- "anyhow",
- "axum",
- "base64 0.22.1",
- "bs58",
- "clap",
- "futures-util",
- "hex",
- "http-body-util",
- "pqcrypto-falcon",
- "pqcrypto-traits",
- "reqwest",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "solana-bls",
- "solana-bls-signatures",
- "solana-epoch-schedule",
- "solana-falcon512",
- "solana-hash",
- "solana-instruction 4.0.0",
- "solana-keypair",
- "solana-message 6.0.0",
- "solana-pubkey 4.4.0",
- "solana-signature",
- "solana-signer",
- "tokio",
- "toml",
- "tower",
- "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]

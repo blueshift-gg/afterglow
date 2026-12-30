@@ -1,5 +1,5 @@
 //! `afterglow-sidecar`: signs each 64-slot window's finalized checkpoint with
-//! the validator's Falcon-512 key and posts it to the Afterglow server. Also
+//! the validator's Falcon-512 key and posts it to the Afterglow coordinator. Also
 //! the one-shot key commands (keygen, register, rotate, BLS recovery,
 //! re-registration).
 
@@ -58,9 +58,9 @@ enum Cmd {
         vote: Pubkey,
         #[arg(long)]
         falcon: PathBuf,
-        /// Server to submit to (required unless --out is given).
-        #[arg(long, required_unless_present = "out")]
-        server: Option<String>,
+        /// Coordinator to submit to (required unless --out is given).
+        #[arg(long, alias = "server", required_unless_present = "out")]
+        coordinator: Option<String>,
         /// Write the signed registration here instead of posting it.
         #[arg(long)]
         out: Option<PathBuf>,
@@ -99,9 +99,9 @@ enum Cmd {
         /// The new key file; only its `.pub` is read.
         #[arg(long)]
         new_falcon: PathBuf,
-        /// Server to submit to (required unless --out is given).
-        #[arg(long, required_unless_present = "out")]
-        server: Option<String>,
+        /// Coordinator to submit to (required unless --out is given).
+        #[arg(long, alias = "server", required_unless_present = "out")]
+        coordinator: Option<String>,
         /// JSON-RPC URL, to read the FalconKey counter (or give --counter).
         #[arg(long, required_unless_present = "counter")]
         rpc: Option<String>,
@@ -119,8 +119,8 @@ enum Cmd {
         /// The new key file; only its `.pub` is read.
         #[arg(long)]
         new_falcon: PathBuf,
-        #[arg(long)]
-        server: String,
+        #[arg(long, alias = "server")]
+        coordinator: String,
     },
 }
 
@@ -131,8 +131,8 @@ struct KeyCmd {
     falcon: PathBuf,
     #[arg(long)]
     vote: Pubkey,
-    #[arg(long)]
-    server: String,
+    #[arg(long, alias = "server")]
+    coordinator: String,
     /// JSON-RPC URL, to read the FalconKey counter.
     #[arg(long)]
     rpc: String,
@@ -143,7 +143,7 @@ impl From<KeyCmd> for commands::KeyArgs {
         commands::KeyArgs {
             falcon: k.falcon,
             vote: k.vote,
-            server: k.server,
+            coordinator: k.coordinator,
             rpc: k.rpc,
         }
     }
@@ -166,14 +166,14 @@ async fn main() -> Result<()> {
             voter,
             vote,
             falcon,
-            server,
+            coordinator,
             out,
         } => {
             commands::register(&commands::RegisterArgs {
                 voter,
                 vote,
                 falcon,
-                server,
+                coordinator,
                 out,
             })
             .await
@@ -186,7 +186,7 @@ async fn main() -> Result<()> {
             voter,
             vote,
             new_falcon,
-            server,
+            coordinator,
             rpc,
             counter,
             out,
@@ -195,7 +195,7 @@ async fn main() -> Result<()> {
                 voter,
                 vote,
                 new_falcon,
-                server,
+                coordinator,
                 rpc,
                 counter,
                 out,
@@ -205,8 +205,8 @@ async fn main() -> Result<()> {
         Cmd::FinishReregister {
             vote,
             new_falcon,
-            server,
-        } => commands::finish_reregister(&vote, &new_falcon, &server).await,
+            coordinator,
+        } => commands::finish_reregister(&vote, &new_falcon, &coordinator).await,
     }
 }
 
@@ -250,8 +250,8 @@ async fn run(cfg: Config) -> Result<()> {
         });
     }
     let (tip_tx, tip_rx) = watch::channel(0u64);
-    let mut poster = Poster::new(&cfg.server, tip_rx, metrics.clone());
-    tracing::info!(%vote, server = %cfg.server, "afterglow-sidecar running");
+    let mut poster = Poster::new(&cfg.coordinator, tip_rx, metrics.clone());
+    tracing::info!(%vote, coordinator = %cfg.coordinator, "afterglow-sidecar running");
 
     // SIGTERM is what `systemctl stop` sends.
     let mut term = signal(SignalKind::terminate()).context("SIGTERM handler")?;
@@ -269,7 +269,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn register_server_is_optional_with_out() {
+    fn register_coordinator_is_optional_with_out() {
         let base = [
             "afterglow-sidecar",
             "register",
@@ -282,7 +282,8 @@ mod tests {
         ];
         let with = |extra: &[&str]| Cli::try_parse_from(base.iter().chain(extra.iter()));
         assert!(with(&["--out", "r.json"]).is_ok());
-        assert!(with(&["--server", "http://s"]).is_ok());
+        assert!(with(&["--coordinator", "http://s"]).is_ok());
+        assert!(with(&["--server", "http://s"]).is_ok(), "deprecated alias");
         assert!(with(&[]).is_err());
     }
 }

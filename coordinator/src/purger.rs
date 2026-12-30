@@ -1,5 +1,5 @@
 //! Purger: drops candidates older than `MAX_AGE` slots and closes the quorum
-//! accounts this server opened once `Latest` is `MAX_AGE` slots past them,
+//! accounts this coordinator opened once `Latest` is `MAX_AGE` slots past them,
 //! returning their rent to the payer. (The program allows `close` as soon
 //! as `Latest` is newer; waiting keeps a quorum readable for anyone who
 //! read `Latest` just before it moved on.)

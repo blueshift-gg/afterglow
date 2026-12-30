@@ -5,35 +5,35 @@ use afterglow_loadgen::{prom, run, Params};
 use anyhow::{bail, Context, Result};
 use clap::Parser;
 
-/// Posts synthetic Falcon-signed attestations at an Afterglow server.
+/// Posts synthetic Falcon-signed attestations at an Afterglow coordinator.
 ///
-/// With `--mock-chain` the server runs in-process against a modelled chain
+/// With `--mock-chain` the coordinator runs in-process against a modelled chain
 /// holding the validators (real mainnet stakes, up to 690) and finalizes.
-/// Against a real `--server` the synthetic votes are not registered, so
+/// Against a real `--coordinator` the synthetic votes are not registered, so
 /// expect 404s: it then measures the rejection path.
 #[derive(Parser)]
 #[command(name = "afterglow-loadgen", version, about)]
 struct Cli {
-    /// Server base URL (ignored with --mock-chain).
-    #[arg(long, default_value = "http://127.0.0.1:8080")]
-    server: String,
+    /// Coordinator base URL (ignored with --mock-chain).
+    #[arg(long, alias = "server", default_value = "http://127.0.0.1:8080")]
+    coordinator: String,
     #[arg(long, default_value_t = 100)]
     validators: usize,
     #[arg(long, default_value_t = 5)]
     windows: usize,
-    /// Run the server in-process against a mock chain.
+    /// Run the coordinator in-process against a mock chain.
     #[arg(long)]
     mock_chain: bool,
     /// Posts in flight at once.
     #[arg(long, default_value_t = 64)]
     concurrency: usize,
-    /// Slot of the first window (remote servers: near the chain tip).
+    /// Slot of the first window (remote coordinators: near the chain tip).
     #[arg(long)]
     slot: Option<u64>,
-    /// Cluster genesis hash, base58 (remote servers).
+    /// Cluster genesis hash, base58 (remote coordinators).
     #[arg(long)]
     genesis: Option<String>,
-    /// Seconds to wait for Latest per window; 0 skips (no payer on server).
+    /// Seconds to wait for Latest per window; 0 skips (no payer on coordinator).
     #[arg(long, default_value_t = 60)]
     latest_timeout: u64,
 }
@@ -63,7 +63,7 @@ async fn main() -> Result<()> {
         if cli.slot.is_none() || cli.genesis.is_none() {
             bail!("without --mock-chain, pass --slot and --genesis");
         }
-        (cli.server.clone(), None)
+        (cli.coordinator.clone(), None)
     };
     let mock = _mock.as_ref();
     let report = run(&url, &p, vals, |slot| {
@@ -82,8 +82,8 @@ async fn main() -> Result<()> {
     if let Ok(text) = reqwest::get(format!("{url}/metrics")).await?.text().await {
         let m = prom::parse(&text);
         for name in [
-            "afterglow_server_attestations_accepted_total",
-            "afterglow_server_finalized_total",
+            "afterglow_coordinator_attestations_accepted_total",
+            "afterglow_coordinator_finalized_total",
         ] {
             if let Some(v) = m.get(name, &[]) {
                 println!("{name} {v}");

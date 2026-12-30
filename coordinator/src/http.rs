@@ -64,7 +64,7 @@ impl Reject {
     pub fn status(self) -> StatusCode {
         match self {
             Reject::BadEncoding | Reject::SlotMismatch => StatusCode::BAD_REQUEST,
-            // The server's RPC node may only be behind: sidecars retry 425.
+            // The coordinator's RPC node may only be behind: sidecars retry 425.
             Reject::TooNew => StatusCode::TOO_EARLY,
             Reject::WrongGenesis
             | Reject::TooOld
@@ -87,7 +87,9 @@ impl Reject {
             Reject::WrongGenesis => "message is for another cluster",
             Reject::SlotMismatch => "message slot differs from `slot`",
             Reject::TooOld => "slot is more than 640 slots behind the tip",
-            Reject::TooNew => "slot is more than 64 slots ahead of the tip this server sees; retry",
+            Reject::TooNew => {
+                "slot is more than 64 slots ahead of the tip this coordinator sees; retry"
+            }
             Reject::NotNewerThanLatest => "slot is not after the onchain Latest",
             Reject::NoStakeSet => "no stake set for this epoch yet; retry later",
             Reject::NotStaked => "vote account is not in the epoch's stake set",
@@ -109,7 +111,7 @@ impl IntoResponse for Reject {
     }
 }
 
-/// The client IP, if the server was started with connect info: the TCP
+/// The client IP, if the coordinator was started with connect info: the TCP
 /// peer, or, when the peer is a trusted proxy, the right-most untrusted
 /// `X-Forwarded-For` address (see [`crate::proxy`]).
 pub struct ClientIp(Option<IpAddr>);
@@ -221,7 +223,7 @@ impl PaidReject {
             }
             PaidReject::NoStakeSet => "no stake set for the current epoch yet; retry later",
             PaidReject::ChainUnavailable => "RPC unavailable; retry later",
-            PaidReject::NoPayer => "this server does not submit transactions",
+            PaidReject::NoPayer => "this coordinator does not submit transactions",
         }
     }
 }

@@ -1,6 +1,6 @@
-//! What the server reads from (and sends to) the cluster.
+//! What the coordinator reads from (and sends to) the cluster.
 //!
-//! [`Chain`] is the seam between the server's logic and JSON-RPC:
+//! [`Chain`] is the seam between the coordinator's logic and JSON-RPC:
 //! [`RpcChain`] talks to a node, [`FakeChain`] (tests) is an in-memory stand-in.
 
 use std::collections::HashMap;
@@ -18,7 +18,7 @@ use solana_epoch_schedule::EpochSchedule;
 use solana_pubkey::Pubkey;
 use solana_signature::Signature;
 
-/// A stake set (`current` or `previous` account data) the server keeps,
+/// A stake set (`current` or `previous` account data) the coordinator keeps,
 /// with a vote → rank index.
 #[derive(Clone, Debug)]
 pub struct OwnedStakeSet {
@@ -68,7 +68,7 @@ pub struct LatestInfo {
     pub message_hash: [u8; 32],
 }
 
-/// The fields of a `FalconKey` account the server checks key actions against.
+/// The fields of a `FalconKey` account the coordinator checks key actions against.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FalconKeyInfo {
     pub registered_slot: u64,
@@ -83,7 +83,7 @@ pub struct FalconKeyInfo {
 pub const VOTE_PROGRAM: Pubkey =
     Pubkey::from_str_const("Vote111111111111111111111111111111111111111");
 /// `Latest` from its account. One created before it carried the message
-/// reads as missing, so the server sends the `init_latest` that grows it,
+/// reads as missing, so the coordinator sends the `init_latest` that grows it,
 /// as it does for one that was never created.
 fn parse_latest(owner: &[u8; 32], data: &[u8]) -> Result<Option<LatestInfo>> {
     if owner == &afterglow::ID && data.len() == afterglow::L_MESSAGE {

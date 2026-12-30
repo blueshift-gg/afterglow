@@ -1,4 +1,4 @@
-//! Transactions the server pays for: building, sending and confirming.
+//! Transactions the coordinator pays for: building, sending and confirming.
 
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::{Duration, Instant};
@@ -15,7 +15,7 @@ use solana_signer::Signer as _;
 use crate::chain::{Chain, TxStatus};
 use crate::state::State;
 
-/// The server's fee payer and how it sends.
+/// The coordinator's fee payer and how it sends.
 pub struct Payer {
     pub keypair: Keypair,
     /// Total priority fee per transaction, lamports (0: none).

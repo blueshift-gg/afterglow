@@ -1,4 +1,4 @@
-//! Offchain versions of the program's signature checks, so the server can
+//! Offchain versions of the program's signature checks, so the coordinator can
 //! refuse what the program would reject before paying for it.
 
 use afterglow::{BLS_DST, BLS_SIG_LEN, FALCON_SIG_LEN, HINTS_LEN, PREPARED_LEN};

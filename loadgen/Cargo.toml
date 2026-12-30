@@ -1,6 +1,6 @@
 [package]
 name = "afterglow-loadgen"
-description = "Load generator for the Afterglow server's attestation ingest."
+description = "Load generator for the Afterglow coordinator's attestation ingest."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -18,7 +18,7 @@ path = "src/main.rs"
 afterglow = { path = "../crates/afterglow" }
 afterglow-client = { path = "../crates/afterglow-client" }
 afterglow-core = { path = "../crates/afterglow-core" }
-afterglow-server = { path = "../server", features = ["mock"] }
+afterglow-coordinator = { path = "../coordinator", features = ["mock"] }
 anyhow = "1"
 axum = "0.8"
 bs58 = "0.5"

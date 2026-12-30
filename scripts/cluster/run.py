@@ -18,7 +18,7 @@ target = Path(__file__).resolve().parents[2] / "target"
 profile = os.getenv("PROFILE", "release")
 stakes = Path(os.environ["EPOCH_STAKES_DIR"]).resolve() / "target"
 crank = stakes / profile / "epoch-stakes-crank"
-server = target / profile / "afterglow-server"
+coordinator = target / profile / "afterglow-coordinator"
 sidecar = target / profile / "afterglow-sidecar"
 cluster = Path(sys.argv[1]).resolve()
 work = Path(tempfile.mkdtemp(prefix="afterglow-cluster-")).resolve()
@@ -27,7 +27,7 @@ os.environ["FARF_DIR"] = str(work)
 os.environ["RUST_LOG"] = "warn,agave_votor::event_handler=info"
 for key in ["RAYON_NUM_THREADS", "SOLANA_RAYON_THREADS", "TOKIO_WORKER_THREADS"]:
     os.environ.setdefault(key, "4")
-port = int(os.getenv("SERVER_PORT", "20080"))
+port = int(os.getenv("COORDINATOR_PORT", "20080"))
 api = f"http://127.0.0.1:{port}"
 procs = []
 # Quorum offsets, from crates/afterglow/src/lib.rs.
@@ -121,14 +121,14 @@ def run():
     assert rpc(url, "getMinimumBalanceForRentExemption", 1122) > 0
     payer = work / "payer.json"
     cfg = config(
-        work / "server.toml",
+        work / "coordinator.toml",
         rpc=url,
         payer=payer,
         genesis_hash=genesis,
         bind=api[7:],
     )
     start("crank", crank, "--url", url, "--keypair", payer, "--watch", "3")
-    start("server", server, "--config", cfg)
+    start("coordinator", coordinator, "--config", cfg)
     wait("Latest initialization", lambda: get("latest"))
     for i, (_, vote, endpoint) in enumerate(nodes):
         key = work / f"{i}.falcon"
@@ -142,7 +142,7 @@ def run():
             vote,
             "--falcon",
             key,
-            "--server",
+            "--coordinator",
             api,
         ]
         wait(
@@ -151,7 +151,7 @@ def run():
         )
         config(
             work / f"{i}.toml",
-            server=api,
+            coordinator=api,
             vote=vote,
             falcon_key=key,
             rpc=endpoint,
