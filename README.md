@@ -621,9 +621,11 @@ sidecar per validator. Two signers must leave a checkpoint `pending` and
 `Latest` at 0; three must finalize it; then a different three must finalize
 the next one, and `/v1/stream` must show it go `pending` → `final_offchain` →
 `finalized`. Then the coordinator is stopped while the next checkpoint is
-still collecting and started again: that checkpoint must still finalize
-(the sidecars re-post on the new `boot_id`, counted in
-`afterglow_sidecar_reposts`), followed by the next two windows' checkpoints.
+still collecting and started again: the new process must get all three of
+its signatures back (retried posts, and re-posts on the new `boot_id`,
+counted in `afterglow_sidecar_reposts`), and then three consecutive
+checkpoints must finalize, starting with that one or, if the next window's
+won the race, with the next window's (the old one then `superseded`).
 For each finalized checkpoint, every node's `SlotHashes` must hold the bank
 hash in the quorum's message. `NONVOTING=1` turns ordinary voting off on the
 fourth validator, whose endorsement must still count. The stream is saved to
