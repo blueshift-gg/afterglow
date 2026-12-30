@@ -53,7 +53,9 @@ It only adds an issuer, using the Cloudflare token already in
 
    ```sh
    PW=$(openssl rand -hex 24)
-   kubectl -n database exec -i <postgres pod> -- psql -U postgres -v ON_ERROR_STOP=1 -v pw="$PW" <<'SQL'
+   kubectl -n database exec -i <postgres pod> -- sh -c '
+     export PGPASSWORD="${POSTGRES_PASSWORD:-$(cat "$POSTGRES_PASSWORD_FILE")}"
+     exec psql -U postgres -v ON_ERROR_STOP=1 -v pw="$1"' sh "$PW" <<'SQL'
    CREATE ROLE afterglow_devnet LOGIN PASSWORD :'pw' CONNECTION LIMIT 15;
    CREATE DATABASE afterglow_devnet OWNER afterglow_devnet;
    REVOKE CONNECT, TEMPORARY ON DATABASE afterglow_devnet FROM PUBLIC;
