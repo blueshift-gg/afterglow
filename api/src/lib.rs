@@ -2,6 +2,8 @@
 
 pub mod decode;
 pub mod keys;
+pub mod pg;
+pub mod store;
 
 #[cfg(test)]
 pub mod testutil;
