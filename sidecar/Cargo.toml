@@ -1,6 +1,6 @@
 [package]
 name = "afterglow-sidecar"
-description = "Afterglow validator sidecar: signs one finalized checkpoint per 64-slot window with Falcon-512 and posts it to the Afterglow server."
+description = "Afterglow validator sidecar: signs one finalized checkpoint per 64-slot window with Falcon-512 and posts it to the Afterglow coordinator."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

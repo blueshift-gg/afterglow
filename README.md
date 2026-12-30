@@ -91,11 +91,13 @@ that locks it ([lock prompt](#lock-prompt)).
   on whoever holds it.
 - **Snapshot boot.** A node started from a snapshot holds up to 512
   `SlotHashes` entries it did not compute, and nothing over RPC says where
-  they end. The sidecar signs only windows that closed after its session
-  started (see [sessions](#operator-guide)), so a restart costs a few
-  checkpoints, never a signature over a hash the node did not compute.
-- **Root only after replay.** Both clients root (and report at `finalized`)
-  only blocks they replayed themselves; this was checked in their code (split
+  they end. The sidecar signs a window only if both its checkpoint block and
+  the block that closes it are newer than the session's baseline, the newest
+  finalized slot of the session's first poll (see
+  [sessions](#operator-guide)). So a restart costs a few checkpoints, never a
+  signature over a hash the node did not compute.
+- **Root only after replay.** Both clients root (and so list in `getBlocks`
+  at `finalized` commitment) only blocks they replayed themselves; this was checked in their code (split
   design, Appendix A) and is re-checked on each new major client version.
 - **Agave's `finalized` is not its root**: it moves on a finalization
   certificate alone. The sidecar's rooted check (`getBlocks`) closes this.
@@ -383,10 +385,16 @@ registered slot: <slot>
 bls recovery: on | off
 pending re-registration: none | epoch <E>
 onchain key: matches the loaded key | DIFFERS from the loaded key (onchain <sha256>)
+last signed checkpoint finalized: <slot> | none yet | unknown
 ```
 
 `bls recovery: off` with no pending re-registration means the key counts
-toward `locked_stake`.
+toward `locked_stake`. The last line asks the coordinator
+(`GET /v1/checkpoints/{slot}`) about the newest 16 of the posts kept in
+`<vote>.posts.json` and names the newest one `finalized` over the same
+message. The coordinator only holds the last 448 slots since its last start,
+so an older finalization shows as `none yet`; `unknown` means the
+coordinator could not be reached. It never makes `status` fail.
 
 ## Coordinator guide
 

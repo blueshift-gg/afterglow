@@ -118,6 +118,9 @@ pub async fn status(cfg: &crate::config::Config) -> Result<String> {
     let vote = cfg.vote_pubkey()?;
     let loaded = crate::signer::prepared_key(&load_public(&cfg.falcon_key)?)?;
     let st = fetch_falcon_key(&cfg.rpc, &vote).await?;
+    let posts =
+        crate::poster::load_posts(&cfg.falcon_key.with_file_name(format!("{vote}.posts.json")));
+    let finalized = last_finalized_signed(&cfg.coordinator, posts).await;
     let hash = |k: &[u8]| hex::encode(Sha256::digest(k));
     let pending = match st.pending_key_hash {
         Some(_) => format!("epoch {}", st.pending_epoch),
@@ -137,11 +140,62 @@ pub async fn status(cfg: &crate::config::Config) -> Result<String> {
          registered slot: {}\n\
          bls recovery: {}\n\
          pending re-registration: {pending}\n\
-         onchain key: {onchain}\n",
+         onchain key: {onchain}\n\
+         last signed checkpoint finalized: {finalized}\n",
         hash(&loaded),
         st.registered_slot,
         if st.bls_recovery { "on" } else { "off" },
     ))
+}
+
+/// How many of the newest kept posts `status` asks the coordinator about.
+const STATUS_CHECKPOINTS: usize = 16;
+
+/// The newest checkpoint this sidecar signed (among the posts it keeps, the
+/// last 448 slots) that the coordinator reports `finalized` with the same
+/// message: its slot, `none yet`, or `unknown` when the coordinator could
+/// not be reached. Never fails. The coordinator only knows candidates it
+/// holds in memory (448 slots, since its last start), so an older
+/// finalization shows as `none yet`.
+async fn last_finalized_signed(
+    coordinator: &str,
+    mut posts: Vec<afterglow_core::api::AttestationPost>,
+) -> String {
+    use afterglow_core::api::{CheckpointState, CheckpointStatus};
+    use sha2::{Digest, Sha256};
+    if posts.is_empty() {
+        return "none yet".into();
+    }
+    let Ok(client) = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(3))
+        .build()
+    else {
+        return "unknown".into();
+    };
+    posts.sort_by_key(|p| std::cmp::Reverse(p.slot));
+    let base = coordinator.trim_end_matches('/');
+    let mut reached = false;
+    for p in posts.iter().take(STATUS_CHECKPOINTS) {
+        let Ok(r) = client
+            .get(format!("{base}/v1/checkpoints/{}", p.slot))
+            .send()
+            .await
+        else {
+            continue;
+        };
+        reached = true;
+        if !r.status().is_success() {
+            continue;
+        }
+        let Ok(c) = r.json::<CheckpointStatus>().await else {
+            continue;
+        };
+        let ours = hex::decode(&p.message).map(|m| hex::encode(Sha256::digest(m)));
+        if c.state == CheckpointState::Finalized && ours.is_ok_and(|h| h == c.message_hash) {
+            return p.slot.to_string();
+        }
+    }
+    if reached { "none yet" } else { "unknown" }.into()
 }
 
 /// Read the counter and check `--falcon` is the registered key.
@@ -708,6 +762,8 @@ mod tests {
             "bls recovery: on".into(),
             "pending re-registration: none".into(),
             "onchain key: matches the loaded key".into(),
+            // No posts kept beside the key yet.
+            "last signed checkpoint finalized: none yet".into(),
         ] {
             assert!(out.lines().any(|l| l == line), "{line:?} in\n{out}");
         }
@@ -727,6 +783,109 @@ mod tests {
         ] {
             assert!(out.lines().any(|l| l == line), "{line:?} in\n{out}");
         }
+    }
+
+    #[tokio::test]
+    async fn status_reports_last_finalized_signed_checkpoint() {
+        use afterglow_core::api::{AttestationPost, CheckpointState, CheckpointStatus};
+        let post = |slot: u64, msg: &str| AttestationPost {
+            vote: "v".into(),
+            slot,
+            message: msg.into(),
+            signature: "00".into(),
+        };
+        // 255 pending; 191 finalized, but over another message unless `ours`;
+        // 127 finalized over ours.
+        let coordinator = |ours_191: bool| {
+            let app = Router::new().route(
+                "/v1/checkpoints/{slot}",
+                axum::routing::get(
+                    move |axum::extract::Path(slot): axum::extract::Path<u64>| async move {
+                        let (state, msg) = match slot {
+                            255 => (CheckpointState::Pending, "ff"),
+                            191 if ours_191 => (CheckpointState::Finalized, "bb"),
+                            191 => (CheckpointState::Finalized, "ee"),
+                            127 => (CheckpointState::Finalized, "aa"),
+                            _ => return StatusCode::NOT_FOUND.into_response(),
+                        };
+                        Json(CheckpointStatus {
+                            slot,
+                            message_hash: hex::encode(sha2::Sha256::digest(
+                                hex::decode(msg).unwrap(),
+                            )),
+                            bank_hash: String::new(),
+                            signed_stake: 3,
+                            locked_stake: 0,
+                            signers: 3,
+                            total_stake: 4,
+                            state,
+                        })
+                        .into_response()
+                    },
+                ),
+            );
+            serve(app)
+        };
+        use axum::response::IntoResponse;
+        let posts = vec![
+            post(127, "aa"),
+            post(191, "bb"),
+            post(255, "ff"),
+            post(63, "cc"),
+        ];
+        assert_eq!(
+            last_finalized_signed(&coordinator(true).await, posts.clone()).await,
+            "191"
+        );
+        assert_eq!(
+            last_finalized_signed(&coordinator(false).await, posts.clone()).await,
+            "127"
+        );
+        assert_eq!(
+            last_finalized_signed(&coordinator(true).await, vec![]).await,
+            "none yet"
+        );
+        assert_eq!(
+            last_finalized_signed(&coordinator(true).await, vec![post(255, "ff")]).await,
+            "none yet"
+        );
+        // Nothing listens on port 1.
+        assert_eq!(
+            last_finalized_signed("http://127.0.0.1:1", posts.clone()).await,
+            "unknown"
+        );
+
+        // Through `status`, from the posts file beside the key.
+        let dir = tempfile::tempdir().unwrap();
+        let key = dir.path().join("falcon.key");
+        keygen(&key).unwrap();
+        let pk = FalconKeypair::load(&key).unwrap().public;
+        let vote = Pubkey::new_unique();
+        std::fs::write(
+            dir.path().join(format!("{vote}.posts.json")),
+            serde_json::to_vec(&json!({"boot_id": "a", "posts": posts})).unwrap(),
+        )
+        .unwrap();
+        let (rpc, _, _) = fake_cluster(vote, &pk, 1, None).await;
+        let url = coordinator(true).await;
+        let path = dir.path().join("sidecar.toml");
+        std::fs::write(
+            &path,
+            format!(
+                "coordinator = \"{url}\"\nvote = \"{vote}\"\nfalcon_key = \"{}\"\n\
+                 genesis_hash = \"11111111111111111111111111111111\"\nrpc = \"{rpc}\"\n",
+                key.display()
+            ),
+        )
+        .unwrap();
+        let out = status(&crate::config::Config::load(&path).unwrap())
+            .await
+            .unwrap();
+        assert!(
+            out.lines()
+                .any(|l| l == "last signed checkpoint finalized: 191"),
+            "{out}"
+        );
     }
 
     #[test]

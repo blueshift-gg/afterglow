@@ -40,8 +40,8 @@ The bank hash comes from the `SlotHashes` sysvar of the node's own finalized ban
 own JSON-RPC). Nothing in it comes from a certificate, a leader's footer, or a third party.
 
 This rests on one property of both clients: a node never makes a block its root (and so never
-reports it at `finalized` commitment) unless it replayed and froze that block itself, even when it
-holds a valid finalization certificate for it. See 2.4 for how that was checked.
+lists it in `getBlocks` at `finalized` commitment) unless it replayed and froze that block itself,
+even when it holds a valid finalization certificate for it. See 2.4 for how that was checked.
 
 ### 2.2 What it stops, if BLS is broken
 

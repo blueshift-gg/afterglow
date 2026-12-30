@@ -115,6 +115,16 @@ struct Saved {
     posts: Vec<AttestationPost>,
 }
 
+/// The posts a running (or stopped) sidecar keeps in `path` (its
+/// `<vote>.posts.json`); empty if the file is missing or unreadable.
+pub fn load_posts(path: &std::path::Path) -> Vec<AttestationPost> {
+    std::fs::read(path)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Saved>(&b).ok())
+        .map(|s| s.posts)
+        .unwrap_or_default()
+}
+
 impl Shared {
     /// Writes `kept` and `boot_id` to the store (temp file, then rename). A
     /// failure is logged and never blocks signing.
@@ -255,6 +265,14 @@ impl Poster {
         }
         let ctx = self.ctx.clone();
         tokio::spawn(async move {
+            // Cleared however the probe ends, a panic included.
+            struct Probing(Arc<AtomicBool>);
+            impl Drop for Probing {
+                fn drop(&mut self) {
+                    self.0.store(false, Relaxed);
+                }
+            }
+            let _probing = Probing(ctx.probing.clone());
             let r = ctx
                 .client
                 .get(&ctx.boot_url)
@@ -269,7 +287,6 @@ impl Poster {
                 },
                 Err(e) => tracing::debug!("boot id probe: {e}"),
             }
-            ctx.probing.store(false, Relaxed);
         });
     }
 
