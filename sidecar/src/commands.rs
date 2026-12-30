@@ -117,38 +117,49 @@ pub async fn status(cfg: &crate::config::Config) -> Result<String> {
     use sha2::{Digest, Sha256};
     let vote = cfg.vote_pubkey()?;
     let loaded = crate::signer::prepared_key(&load_public(&cfg.falcon_key)?)?;
-    let rpc = cfg
-        .rpc
-        .as_deref()
-        .context("`status` needs `rpc` in the config")?;
-    let st = fetch_falcon_key(rpc, &vote).await?;
     let posts =
         crate::poster::load_posts(&cfg.falcon_key.with_file_name(format!("{vote}.posts.json")));
     let finalized = last_finalized_signed(&cfg.coordinator, posts).await;
     let hash = |k: &[u8]| hex::encode(Sha256::digest(k));
-    let pending = match st.pending_key_hash {
-        Some(_) => format!("epoch {}", st.pending_epoch),
-        None => "none".into(),
-    };
-    let onchain = if st.prepared_key == loaded {
-        "matches the loaded key".to_string()
-    } else {
-        format!(
-            "DIFFERS from the loaded key (onchain {})",
-            hash(&st.prepared_key)
-        )
+    // Without `rpc` (allowed with client = "firedancer") the onchain part
+    // cannot be read; the rest still can.
+    let (registered, bls, pending, onchain) = match cfg.rpc.as_deref() {
+        None => {
+            let na = || "unavailable (no rpc configured)".to_string();
+            (na(), na(), na(), na())
+        }
+        Some(rpc) => {
+            let st = fetch_falcon_key(rpc, &vote).await?;
+            let pending = match st.pending_key_hash {
+                Some(_) => format!("epoch {}", st.pending_epoch),
+                None => "none".into(),
+            };
+            let onchain = if st.prepared_key == loaded {
+                "matches the loaded key".to_string()
+            } else {
+                format!(
+                    "DIFFERS from the loaded key (onchain {})",
+                    hash(&st.prepared_key)
+                )
+            };
+            let bls = if st.bls_recovery { "on" } else { "off" };
+            (
+                st.registered_slot.to_string(),
+                bls.to_string(),
+                pending,
+                onchain,
+            )
+        }
     };
     Ok(format!(
         "vote: {vote}\n\
          falcon key: {}\n\
-         registered slot: {}\n\
-         bls recovery: {}\n\
+         registered slot: {registered}\n\
+         bls recovery: {bls}\n\
          pending re-registration: {pending}\n\
          onchain key: {onchain}\n\
          last signed checkpoint finalized: {finalized}\n",
         hash(&loaded),
-        st.registered_slot,
-        if st.bls_recovery { "on" } else { "off" },
     ))
 }
 
@@ -784,6 +795,43 @@ mod tests {
                 "onchain key: DIFFERS from the loaded key (onchain {})",
                 hash(&cur_pk)
             ),
+        ] {
+            assert!(out.lines().any(|l| l == line), "{line:?} in\n{out}");
+        }
+    }
+
+    /// A Firedancer config needs no `rpc`: `status` still prints what it
+    /// can (the loaded key, the coordinator's view of kept posts) and says
+    /// the onchain part is unavailable.
+    #[tokio::test]
+    async fn status_works_without_rpc_on_firedancer() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = dir.path().join("fd.key");
+        keygen(&key).unwrap();
+        let pk = FalconKeypair::load(&key).unwrap().public;
+        let hash = hex::encode(sha2::Sha256::digest(prepared_key(&pk).unwrap()));
+        let vote = Pubkey::new_unique();
+        let path = dir.path().join("sidecar.toml");
+        std::fs::write(
+            &path,
+            format!(
+                "coordinator = \"http://127.0.0.1:9\"\nvote = \"{vote}\"\nfalcon_key = \"{}\"\n\
+                 genesis_hash = \"11111111111111111111111111111111\"\nclient = \"firedancer\"\n\
+                 fd_tap_path = \"/t\"\nfd_config_path = \"/c\"\n",
+                key.display()
+            ),
+        )
+        .unwrap();
+        let cfg = crate::config::Config::load(&path).unwrap();
+        let out = status(&cfg).await.unwrap();
+        for line in [
+            format!("vote: {vote}"),
+            format!("falcon key: {hash}"),
+            "registered slot: unavailable (no rpc configured)".into(),
+            "bls recovery: unavailable (no rpc configured)".into(),
+            "pending re-registration: unavailable (no rpc configured)".into(),
+            "onchain key: unavailable (no rpc configured)".into(),
+            "last signed checkpoint finalized: none yet".into(),
         ] {
             assert!(out.lines().any(|l| l == line), "{line:?} in\n{out}");
         }
