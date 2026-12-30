@@ -156,3 +156,26 @@ The user asked (2026-12-30): "having afterglow-agave and afterglow-firedancer so
   - Then rerun `scripts/fd/cluster.sh all` and `scripts/cluster/run.py` with the new binaries. At least 3 consecutive finalized checkpoints, with the Firedancer signature required, as before.
   - Clean bella and record before/after.
 - [ ] **Step 5: Full test command, then commit.** `git commit -am "afterglow-agave and afterglow-firedancer binaries, install script, systemd units"`
+
+### Task 5: CI (runs before Task 4)
+
+The user agreed (2026-12-30) that the repo needs CI, since it has no `.github/workflows` today. Because the workflow only runs once pushed, pushing is the user's call.
+
+**Files:**
+- Create: `.github/workflows/ci.yml`
+- Modify: `README.md` "Build and test" (CI badge optional)
+
+**Requirements:**
+- Triggers: `push` to master and `pull_request`. Runner: `ubuntu-latest`. Cache cargo with `Swatinem/rust-cache`. Pin every action to a full commit SHA.
+- Jobs:
+  - **test:** install the Agave/Solana platform tools at the version the repo's build uses (read it from the docs or scripts; pin it). Then `cargo build-sbf --manifest-path program/Cargo.toml --arch v3`, `cargo test --workspace`, and `scripts/check-sbf-frames.sh`.
+  - **lint:** `cargo clippy --workspace --all-targets -- -D warnings`. If the program's two known warnings stay, exclude them narrowly, never with a blanket allow. Also `cargo fmt --check` on every crate except `program/` (not fmt-clean, by prior ruling), or make program fmt-clean in a separate commit if that's trivial.
+  - **idl:** `node idl/check.mjs` (or the repo's IDL check), with Node pinned.
+  - **tap:** `firedancer-tap/` C compiles. A syntax/compile check against headers is enough if a full Firedancer build is too heavy for CI; say which.
+  - **scripts:** `shellcheck` on `scripts/**/*.sh`.
+- No secrets, no deploys, no network access to clusters.
+- Check the workflow locally with `actionlint`, installed into the scratchpad if missing. If feasible, run the test job with `act` on bella in a throwaway directory, under the same bella rules.
+
+- [ ] **Step 1:** Write `ci.yml`.
+- [ ] **Step 2:** Run `actionlint` until clean, then run each job's commands locally and on bella where practical. Record the results.
+- [ ] **Step 3:** Commit: `git commit -am "CI: build, test, lint, IDL, tap compile, shellcheck"`
