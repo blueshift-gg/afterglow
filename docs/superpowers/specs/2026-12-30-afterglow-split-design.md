@@ -115,8 +115,27 @@ The program on master, plus Leo's `feat/rooted-checkpoints` branch:
   dependency. Behaviour and compute cost must not change: the CU tests keep their current ranges
   and `check-sbf-frames` stays clean.
 
-"Highest quantum-finalized block" is the existing `Latest` account (slot, quorum, message hash,
-message). The program gets no locked-stake logic in this design.
+New in this design (decided with Dean): **one canonical finalization per slot, only moving forward.**
+
+- A quorum can reach `final` only if its slot is newer than `Latest.slot`. The batch that crosses
+  60% sets `Latest` in the same instruction, so once a slot finalizes, no other bank hash can
+  finalize at that slot or any lower one. `Latest` never moves backwards and never holds two bank
+  hashes for one slot.
+- Conflicts are refused, not flagged: a second bank hash at a finalized slot simply never
+  finalizes. Two quorums racing for the same new slot can both collect signatures, but only the
+  first to cross 60% becomes canonical.
+- Skipping is safe. Each bank hash commits to its parent's, so a finalized slot 128 also commits to
+  64. The coordinator only opens quorums newer than `Latest`; any quorum at or below `Latest.slot`
+  that isn't canonical can be closed at once, and the canonical one once `Latest` moves on (as now).
+- Verifying after finalization still adds signers to the canonical quorum (for locked stake).
+- **Finalization event.** The instruction that finalizes a quorum emits an event by self-CPI (an
+  inner instruction, kept in the transaction record, unlike logs that RPC may truncate):
+  `{slot, bank_hash, genesis_hash, quorum, epoch, signed_stake, total_stake, bitmap}`. Signers added
+  after finalization emit a smaller `Signed {quorum, ranks, signed_stake}` event. The coordinator
+  and API subscribe to these; locked stake is derived offchain from the bitmap and key states.
+
+"Highest quantum-finalized block" is `Latest`. The program gets no locked-stake logic in this
+design.
 
 Program ids stay as they are. The cross-cluster caveat (one id on devnet and mainnet) stays
 documented.
@@ -162,10 +181,13 @@ never holds a key.
 
 ### 5.1 Sources
 
-- **Chain (source of truth).** `FalconKey` accounts by `getProgramAccounts` (discriminator filter),
-  `Latest`, the epoch-stakes `current` and `previous` accounts, and every Afterglow transaction by
-  `getSignaturesForAddress` + `getTransaction`. Quorum accounts are closed once `Latest` moves on, so
-  history is rebuilt from the `open` and `verify` instructions, not from accounts.
+- **Chain (source of truth).** The program's finalization and `Signed` events (Part 3), received
+  by subscribing to the program's transactions; after a disconnect or restart the API fills the gap
+  with `getSignaturesForAddress` back to the last transaction it processed, then `getTransaction`.
+  Plus `FalconKey` accounts by `getProgramAccounts` (discriminator filter), `Latest`, and the
+  epoch-stakes `current` and `previous` accounts. Key-state history comes from the registry
+  instructions in the same transaction stream. No archive RPC is needed beyond the gap since the
+  last processed transaction.
 - **Coordinator stream.** `GET /v1/stream` from the network's coordinator, for checkpoints that are
   still collecting or final offchain only.
 - **Postgres** (one database per network) stores indexed history so restarts don't re-scan the
@@ -173,6 +195,8 @@ never holds a key.
   on the running cluster init scripts don't re-run, so the same SQL is applied once by hand with
   `kubectl exec` into the Postgres pod, written up as a runbook step in that repo's README.
 - **Backfill depth.** History starts at the v2 program upgrade on each network, not earlier.
+- **Competing candidates.** The stream also shows other bank hashes collecting signatures at a
+  slot, so an offchain viewer sees a split even though the program only ever finalizes one.
 
 ### 5.2 Endpoints
 
@@ -345,7 +369,13 @@ Anti-goals (a failure even if it runs):
 - A failure on one network affecting another network's epoch stakes or coordinator.
 - A green `/health` while the thing it watches is broken.
 
-## 12. Left to the builder
+## 12. Keys in k8s
+
+The coordinator's fee payer and the epoch-stakes crank key, one per network, follow the existing
+pattern (my call): GitHub Actions secrets pushed into plain k8s secrets. Balances stay small (a few
+SOL), and both services alert and go red on `/health` below their threshold.
+
+## 13. Left to the builder
 
 Crate-internal structure, SSE library, the indexer's table layout, retry and backoff constants not
 named here, metrics names, and the exact k8s overlay layout within the pattern named in 7.1.
