@@ -61,6 +61,14 @@ static void out_u32( uint   v ) { out_bytes( &v, 4UL ); }
 static void out_u64( ulong  v ) { out_bytes( &v, 8UL ); }
 static void out_hash( fd_hash_t const * h ) { out_bytes( h->uc, 32UL ); }
 
+/* Every record is flushed as soon as it is written: the sidecar acts on
+   it, and nothing waits in a buffer if the tap dies. */
+static void
+out_end( void ) {
+  if( FD_UNLIKELY( fflush( stdout ) ) )
+    FD_LOG_ERR(( "writing to stdout failed (%i-%s): the sidecar went away", errno, fd_io_strerror( errno ) ));
+}
+
 static void
 emit_hello( int                has_genesis,
             uchar const *      genesis,
@@ -73,6 +81,7 @@ emit_hello( int                has_genesis,
   out_bytes( genesis, 32UL );
   out_u16( n );
   out_bytes( version, n );
+  out_end();
 }
 
 static void
@@ -84,6 +93,7 @@ emit_slot_completed( fd_replay_slot_completed_t const * m ) {
   out_hash( &m->block_id );
   out_hash( &m->parent_block_id );
   out_hash( &m->bank_hash );
+  out_end();
 }
 
 static void
@@ -93,6 +103,7 @@ emit_root_advanced( fd_replay_root_advanced_t const * m ) {
   out_u64( m->slot );
   out_hash( &m->block_id );
   out_hash( &m->bank_hash );
+  out_end();
 }
 
 static void
@@ -102,6 +113,7 @@ emit_gap( ulong expected,
   out_u8 ( REC_GAP );
   out_u64( expected );
   out_u64( found );
+  out_end();
 }
 
 /* Requires a live validator of this exact build and topology layout.
@@ -126,7 +138,7 @@ require_same_build( config_t const * config ) {
   fd_bootinfo_check_layout( config );
 }
 
-static volatile int stop;
+static volatile sig_atomic_t stop;
 static void on_signal( int sig ) { (void)sig; stop = 1; }
 
 static void
@@ -161,17 +173,21 @@ tap_cmd_fn( args_t *   args,
   if( FD_UNLIKELY( !mcache ) ) FD_LOG_ERR(( "replay_out mcache did not join" ));
   ulong depth = fd_mcache_depth( mcache );
   void const * base = fd_topo_obj_wksp_base( topo, link->dcache_obj_id );
+  uchar const * data    = (uchar const *)link->dcache;
+  if( FD_UNLIKELY( !data ) ) FD_LOG_ERR(( "replay_out dcache did not join" ));
+  ulong         data_sz = fd_dcache_data_sz( data );
 
   uchar genesis[ 32 ] = {0};
+  errno = 0;
   int has_genesis = 0==read_genesis_bin( config->paths.genesis, NULL, genesis );
+  int genesis_err = errno; /* before anything else can change it */
   if( FD_UNLIKELY( !has_genesis ) )
     FD_LOG_WARNING(( "cannot read genesis %s (%i-%s): hello carries no genesis hash, so the sidecar will not sign",
-                     config->paths.genesis, errno, fd_io_strerror( errno ) ));
+                     config->paths.genesis, genesis_err, fd_io_strerror( genesis_err ) ));
 
   char version[ 128 ];
   FD_TEST( fd_cstr_printf_check( version, sizeof(version), NULL, "%s (%s)", fd_version_cstr, fd_commit_ref_cstr ) );
   emit_hello( has_genesis, genesis, version );
-  fflush( stdout );
   FD_LOG_NOTICE(( "attached to %s replay_out (depth %lu), read-only", config->name, depth ));
 
   ulong seq    = fd_mcache_seq_query( fd_mcache_seq_laddr_const( mcache ) );
@@ -179,15 +195,18 @@ tap_cmd_fn( args_t *   args,
   ulong frags = 0UL, emitted = 0UL, gaps = 0UL, idle = 0UL;
   static uchar buf[ sizeof(fd_replay_message_t) ];
 
+  /* Reading a frag is a seqlock read: an acquire load of the line's seq,
+     the metadata and payload, an acquire fence, and the seq again.  If the
+     seq moved, the producer overwrote the line (or its payload) while we
+     read, and what we copied is discarded.  The acquire load and fence
+     order the reads on weakly ordered CPUs (ARM) as well as on x86. */
   while( !stop ) {
     fd_frag_meta_t const * mline = mcache + fd_mcache_line_idx( seq, depth );
     ulong seq_found = __atomic_load_n( &mline->seq, __ATOMIC_ACQUIRE );
     long  diff      = fd_seq_diff( seq_found, seq );
     if( diff<0L ) {
-      /* Caught up. */
-      fflush( stdout );
-      /* A stopped validator publishes nothing more: exit so the sidecar
-         sees the tap end rather than a silent stream. */
+      /* Caught up.  A stopped validator publishes nothing more: exit so
+         the sidecar sees the tap end rather than a silent stream. */
       if( FD_UNLIKELY( ++idle%5000UL==0UL && !fd_bootinfo_live( &info ) ) )
         FD_LOG_ERR(( "the validator stopped" ));
       struct timespec ts = { .tv_sec = 0, .tv_nsec = 200000L };
@@ -199,29 +218,33 @@ tap_cmd_fn( args_t *   args,
       if( synced ) {
         gaps++;
         emit_gap( seq, seq_found );
-        fflush( stdout );
         FD_LOG_WARNING(( "overrun at seq %lu (found %lu)", seq, seq_found ));
       }
       seq = seq_found;
       continue;
     }
-    ulong sig   = mline->sig;
-    ulong chunk = mline->chunk;
-    ulong sz    = mline->sz;
-    FD_COMPILER_MFENCE();
+    ulong sig   = __atomic_load_n( &mline->sig,   __ATOMIC_RELAXED );
+    ulong chunk = __atomic_load_n( &mline->chunk, __ATOMIC_RELAXED );
+    ulong sz    = __atomic_load_n( &mline->sz,    __ATOMIC_RELAXED );
     int want = sig==REPLAY_SIG_SLOT_COMPLETED || sig==REPLAY_SIG_ROOT_ADVANCED;
+    int bad  = 0;
     if( want ) {
-      if( FD_UNLIKELY( sz>sizeof(buf) ) ) FD_LOG_ERR(( "replay_out frag of %lu bytes, larger than fd_replay_message_t", sz ));
-      fd_memcpy( buf, fd_chunk_to_laddr_const( base, chunk ), sz );
+      /* chunk and sz may be torn: never copy from outside the dcache's
+         data region, or more than a message. */
+      uchar const * src = (uchar const *)fd_chunk_to_laddr_const( base, chunk );
+      bad = sz>sizeof(buf) || src<data || src>data+data_sz || sz>(ulong)(data+data_sz-src);
+      if( FD_LIKELY( !bad ) ) fd_memcpy( buf, src, sz );
     }
-    FD_COMPILER_MFENCE();
-    /* Overwritten while copying? Then what was copied is garbage. */
-    if( FD_UNLIKELY( __atomic_load_n( &mline->seq, __ATOMIC_ACQUIRE )!=seq ) ) {
+    __atomic_thread_fence( __ATOMIC_ACQUIRE );
+    ulong seq_test = __atomic_load_n( &mline->seq, __ATOMIC_RELAXED );
+    if( FD_UNLIKELY( seq_test!=seq || bad ) ) {
+      /* Overwritten while reading, or a frag outside the data region:
+         either way what was copied cannot be trusted. */
       if( synced ) {
         gaps++;
-        emit_gap( seq, __atomic_load_n( &mline->seq, __ATOMIC_ACQUIRE ) );
-        fflush( stdout );
-        FD_LOG_WARNING(( "overrun while reading seq %lu", seq ));
+        emit_gap( seq, seq_test );
+        FD_LOG_WARNING(( "%s at seq %lu (chunk %lu, sz %lu)", bad ? "frag outside the dcache" : "overrun while reading",
+                         seq, chunk, sz ));
       }
       seq = fd_mcache_seq_query( fd_mcache_seq_laddr_const( mcache ) );
       continue;

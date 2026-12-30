@@ -28,6 +28,7 @@ use std::sync::Arc;
 
 use afterglow_core::{closes_window, Attestation};
 use anyhow::{anyhow, bail, ensure, Context, Result};
+use tokio::process::Child;
 use tokio::sync::mpsc;
 
 use super::tap::{read_record, Hash, Record, FORMAT_VERSION};
@@ -37,6 +38,10 @@ use crate::run::Metrics;
 /// Blocks and links older than this many slots below the newest root are
 /// forgotten. A checkpoint this old has expired anyway (416 slots).
 const KEEP_SLOTS: u64 = 2048;
+/// Blocks more than this many slots below the newest `slot_completed` are
+/// forgotten even without a root (a finality stall). A walk that reaches a
+/// forgotten block stops there, which only leaves windows unsigned.
+const BLOCK_WINDOW: u64 = 4096;
 
 #[derive(Clone, Copy, Debug)]
 struct Block {
@@ -64,8 +69,9 @@ pub enum Reset {
     BankHashMismatch,
 }
 
+/// How a tap stream ended, or why the adapter abandoned it.
 #[derive(Debug)]
-struct Failure(Reset, anyhow::Error);
+pub struct Failure(pub Reset, pub anyhow::Error);
 
 /// What one tap stream has told us so far.
 #[derive(Default)]
@@ -76,6 +82,8 @@ struct Chain {
     /// The newest root: (slot, block id).
     root: Option<(u64, Hash)>,
     links: VecDeque<Link>,
+    /// The newest `slot_completed` slot.
+    newest: u64,
 }
 
 impl Chain {
@@ -135,6 +143,20 @@ impl Chain {
                         )));
                     }
                 }
+                self.newest = self.newest.max(slot);
+                if self.blocks.len() as u64 > BLOCK_WINDOW + 1 {
+                    // Some slack, so this runs once per 256 slots, not per block.
+                    let floor = self.newest.saturating_sub(BLOCK_WINDOW - 256);
+                    self.blocks.retain(|_, b| b.slot >= floor);
+                    // At most two blocks per slot (Firedancer replays at most
+                    // two versions of a slot).
+                    if self.blocks.len() as u64 > 2 * (BLOCK_WINDOW + 1) {
+                        return Err(bad(anyhow!(
+                            "{} blocks within {BLOCK_WINDOW} slots",
+                            self.blocks.len()
+                        )));
+                    }
+                }
             }
             Record::RootAdvanced {
                 slot,
@@ -179,6 +201,22 @@ impl Chain {
                         "root {slot} does not descend from the previous root {prev}"
                     )));
                 }
+            }
+            // Each step must go to the slot the block names as its parent,
+            // so slots strictly decrease and the walk ends; the cap is a
+            // second guard.
+            if let Some(p) = self.blocks.get(&b.parent_block_id) {
+                if p.slot != b.parent_slot || p.slot >= b.slot {
+                    return Err(bad(anyhow!(
+                        "slot {} names parent slot {}, but its parent block is of slot {}",
+                        b.slot,
+                        b.parent_slot,
+                        p.slot
+                    )));
+                }
+            }
+            if ids.len() > self.blocks.len() {
+                return Err(bad(anyhow!("walk from root {slot} does not end")));
             }
             cur = b.parent_block_id;
             ids.push(cur);
@@ -236,14 +274,15 @@ impl Chain {
     }
 }
 
-/// One running tap: its records, then an `Err` if it failed or exited.
-pub type Stream = mpsc::Receiver<Result<Record>>;
-/// Starts a tap.
-pub type Spawn = Box<dyn FnMut() -> Result<Stream> + Send>;
+/// One running tap: its records, then how it ended.
+pub type Stream = mpsc::Receiver<Result<Record, Failure>>;
+/// Starts a tap: its stream, and its process if it is one (to kill and reap).
+pub type Spawn = Box<dyn FnMut() -> Result<(Stream, Option<Child>)> + Send>;
 
 pub struct Firedancer {
     spawn: Spawn,
     stream: Option<Stream>,
+    child: Option<Child>,
     chain: Chain,
     metrics: Arc<Metrics>,
 }
@@ -254,15 +293,16 @@ impl Firedancer {
         Firedancer {
             spawn,
             stream: None,
+            child: None,
             chain: Chain::default(),
             metrics,
         }
     }
 
     /// Spawns `afterglow-fd-tap --config <fd_config> tap` each time a stream
-    /// is needed. The tap is killed when its stream is dropped.
+    /// is needed.
     pub fn process(tap: PathBuf, fd_config: PathBuf, metrics: Arc<Metrics>) -> Self {
-        let spawn = move || -> Result<Stream> {
+        let spawn = move || -> Result<(Stream, Option<Child>)> {
             let mut child = tokio::process::Command::new(&tap)
                 .arg("--config")
                 .arg(&fd_config)
@@ -270,7 +310,7 @@ impl Firedancer {
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::inherit())
-                .kill_on_drop(true)
+                .kill_on_drop(true) // a backstop: fail() kills and reaps it
                 .spawn()
                 .with_context(|| format!("starting {}", tap.display()))?;
             let stdout = child.stdout.take().context("tap stdout")?;
@@ -280,52 +320,76 @@ impl Firedancer {
                 loop {
                     let next = match read_record(&mut out).await {
                         Ok(Some(r)) => Ok(r),
-                        Ok(None) => Err(match child.wait().await {
-                            Ok(s) => anyhow!("tap exited ({s})"),
-                            Err(e) => anyhow!("tap exited: {e}"),
-                        }),
-                        Err(e) => Err(e),
+                        Ok(None) => {
+                            Err(Failure(Reset::TapExited, anyhow!("tap closed its output")))
+                        }
+                        Err(e) => Err(Failure(Reset::BadRecord, e)),
                     };
                     let end = next.is_err();
                     if tx.send(next).await.is_err() || end {
-                        break; // dropping `child` kills the tap
+                        break;
                     }
                 }
             });
-            Ok(rx)
+            Ok((rx, Some(child)))
         };
         Firedancer::new(Box::new(spawn), metrics)
     }
 
-    fn fail(&mut self, f: Failure) -> anyhow::Error {
+    /// Ends the session: the tap is killed and reaped before anything else,
+    /// so two taps never run at once.
+    async fn fail(&mut self, f: Failure) -> anyhow::Error {
         self.stream = None;
+        let mut e = f.1;
+        if let Some(mut child) = self.child.take() {
+            // A tap that exited on its own has its status ready.
+            let waited = if f.0 == Reset::TapExited {
+                tokio::time::timeout(std::time::Duration::from_secs(1), child.wait())
+                    .await
+                    .ok()
+                    .and_then(|r| r.ok())
+            } else {
+                None
+            };
+            match waited {
+                Some(status) => e = e.context(format!("tap exited ({status})")),
+                None => {
+                    let _ = child.start_kill();
+                    let _ = child.wait().await;
+                }
+            }
+        }
         self.chain = Chain::default();
         self.metrics.source_down.store(1, Relaxed);
         self.metrics.fd_session_resets.fetch_add(1, Relaxed);
         if f.0 == Reset::BankHashMismatch {
             self.metrics.fd_bank_hash_mismatches.fetch_add(1, Relaxed);
         }
-        f.1.context(format!("tap session ended ({:?})", f.0))
+        tracing::warn!(reason = ?f.0, "firedancer tap session ended: {e:#}");
+        e.context(format!("tap session ended ({:?})", f.0))
     }
 
     /// Apply every record the tap has delivered so far.
-    fn drain(&mut self) -> Result<()> {
+    async fn drain(&mut self) -> Result<()> {
         if self.stream.is_none() {
             self.metrics.fd_tap_starts.fetch_add(1, Relaxed);
-            self.stream = Some((self.spawn)()?);
+            let (stream, child) = (self.spawn)()?;
+            self.stream = Some(stream);
+            self.child = child;
         }
         loop {
             let next = self.stream.as_mut().unwrap().try_recv();
             let r = match next {
                 Ok(Ok(r)) => r,
                 Err(mpsc::error::TryRecvError::Empty) => break,
-                Ok(Err(e)) => return Err(self.fail(Failure(Reset::TapExited, e))),
+                Ok(Err(f)) => return Err(self.fail(f).await),
                 Err(mpsc::error::TryRecvError::Disconnected) => {
-                    return Err(self.fail(Failure(Reset::TapExited, anyhow!("tap stream closed"))))
+                    let f = Failure(Reset::TapExited, anyhow!("tap stream closed"));
+                    return Err(self.fail(f).await);
                 }
             };
             if let Err(f) = self.chain.apply(r) {
-                return Err(self.fail(f));
+                return Err(self.fail(f).await);
             }
         }
         if self.chain.hello {
@@ -341,7 +405,7 @@ impl CheckpointSource for Firedancer {
         cursor: Option<u64>,
         baseline: u64,
     ) -> Result<(u64, Vec<Checkpoint>)> {
-        self.drain()?;
+        self.drain().await?;
         ensure!(self.chain.hello, "waiting for the tap's hello");
         let Some((newest, _)) = self.chain.root else {
             bail!("no root advanced since the tap attached");
@@ -355,7 +419,7 @@ impl CheckpointSource for Firedancer {
     }
 
     async fn genesis_hash(&mut self) -> Result<[u8; 32]> {
-        self.drain()?;
+        self.drain().await?;
         self.chain
             .genesis
             .context("the tap did not report a genesis hash (genesis.bin unreadable)")
@@ -417,10 +481,13 @@ pub mod tests {
         (from..=to).map(|s| completed(s, s - 1)).collect()
     }
 
+    /// What a fake tap is fed from.
+    pub type Feed = mpsc::Sender<Result<Record, Failure>>;
+
     /// Hands out taps whose records the test sends; `tx` is the newest.
     #[derive(Clone, Default)]
     pub struct Taps {
-        pub txs: Arc<Mutex<Vec<mpsc::Sender<Result<Record>>>>>,
+        pub txs: Arc<Mutex<Vec<Feed>>>,
     }
 
     impl Taps {
@@ -430,7 +497,7 @@ pub mod tests {
                 Box::new(move || {
                     let (tx, rx) = mpsc::channel(1 << 16);
                     txs.lock().unwrap().push(tx);
-                    Ok(rx)
+                    Ok((rx, None))
                 }),
                 metrics,
             )
@@ -445,10 +512,17 @@ pub mod tests {
                 tx.try_send(Ok(r)).unwrap();
             }
         }
+        /// The newest tap sends something that does not parse.
+        pub fn bad(&self, e: &str) {
+            let tx = self.txs.lock().unwrap().last().unwrap().clone();
+            tx.try_send(Err(Failure(Reset::BadRecord, anyhow!("{e}"))))
+                .unwrap();
+        }
         /// The newest tap fails or exits.
         pub fn end(&self, e: &str) {
             let tx = self.txs.lock().unwrap().last().unwrap().clone();
-            tx.try_send(Err(anyhow!("{e}"))).unwrap();
+            tx.try_send(Err(Failure(Reset::TapExited, anyhow!("{e}"))))
+                .unwrap();
         }
     }
 
@@ -645,6 +719,171 @@ pub mod tests {
             pairs(&c)
         );
         assert!(fd.chain.blocks.len() <= KEEP_SLOTS as usize + 1);
+    }
+
+    /// Runs `records` through a fresh chain on another thread; a chain that
+    /// hangs fails the test instead of the test hanging.
+    fn apply_all(records: Vec<Record>) -> (Chain, Result<(), Failure>) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut chain = Chain::default();
+            let mut r = chain.apply(hello());
+            for rec in records {
+                if r.is_err() {
+                    break;
+                }
+                r = chain.apply(rec);
+            }
+            let _ = tx.send((chain, r));
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the chain hung")
+    }
+
+    #[test]
+    fn fd_cyclic_parent_chain_ends_session() {
+        // 10 names 9 as parent, and 9 names 10's block as its parent.
+        let cycle = |root_first: bool| {
+            let mut v = Vec::new();
+            if root_first {
+                v.extend([completed(3, 2), root(3)]);
+            }
+            v.extend([
+                completed(10, 9),
+                Record::SlotCompleted {
+                    slot: 9,
+                    parent_slot: 8,
+                    block_id: id(9, 0),
+                    parent_block_id: id(10, 0),
+                    bank_hash: bank(9, 0),
+                },
+                root(10),
+            ]);
+            v
+        };
+        for root_first in [false, true] {
+            let (_, r) = apply_all(cycle(root_first));
+            let f = r.expect_err("a cycle must end the session");
+            assert_eq!(f.0, Reset::BadRecord, "{:#}", f.1);
+        }
+        // A parent block of another slot than the child names.
+        let (_, r) = apply_all(vec![
+            completed(8, 7),
+            Record::SlotCompleted {
+                slot: 10,
+                parent_slot: 9,
+                block_id: id(10, 0),
+                parent_block_id: id(8, 0),
+                bank_hash: bank(10, 0),
+            },
+            root(10),
+        ]);
+        assert_eq!(r.expect_err("parent slot mismatch").0, Reset::BadRecord);
+    }
+
+    #[tokio::test]
+    async fn fd_block_map_stays_bounded_without_roots() {
+        let (taps, mut fd, _) = started().await;
+        taps.send([hello()]);
+        // A long finality stall: blocks keep coming, roots do not.
+        for chunk in (1..=20_000u64).collect::<Vec<_>>().chunks(5000) {
+            taps.send(run_of(chunk[0], *chunk.last().unwrap()));
+            let e = fd.finalized(None, 0).await.unwrap_err();
+            assert!(e.to_string().contains("no root"), "{e:#}");
+        }
+        assert!(
+            fd.chain.blocks.len() as u64 <= BLOCK_WINDOW + 1,
+            "{} blocks kept",
+            fd.chain.blocks.len()
+        );
+        // Roots resume: the walk stops at the oldest block kept.
+        taps.send([root(20_000)]);
+        let (newest, c) = fd.finalized(None, 0).await.unwrap();
+        assert_eq!(newest, 20_000);
+        assert!(!c.is_empty());
+        assert!(c
+            .iter()
+            .all(|c| c.attestation.slot >= 20_000 - BLOCK_WINDOW));
+    }
+
+    #[tokio::test]
+    async fn fd_unparseable_tap_output_is_bad_record() {
+        let (taps, mut fd, m) = started().await;
+        taps.send([hello()]);
+        taps.bad("unknown record type 9");
+        let e = fd.finalized(None, 0).await.unwrap_err();
+        assert!(format!("{e:#}").contains("BadRecord"), "{e:#}");
+        assert_eq!(m.fd_session_resets.load(Relaxed), 1);
+    }
+
+    fn script(dir: &std::path::Path, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let tap = dir.join("tap.sh");
+        std::fs::write(&tap, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&tap, std::fs::Permissions::from_mode(0o755)).unwrap();
+        tap
+    }
+
+    fn alive(pid: &str) -> bool {
+        std::process::Command::new("kill")
+            .args(["-0", pid])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap()
+            .success()
+    }
+
+    async fn until_err(fd: &mut Firedancer) -> anyhow::Error {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            if let Err(e) = fd.finalized(None, 0).await {
+                if !e.to_string().contains("hello") && !e.to_string().contains("no root") {
+                    return e;
+                }
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "no error from the tap"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+
+    /// A tap that sends garbage and then hangs is killed and reaped as soon
+    /// as the session ends, before the next one starts: never two taps.
+    #[tokio::test]
+    async fn fd_failed_tap_is_reaped_before_respawn() {
+        let dir = tempfile::tempdir().unwrap();
+        let records = dir.path().join("records");
+        let mut bytes = hello().encode();
+        bytes.extend([1, 0, 0, 0, 9]); // unknown record type
+        std::fs::write(&records, bytes).unwrap();
+        let pids = dir.path().join("pids");
+        let tap = script(
+            dir.path(),
+            &format!(
+                "echo $$ >> {}\ncat {}\nexec sleep 60",
+                pids.display(),
+                records.display()
+            ),
+        );
+        let m = Arc::new(Metrics::default());
+        let mut fd = Firedancer::process(tap, "/etc/fd.toml".into(), m.clone());
+        let e = until_err(&mut fd).await;
+        assert!(format!("{e:#}").contains("BadRecord"), "{e:#}");
+        let first = std::fs::read_to_string(&pids).unwrap();
+        let first = first.trim();
+        assert!(
+            !alive(first),
+            "the failed tap {first} still runs (or is a zombie)"
+        );
+        // The next poll starts a new tap; it too is gone after it fails.
+        let e = until_err(&mut fd).await;
+        assert!(format!("{e:#}").contains("BadRecord"), "{e:#}");
+        let all = std::fs::read_to_string(&pids).unwrap();
+        let all: Vec<&str> = all.lines().collect();
+        assert_eq!(all.len(), 2, "{all:?}");
+        assert!(all.iter().all(|p| !alive(p)), "{all:?}");
     }
 
     /// A real process: a script that prints records and exits.
