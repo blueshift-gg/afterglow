@@ -20,6 +20,7 @@
 - **PQ-final**: `locked_stake * 10000 >= total_stake * 6000`.
 - History starts at the v2 program upgrade on each network (`index_from_slot` config); nothing older is fetched.
 - `/health` is 503 when the indexer is more than 5 minutes behind the chain or the coordinator stream is down.
+- The API serves `GET /openapi.json` and `GET /docs` (Swagger UI, vendored assets), generated with utoipa from the handlers and response types, the same pattern as the coordinator (follow-ups plan Task 1). Each operation's description explains where its data comes from: the indexer decoding program transactions, the coordinator stream passthrough, the getProgramAccounts snapshot, and how locked and pq-final are computed.
 - Config by env (k8s): `RPC_URL`, `WS_URL`, `DATABASE_URL`, `COORDINATOR_URL`, `INDEX_FROM_SLOT`, `PORT` (default 8080), `CORS_ORIGINS` (default `*`).
 
 ## Review Focus
@@ -153,6 +154,8 @@ impl KeyState { pub fn locked(&self) -> bool { !self.bls_recovery && self.pendin
 #[tokio::test] async fn checkpoint_detail_lists_signers_with_locked_at_the_time()
 #[tokio::test] async fn checkpoint_without_stake_set_lists_ranks()  // vote/stake/locked null, 200
 #[tokio::test] async fn health_red_when_indexer_lags_5_minutes()
+#[tokio::test] async fn openapi_documents_every_route()   // set of (method, path) in /openapi.json == the router's
+#[tokio::test] async fn docs_page_is_served_offline()      // /docs 200 html, no external script src
 ```
 - [ ] **Step 2: Run, see FAIL.** `cargo test -p afterglow-api http`
 - [ ] **Step 3: Implement.**
@@ -169,6 +172,7 @@ impl KeyState { pub fn locked(&self) -> bool { !self.bls_recovery && self.pendin
 **Interfaces:**
 - Consumes: `afterglow_core::api::CheckpointEvent` from `COORDINATOR_URL/v1/stream`.
 - Produces: `GET /v1/stream` re-broadcasting the same events (`broadcast` channel, capacity 1024); keeps the newest `final_offchain` slot for `/v1/summary`; also passes through events for competing candidates (spec 5.1). Reconnects with backoff 1 s → 30 s; `Health.stream_up` false while disconnected.
+- Notes from the core plan's reviews: upsert stream events by `(slot, message_hash)` (duplicate `finalized` events can arrive, the second carrying `tx`); aged-out candidates emit `expired`, but a coordinator restart drops its candidates without an event, so age out non-terminal rows by slot after 448 slots.
 
 - [ ] **Step 1: Failing tests**
 
