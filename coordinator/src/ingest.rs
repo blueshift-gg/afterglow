@@ -9,14 +9,13 @@ use std::time::Instant;
 use afterglow::{FALCON_SIG_LEN, MESSAGE_LEN};
 use afterglow_client::quorum::signature_valid;
 use afterglow_core::api::{AttestationPost, CheckpointState};
-use afterglow_core::{Attestation, MESSAGE_HEADER, WINDOW};
+use afterglow_core::{Attestation, CANDIDATE_LIFETIME, MESSAGE_HEADER, WINDOW};
 use sha2::{Digest, Sha256};
 use solana_pubkey::Pubkey;
 
 use crate::chain::Chain;
 use crate::state::{
-    Candidate, CandidateKey, Inner, KeyEntry, Signer, State, MAX_AGE,
-    MAX_CANDIDATES_PER_VOTE_WINDOW,
+    Candidate, CandidateKey, Inner, KeyEntry, Signer, State, MAX_CANDIDATES_PER_VOTE_WINDOW,
 };
 
 /// Why an attestation was not stored. `code()` is the wire code.
@@ -29,9 +28,9 @@ pub enum Reject {
     WrongGenesis,
     /// The message's slot is not the posted `slot`.
     SlotMismatch,
-    /// More than `MAX_AGE` slots behind the tip.
+    /// More than `CANDIDATE_LIFETIME` slots behind the tip.
     TooOld,
-    /// More than `MAX_AGE` slots ahead of the tip.
+    /// More than `WINDOW` slots ahead of the tip.
     TooNew,
     /// Not after the onchain `Latest` slot.
     NotNewerThanLatest,
@@ -144,7 +143,7 @@ async fn check_and_store(
 
     // 2. Freshness against the tip and the onchain Latest.
     let tip = state.tip(chain).await.map_err(unavailable)?;
-    if slot.saturating_add(MAX_AGE) < tip.slot {
+    if slot.saturating_add(CANDIDATE_LIFETIME) < tip.slot {
         return Err(Reject::TooOld);
     }
     // A checkpoint is a finalized slot: ahead of our tip only by RPC lag.

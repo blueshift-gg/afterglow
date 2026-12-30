@@ -104,8 +104,9 @@ pub enum TxStatus {
     Pending,
     /// Confirmed without error.
     Ok,
-    /// Landed with an error.
-    Failed,
+    /// Landed with an error: the custom program error code, if it was one
+    /// (`InstructionError(_, Custom(code))`).
+    Failed(Option<u32>),
 }
 
 /// Cluster access. Errors are transport or decoding failures; "absent" is
@@ -364,7 +365,11 @@ impl Chain for RpcChain {
                 if st["err"].is_null() {
                     TxStatus::Ok
                 } else {
-                    TxStatus::Failed
+                    TxStatus::Failed(
+                        st["err"]["InstructionError"][1]["Custom"]
+                            .as_u64()
+                            .map(|c| c as u32),
+                    )
                 }
             }
             _ => TxStatus::Pending,
@@ -504,6 +509,8 @@ mod tests {
                                     b'4' => json!({"err": null, "confirmationStatus": "processed"}),
                                     b'6' => json!({"err": {"InstructionError": [0, "Custom"]},
                                         "confirmationStatus": "processed"}),
+                                    b'7' => json!({"err": {"InstructionError": [1, {"Custom": 25}]},
+                                        "confirmationStatus": "finalized"}),
                                     _ => Value::Null,
                                 })
                                 .collect();
@@ -642,7 +649,8 @@ mod tests {
         };
         for (ch, want) in [
             (b'2', TxStatus::Ok),
-            (b'3', TxStatus::Failed),
+            (b'3', TxStatus::Failed(None)),
+            (b'7', TxStatus::Failed(Some(25))),
             (b'4', TxStatus::Pending),
             (b'5', TxStatus::Pending),
             // Failed on a fork that may be dropped: not failed yet.

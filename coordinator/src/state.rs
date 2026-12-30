@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use afterglow::{FALCON_SIG_LEN, MESSAGE_BANK_HASH, MESSAGE_LEN, PREPARED_LEN, THRESHOLD_BPS};
 use afterglow_core::api::{CheckpointState, CheckpointStatus};
-use afterglow_core::WINDOW;
+use afterglow_core::{CANDIDATE_LIFETIME, WINDOW};
 use anyhow::Result;
 use solana_pubkey::Pubkey;
 
@@ -20,8 +20,10 @@ use crate::proxy::TrustedProxies;
 use crate::ratelimit::RateLimiter;
 use crate::stream::Events;
 
-/// Attestations (and candidates) older than this many slots are dropped.
-pub const MAX_AGE: u64 = 640;
+/// Slots a quorum this coordinator opened stays after `Latest` passes it
+/// (a final one stays readable for anyone who read `Latest` just before it
+/// moved on). Candidates live [`CANDIDATE_LIFETIME`] slots.
+pub const CLOSE_DELAY: u64 = 640;
 /// At most this many distinct `(slot, message)` candidates per vote per
 /// 64-slot window (`slot / 64`).
 pub const MAX_CANDIDATES_PER_VOTE_WINDOW: usize = 2;
@@ -170,7 +172,7 @@ pub enum Auth {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Opened {
     pub slot: u64,
-    /// Seen final (it is or was `Latest`): closed only `MAX_AGE` slots after
+    /// Seen final (it is or was `Latest`): closed only `CLOSE_DELAY` slots after
     /// `Latest` passes it. Any other is closed as soon as `Latest` reaches
     /// its slot.
     pub final_seen: bool,
@@ -657,9 +659,10 @@ impl Inner {
         self.falcon_keys.insert(vote, KeyEntry { generation, ..k });
     }
 
-    /// Drops candidates (and per-vote window counts) older than `MAX_AGE`.
+    /// Drops candidates (and per-vote window counts) more than
+    /// `CANDIDATE_LIFETIME` slots behind `current_slot`.
     pub fn purge(&mut self, current_slot: u64) {
-        let oldest = current_slot.saturating_sub(MAX_AGE);
+        let oldest = current_slot.saturating_sub(CANDIDATE_LIFETIME);
         self.candidates = self.candidates.split_off(&(oldest, [0; 32]));
         let candidates = &self.candidates;
         self.finalize_failures
@@ -762,7 +765,7 @@ mod tests {
             g.candidates.insert((slot, [0; 32]), c.clone());
             g.vote_windows.insert((v, slot / 64), vec![(slot, [0; 32])]);
         }
-        g.purge(127 + MAX_AGE);
+        g.purge(127 + CANDIDATE_LIFETIME);
         let mut left: Vec<_> = g.candidates.keys().map(|k| k.0).collect();
         left.sort();
         assert_eq!(left, vec![127, 1000]);

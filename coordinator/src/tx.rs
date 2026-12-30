@@ -54,8 +54,8 @@ impl Payer {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Sent {
     Ok(Signature),
-    /// Landed with an error.
-    Failed(Signature),
+    /// Landed with an error: the custom program error code, if it was one.
+    Failed(Signature, Option<u32>),
     /// Not confirmed before its blockhash expired or `confirm_timeout` (it
     /// may still land after a timeout; see [`Payer::confirm_timeout`]).
     Unconfirmed(Signature),
@@ -87,10 +87,10 @@ pub async fn send(
     loop {
         match chain.confirm(&sig).await {
             Ok(TxStatus::Ok) => return Ok(Sent::Ok(sig)),
-            Ok(TxStatus::Failed) => {
+            Ok(TxStatus::Failed(code)) => {
                 state.metrics.tx_failures.fetch_add(1, Relaxed);
-                tracing::warn!(%sig, "transaction failed");
-                return Ok(Sent::Failed(sig));
+                tracing::warn!(%sig, ?code, "transaction failed");
+                return Ok(Sent::Failed(sig, code));
             }
             Ok(TxStatus::Pending) => {}
             Err(e) => tracing::warn!("rpc: {e:#}"),

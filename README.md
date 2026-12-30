@@ -98,13 +98,18 @@ slots (the last finalized block of the window, about 12.8 s at 200 ms
 blocks) and sends the Falcon signature to Blueshift's API. The API also
 submits their BLS registrations. It accumulates signatures per checkpoint and
 submits the quorum once 60% of stake has signed, and drops a checkpoint once
-it is 640 slots old. Staleness is an offchain rule: the program has no age
-check and does not enforce the 64-slot cadence.
+it is 448 slots old (`CANDIDATE_LIFETIME`). Onchain, `open` only requires the
+slot to be in the cluster's SlotHashes sysvar (the newest 512 slots); the
+program does not enforce the 64-slot cadence.
 
 1. `init_latest`, once: creates the `Latest` PDA `["latest"]`.
 2. `open(message)`: creates `Quorum` at `["quorum", slot LE, sha256(message)]`
    against whichever of `current` / `previous` holds the slot's epoch
    (`count > 0`); it stores the epoch, the total stake and that address.
+   The message's `(slot, bank_hash)` must be in this cluster's SlotHashes
+   sysvar (read with `sol_get_sysvar`), else `UnknownSlotHash` (25): devnet
+   and mainnet share the program id, so this keeps another cluster's
+   message from being opened, and proves the bank hash onchain.
 3. `verify`, repeatedly: up to 5 `(rank u16, signature[666])` items with the
    signers' `FalconKey` accounts, and `current` or `previous`: whichever now
    holds the quorum's epoch with the same total stake (after the stakes
@@ -133,7 +138,7 @@ epoch-stakes `current` account holds E (`open` checks the slot's epoch;
 about 30 minutes of checkpoints at the start of each epoch (about every 2
 days) expire unfinalized: the coordinator answers 503 `NoStakeSet` and counts
 `afterglow_coordinator_epochs_without_stake_set_total`, the sidecars retry until
-the checkpoint is 640 slots old. Accepted for now; an epoch-boundary crank
+the checkpoint is 448 slots old. Accepted for now; an epoch-boundary crank
 would close the gap.
 
 ## Operator guide
@@ -188,7 +193,7 @@ or the sidecar does not start. The key file and `<vote>.slot.lock` are locked
 while the sidecar runs, so a second sidecar on the same key, or with another
 key for the same vote in the same directory, is refused. A 2xx or 409
 (already stored) counts as accepted. Transport errors, 5xx, 408, 425 and 429
-are retried with backoff until the checkpoint is 640 slots old. Any other 4xx
+are retried with backoff until the checkpoint is 448 slots old. Any other 4xx
 is a permanent rejection: it is logged at error level and not retried.
 
 ```sh
@@ -284,7 +289,7 @@ Metrics (`afterglow_sidecar_*`): `windows_signed`, `posts_ok`,
 advanced in 30 s, or if checkpoints have waited on the rooted check for
 120 s without one passing (`rooted check failing for <n>s`).
 
-The sidecar keeps every attestation it posted for 640 slots, also in
+The sidecar keeps every attestation it posted for 448 slots, also in
 `<vote>.posts.json` beside the slot record, so they survive its own restart
 (an unreadable file is ignored with a warning). When the coordinator answers
 with a `boot_id` it has not seen before (it restarted and lost its in-memory
@@ -302,7 +307,7 @@ matches the loaded one.
 
 `afterglow-coordinator` collects the sidecars' attestations, checks each against
 the signer's registered Falcon key and the epoch's stake set, keeps
-candidates for 640 slots and, with a payer configured, finalizes them
+candidates for 448 slots and, with a payer configured, finalizes them
 onchain: `open`, then the `verify` batches of up to five signatures, eight
 transactions at a time, highest stake first, for the newest candidate
 holding 60% of stake. It
@@ -352,7 +357,7 @@ Endpoints (errors are `{"code": "<Code>", "message": "..."}`):
 
 | Endpoint | Answers |
 |---|---|
-| `POST /v1/attestations` `{vote, slot, message, signature}` (hex) | 202 `{signed_stake, total_stake, boot_id, lock_recommended}` stored; 409 already stored (same body); `boot_id` is random per process, so sidecars re-post their signatures when it changes; `lock_recommended` is true once one of the vote's signatures is in a finalized candidate while its key still has BLS recovery on; 400 malformed or slot mismatch; 422 wrong cluster, more than 640 slots behind the tip, not newer than `Latest`, bad signature, or a third candidate in one window; 425 more than 64 slots ahead of the tip the coordinator sees (retry); 404 vote not in the epoch's stake set, or no Falcon key registered by the message's slot; 503 no stake set for the epoch yet, RPC down or key changed mid-check (retry); 429 rate limited |
+| `POST /v1/attestations` `{vote, slot, message, signature}` (hex) | 202 `{signed_stake, total_stake, boot_id, lock_recommended}` stored; 409 already stored (same body); `boot_id` is random per process, so sidecars re-post their signatures when it changes; `lock_recommended` is true once one of the vote's signatures is in a finalized candidate while its key still has BLS recovery on; 400 malformed or slot mismatch; 422 wrong cluster, more than 448 slots behind the tip, not newer than `Latest`, bad signature, or a third candidate in one window; 425 more than 64 slots ahead of the tip the coordinator sees (retry); 404 vote not in the epoch's stake set, or no Falcon key registered by the message's slot; 503 no stake set for the epoch yet, RPC down or key changed mid-check (retry); 429 rate limited |
 | `POST /v1/registrations` (`SignedRegistration`, from `register --out`) | 202 `{signature, confirmed}`; 400 malformed; 404 not in the current stake set; 409 already registered; 422 the program would reject it (bad signature or hints, bad key, no BLS key) or did; 429 rate limited or already one with this authorization this epoch; 503 RPC down, no stake set, or no payer |
 | `POST /v1/key-actions` `{vote, action}` (rotate, set/clear BLS recovery, request/cancel/finish re-registration) | as registrations; 404 also for an unregistered vote; 422 also for recovery disabled, nothing pending, wrong pending key, or too early |
 | `GET /v1/latest` | 200 `{slot, quorum, message_hash}` (the onchain `Latest`; slot 0 before the first quorum); 404 `Latest` not initialized; 503 RPC down |
@@ -402,8 +407,10 @@ For the sidecar and API; there is no standalone CLI.
 
 `open` accepts only a 94-byte message that starts with the Afterglow v2
 header (`afterglow-attestation` and version 2), so a quorum, and `Latest`,
-is always over an attestation. The program cannot see the genesis hash:
-consumers must compare `Latest::genesis_hash()` with their cluster's.
+is always over an attestation, and only if the message's `(slot, bank_hash)`
+is in this cluster's SlotHashes, so `Latest` is always this cluster's bank
+hash. The program does not read the genesis hash field; consumers may still
+compare `Latest::genesis_hash()` with their cluster's.
 
 ## Reading a quorum from another program
 

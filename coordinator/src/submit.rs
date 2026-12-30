@@ -226,7 +226,7 @@ async fn submit(
                 confirmed: false,
             })
         }
-        Ok(Sent::Failed(_)) => Err(PaidReject::TransactionFailed),
+        Ok(Sent::Failed(..)) => Err(PaidReject::TransactionFailed),
         Err(e) => {
             release();
             Err(unavailable(e))

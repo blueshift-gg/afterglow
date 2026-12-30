@@ -94,7 +94,7 @@ impl Reject {
             }
             Reject::WrongGenesis => "message is for another cluster",
             Reject::SlotMismatch => "message slot differs from `slot`",
-            Reject::TooOld => "slot is more than 640 slots behind the tip",
+            Reject::TooOld => "slot is more than 448 slots behind the tip",
             Reject::TooNew => {
                 "slot is more than 64 slots ahead of the tip this coordinator sees; retry"
             }

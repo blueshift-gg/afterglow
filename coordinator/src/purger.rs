@@ -1,7 +1,7 @@
-//! Purger: drops candidates older than `MAX_AGE` slots and closes the quorum
+//! Purger: drops candidates older than `CANDIDATE_LIFETIME` slots and closes the quorum
 //! accounts this coordinator opened, returning their rent to the payer:
 //! a superseded one (not final, and `Latest` has reached its slot) at once,
-//! a final one once `Latest` is `MAX_AGE` slots past it. (The program allows
+//! a final one once `Latest` is `CLOSE_DELAY` slots past it. (The program allows
 //! `close` as soon as `Latest` is newer; waiting keeps a canonical quorum
 //! readable for anyone who read `Latest` just before it moved on.)
 //! Failed closes back off exponentially. At startup, [`recover_opened`]
@@ -16,7 +16,7 @@ use afterglow_client::tx::LIGHT_CU;
 use anyhow::Result;
 
 use crate::chain::Chain;
-use crate::state::{Opened, State, MAX_AGE};
+use crate::state::{Opened, State, CLOSE_DELAY};
 use crate::tx::{send, Payer, Sent};
 
 /// Rebuilds the list of quorums the payer opened from the chain; returns
@@ -60,7 +60,7 @@ pub async fn tick(state: &State, chain: &impl Chain, payer: Option<&Payer>) -> R
         .opened
         .iter()
         .filter(|(a, o)| {
-            let aged = o.slot.saturating_add(MAX_AGE) < latest.slot;
+            let aged = o.slot.saturating_add(CLOSE_DELAY) < latest.slot;
             let reached = o.slot <= latest.slot && **a != latest.quorum;
             o.failures.ready(now) && (aged || (reached && !o.final_seen))
         })
@@ -88,7 +88,7 @@ pub async fn tick(state: &State, chain: &impl Chain, payer: Option<&Payer>) -> R
             state.lock().opened.remove(&addr);
             continue;
         };
-        if is_final && qslot.saturating_add(MAX_AGE) >= latest.slot {
+        if is_final && qslot.saturating_add(CLOSE_DELAY) >= latest.slot {
             // Canonical: kept readable for now.
             if let Some(o) = state.lock().opened.get_mut(&addr) {
                 o.final_seen = true;

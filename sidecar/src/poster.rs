@@ -7,21 +7,18 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use afterglow_core::api::{AttestationAccepted, AttestationPost};
+use afterglow_core::CANDIDATE_LIFETIME;
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use crate::run::Metrics;
 
-/// An attestation is useless once its slot is this many slots behind the
-/// newest finalized slot (the coordinator keeps candidates for 640 slots).
-pub const EXPIRY_SLOTS: u64 = 640;
-
 /// How one attestation's delivery ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PostOutcome {
     Accepted,
-    /// Gave up: the slot became [`EXPIRY_SLOTS`] old before the coordinator
+    /// Gave up: the slot became [`CANDIDATE_LIFETIME`] old before the coordinator
     /// accepted it.
     Expired,
     /// The coordinator permanently rejected it (4xx other than 408/409/425/429).
@@ -38,16 +35,18 @@ pub fn retryable(status: reqwest::StatusCode) -> bool {
 }
 
 /// True if an attestation for `slot` is too old to send when the newest
-/// finalized slot is `tip`.
+/// finalized slot is `tip`: [`CANDIDATE_LIFETIME`] slots behind it (the
+/// coordinator stops accepting and opening it, as `open` needs the slot in
+/// the cluster's 512-slot SlotHashes).
 pub fn expired(slot: u64, tip: u64) -> bool {
-    tip >= slot.saturating_add(EXPIRY_SLOTS)
+    tip >= slot.saturating_add(CANDIDATE_LIFETIME)
 }
 
 /// POSTs attestations to `<server>/v1/attestations`, one background task per
 /// checkpoint. 2xx and 409 (already stored) are success; other 4xx except
 /// 408/425/429 are permanent rejections and are not retried. Transport
 /// errors and [`retryable`] statuses are retried with exponential backoff
-/// until the coordinator accepts or the attestation's slot is [`EXPIRY_SLOTS`] old.
+/// until the coordinator accepts or the attestation's slot is [`CANDIDATE_LIFETIME`] old.
 ///
 /// Every post is kept until its slot expires, in memory and (with
 /// [`Poster::with_store`]) on disk beside the slot record. The coordinator
@@ -414,7 +413,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn poster_gives_up_after_640_slots() {
+    async fn poster_gives_up_after_candidate_lifetime() {
         let (url, hits) = flaky_server(usize::MAX).await;
         let (tip_tx, tip) = watch::channel(1_000);
         let (mut p, m) = poster(&url, tip);
@@ -422,14 +421,14 @@ mod tests {
         p.post(sample(slot)).unwrap();
         wait_until("retries", || async { hits.load(Relaxed) >= 3 }).await;
         // Still retrying one slot short of expiry.
-        tip_tx.send(slot + 639).unwrap();
+        tip_tx.send(slot + CANDIDATE_LIFETIME - 1).unwrap();
         let before = hits.load(Relaxed);
         wait_until("retry near expiry", || async {
             hits.load(Relaxed) > before
         })
         .await;
 
-        tip_tx.send(slot + 640).unwrap();
+        tip_tx.send(slot + CANDIDATE_LIFETIME).unwrap();
         let task = p.tasks.remove(&slot).unwrap();
         let out = tokio::time::timeout(Duration::from_secs(5), task)
             .await
@@ -610,8 +609,8 @@ mod tests {
             p.post(sample(slot)).unwrap();
             delivered(&mut p, slot).await;
         }
-        // 63 is 640 slots old by now, 127 is not.
-        tip_tx.send(63 + EXPIRY_SLOTS).unwrap();
+        // 63 is CANDIDATE_LIFETIME slots old by now, 127 is not.
+        tip_tx.send(63 + CANDIDATE_LIFETIME).unwrap();
         *boot.lock().unwrap() = "b".into();
         p.post(sample(700)).unwrap();
         delivered(&mut p, 700).await;
@@ -646,7 +645,8 @@ mod tests {
             }),
         );
         let url = serve(app).await;
-        let (_tip_tx, tip) = watch::channel(600);
+        // None of the posted slots (63..=511) expires.
+        let (_tip_tx, tip) = watch::channel(500);
         let (mut p, _m) = poster(&url, tip);
         let posted: Vec<u64> = (0..8).map(|i| 63 + 64 * i).collect();
         for &slot in &posted {
@@ -775,7 +775,7 @@ mod tests {
 
     #[test]
     fn expiry_boundary() {
-        assert!(!expired(100, 739));
-        assert!(expired(100, 740));
+        assert!(!expired(100, 100 + CANDIDATE_LIFETIME - 1));
+        assert!(expired(100, 100 + CANDIDATE_LIFETIME));
     }
 }

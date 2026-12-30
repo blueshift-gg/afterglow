@@ -1,6 +1,6 @@
 //! `afterglow-coordinator`: collects validators' Falcon-signed checkpoint
 //! attestations, checks them against the registered Falcon keys and the
-//! epoch stake set, and keeps candidates for 640 slots; with a payer
+//! epoch stake set, and keeps candidates for 448 slots; with a payer
 //! configured, finalizes them onchain, closes superseded quorums and submits
 //! registrations and key actions for validators. In-memory and best effort.
 

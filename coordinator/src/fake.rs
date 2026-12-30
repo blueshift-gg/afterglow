@@ -124,6 +124,10 @@ pub struct FakeState {
     pub statuses: HashMap<Signature, TxStatus>,
     /// Instructions with these tags fail.
     pub fail_tags: HashSet<u8>,
+    /// Slots whose SlotHashes entry is missing (or holds another bank
+    /// hash): `open` fails `UnknownSlotHash`. Slots 512 or more behind
+    /// `slot` always do.
+    pub unknown_slot_hashes: HashSet<u64>,
     /// `confirm` answers pending until this many transactions were processed.
     pub confirm_after_sent: usize,
     /// The next this many `quorum_account` reads find nothing.
@@ -166,6 +170,7 @@ impl FakeChain {
                 accounts: HashMap::new(),
                 statuses: HashMap::new(),
                 fail_tags: HashSet::new(),
+                unknown_slot_hashes: HashSet::new(),
                 balance: 0,
                 block_height: 0,
                 blockhashes: 0,
@@ -181,6 +186,43 @@ impl FakeChain {
     pub fn with<R>(&self, f: impl FnOnce(&mut FakeState) -> R) -> R {
         f(&mut self.inner.lock().unwrap())
     }
+}
+
+/// Entries the SlotHashes sysvar keeps.
+const SLOT_HASHES_LEN: u64 = 512;
+
+/// The program's custom error code for the error `name` (program/src/lib.rs
+/// `Error`, in order).
+fn program_error_code(name: &str) -> Option<u32> {
+    const ERRORS: [&str; 26] = [
+        "BadInstruction",
+        "NotVoteAccount",
+        "NoBlsKey",
+        "BadBlsSignature",
+        "BadHints",
+        "BadFalconKey",
+        "AlreadyRegistered",
+        "NotRegistered",
+        "WrongPda",
+        "BadFalconSignature",
+        "RecoveryDisabled",
+        "NoPending",
+        "TooEarly",
+        "PendingMismatch",
+        "WrongTable",
+        "TableNotFinal",
+        "WrongEpoch",
+        "BadRank",
+        "VoteMismatch",
+        "TooManySignatures",
+        "WrongSlot",
+        "WrongOpener",
+        "NotOwned",
+        "AlreadyInitialized",
+        "Superseded",
+        "UnknownSlotHash",
+    ];
+    ERRORS.iter().position(|e| *e == name).map(|i| i as u32)
 }
 
 fn u64_at(d: &[u8], o: usize) -> u64 {
@@ -294,6 +336,11 @@ impl FakeState {
                 };
                 if slot <= latest.slot {
                     return Err("Superseded");
+                }
+                if slot.saturating_add(SLOT_HASHES_LEN) <= self.slot
+                    || self.unknown_slot_hashes.contains(&slot)
+                {
+                    return Err("UnknownSlotHash");
                 }
                 let epoch = self.epoch_of(slot);
                 let (held, data) = self.table(&a[2]).ok_or("WrongTable")?;
@@ -629,7 +676,7 @@ impl Chain for FakeChain {
             let status = if sent.ok {
                 TxStatus::Ok
             } else {
-                TxStatus::Failed
+                TxStatus::Failed(sent.error.and_then(program_error_code))
             };
             s.statuses.insert(sig, status);
             s.sent.push(sent);

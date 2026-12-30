@@ -10,7 +10,7 @@ use afterglow_core::api::{
     AttestationAccepted, AttestationPost, CheckpointEvent, CheckpointState, CheckpointStatus,
     LatestResponse,
 };
-use afterglow_core::Attestation;
+use afterglow_core::{Attestation, CANDIDATE_LIFETIME, WINDOW};
 use axum::body::Body;
 use axum::extract::ConnectInfo;
 use axum::http::{Request, StatusCode};
@@ -24,7 +24,7 @@ use crate::chain::LatestInfo;
 use crate::fake::{stake_set_data, FakeChain, KeyMeta};
 use crate::http::{router, App};
 use crate::ingest::{accept, Accepted, Reject};
-use crate::state::{Auth, KeyEntry, State, StateConfig, MAX_AGE};
+use crate::state::{Auth, KeyEntry, State, StateConfig, CLOSE_DELAY};
 
 const GENESIS: [u8; 32] = [7; 32];
 const SLOTS_PER_EPOCH: u64 = 10_000;
@@ -179,16 +179,19 @@ async fn rejects_slot_mismatch() {
 }
 
 #[tokio::test]
-async fn rejects_older_than_640() {
+async fn rejects_older_than_candidate_lifetime() {
     let e = Env::new(&[1, 1]);
     assert_eq!(
-        e.accept(post(&e.vals[0], TIP - MAX_AGE - 1, 1)).await,
+        e.accept(post(&e.vals[0], TIP - CANDIDATE_LIFETIME - 1, 1))
+            .await,
         Err(Reject::TooOld)
     );
-    e.accept(post(&e.vals[0], TIP - MAX_AGE, 1)).await.unwrap();
+    e.accept(post(&e.vals[0], TIP - CANDIDATE_LIFETIME, 1))
+        .await
+        .unwrap();
     // Far ahead of the tip is refused too.
     assert_eq!(
-        e.accept(post(&e.vals[1], TIP + MAX_AGE + 1, 1)).await,
+        e.accept(post(&e.vals[1], TIP + WINDOW + 1, 1)).await,
         Err(Reject::TooNew)
     );
 }
@@ -1164,6 +1167,51 @@ async fn persistent_unblamed_failure_gives_up_after_bounded_sends() {
     );
 }
 
+/// The slot is not in the cluster's SlotHashes (another fork's bank hash, or
+/// aged out): the candidate can never be opened, so it expires at once.
+#[tokio::test]
+async fn open_unknown_slot_hash_marks_expired() {
+    let e = env_with(&[10; 10], no_backoff());
+    init_latest(&e);
+    e.sign(0..10, TIP, 1).await;
+    e.chain.with(|c| {
+        c.unknown_slot_hashes.insert(TIP);
+    });
+    let p = payer();
+    for _ in 0..5 {
+        assert_eq!(finalizer::tick(&e.state, &e.chain, &p).await, None);
+    }
+    let sent = e.sent();
+    assert_eq!(tags(&sent), vec![vec![OPEN]]);
+    assert_eq!(sent[0].error, Some("UnknownSlotHash"));
+    assert_eq!(
+        e.state.checkpoint(TIP).unwrap().state,
+        CheckpointState::Expired
+    );
+    assert!(e.state.lock().finalize_failures.is_empty());
+}
+
+/// A candidate past `CANDIDATE_LIFETIME` behind the tip is not opened: the
+/// slot would be about to leave SlotHashes. (The tip refresh drops it before
+/// the finalizer picks; the finalizer also refuses to open it.)
+#[tokio::test]
+async fn candidate_past_lifetime_is_not_opened() {
+    let e = env_with(&[10; 10], no_backoff());
+    init_latest(&e);
+    e.sign(0..10, TIP, 1).await;
+    e.chain.with(|c| c.slot = TIP + CANDIDATE_LIFETIME + 1);
+    let p = payer();
+    assert_eq!(finalizer::tick(&e.state, &e.chain, &p).await, None);
+    assert!(e.sent().is_empty());
+    assert_eq!(e.state.checkpoint(TIP), None);
+    // At exactly CANDIDATE_LIFETIME behind, a new candidate still opens.
+    let s = TIP + 1;
+    e.sign(0..10, s, 1).await;
+    e.chain.with(|c| c.slot = s + CANDIDATE_LIFETIME);
+    let f = finalizer::tick(&e.state, &e.chain, &p).await.unwrap();
+    assert_eq!(f.slot, s);
+}
+
 #[tokio::test]
 async fn failed_attempts_back_off() {
     let e = Env::new(&[10; 10]); // default back-off: 2 s, doubling
@@ -1355,7 +1403,7 @@ async fn finalizes_against_previous_after_stake_rotation() {
     )
     .await
     .unwrap();
-    assert!(matches!(r, crate::tx::Sent::Failed(_)));
+    assert!(matches!(r, crate::tx::Sent::Failed(..)));
     assert_eq!(e.sent().last().unwrap().error, Some("WrongEpoch"));
 }
 
@@ -1412,10 +1460,10 @@ async fn purger_expires_and_closes_superseded() {
     assert_eq!(state_of(TIP - 100), CheckpointState::Finalized);
     assert_eq!(state_of(TIP), CheckpointState::Finalized);
 
-    // A superseded quorum stays readable for MAX_AGE slots, then is closed.
+    // A superseded quorum stays readable for CLOSE_DELAY slots, then is closed.
     assert_eq!(purger::tick(&e.state, &e.chain, Some(&p)).await.unwrap(), 0);
     e.chain
-        .with(|c| c.latest.as_mut().unwrap().slot = TIP - 100 + MAX_AGE + 1);
+        .with(|c| c.latest.as_mut().unwrap().slot = TIP - 100 + CLOSE_DELAY + 1);
     assert_eq!(purger::tick(&e.state, &e.chain, Some(&p)).await.unwrap(), 1);
     let last = e.sent().pop().unwrap();
     assert_eq!(last.tags(), vec![CLOSE]);
@@ -1434,8 +1482,9 @@ async fn purger_expires_and_closes_superseded() {
     // The current Latest's quorum stays.
     assert_eq!(purger::tick(&e.state, &e.chain, Some(&p)).await.unwrap(), 0);
 
-    // 640 slots on, the older candidate is dropped.
-    e.chain.with(|c| c.slot = TIP - 100 + MAX_AGE + 1);
+    // CANDIDATE_LIFETIME slots on, the older candidate is dropped.
+    e.chain
+        .with(|c| c.slot = TIP - 100 + CANDIDATE_LIFETIME + 1);
     purger::tick(&e.state, &e.chain, Some(&p)).await.unwrap();
     let slots: Vec<u64> = e.state.lock().candidates.keys().map(|k| k.0).collect();
     assert_eq!(slots, vec![TIP]);
@@ -1458,7 +1507,7 @@ async fn purger_keeps_quorum_newer_than_latest_and_backs_off_failed_closes() {
 
     // Latest moves past it, but closes fail: one attempt, then back-off.
     e.chain.with(|c| {
-        c.latest.as_mut().unwrap().slot = TIP + MAX_AGE + 1;
+        c.latest.as_mut().unwrap().slot = TIP + CLOSE_DELAY + 1;
         c.fail_tags.insert(CLOSE);
     });
     for _ in 0..3 {
@@ -1502,7 +1551,7 @@ async fn restart_recovers_quorums_the_payer_opened() {
         Some(TIP - 100)
     );
     e.chain
-        .with(|c| c.latest.as_mut().unwrap().slot = TIP + MAX_AGE);
+        .with(|c| c.latest.as_mut().unwrap().slot = TIP + CLOSE_DELAY);
     assert_eq!(
         purger::tick(&restarted, &e.chain, Some(&p)).await.unwrap(),
         1

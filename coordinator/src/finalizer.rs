@@ -14,16 +14,24 @@
 //! blame back off exponentially and the candidate is given up after
 //! `finalize_max_failures` of them. `Latest` is re-read before each round of
 //! batches: a candidate it has reached is abandoned.
+//!
+//! `open` needs the slot in the cluster's SlotHashes (the newest 512 slots):
+//! a candidate more than `CANDIDATE_LIFETIME` slots behind the tip is not
+//! opened, and one whose `open` fails `UnknownSlotHash` is not retried. Both
+//! become `Expired`. A quorum already open is still verified.
 
 use std::collections::HashSet;
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::Instant;
 
-use afterglow::{Quorum, FALCON_SIG_LEN, ID, MAX_VERIFY, MESSAGE_LEN, THRESHOLD_BPS};
+use afterglow::{
+    Quorum, ERR_UNKNOWN_SLOT_HASH, FALCON_SIG_LEN, ID, MAX_VERIFY, MESSAGE_LEN, THRESHOLD_BPS,
+};
 use afterglow_client::ix;
 use afterglow_client::quorum::signature_valid;
 use afterglow_client::tx::{verify_cu, LIGHT_CU};
 use afterglow_core::api::CheckpointState;
+use afterglow_core::CANDIDATE_LIFETIME;
 use anyhow::{anyhow, bail, Result};
 use futures_util::future::join_all;
 use solana_pubkey::Pubkey;
@@ -82,6 +90,10 @@ enum Outcome {
     Failed,
     /// `Latest` reached the candidate's slot: abandon it.
     Superseded,
+    /// The quorum is not open and can no longer be: the slot is more than
+    /// `CANDIDATE_LIFETIME` behind the tip, or `open` failed
+    /// `UnknownSlotHash`. Abandon it.
+    Expired,
 }
 
 /// Finalizes the newest eligible candidate, if any. `None` when there is
@@ -102,7 +114,7 @@ pub async fn tick(state: &State, chain: &impl Chain, payer: &Payer) -> Option<Fi
     // Already `FinalOffchain` (it meets the threshold): it stays so while
     // the finalizer works on it, whatever the attempt's outcome.
     let (key, message, epoch) = state.lock().pick(latest.slot, Instant::now())?;
-    let outcome = match finalize(state, chain, payer, key, &message, epoch).await {
+    let outcome = match finalize(state, chain, payer, key, &message, epoch, tip.slot).await {
         Ok(o) => o,
         Err(e) => {
             tracing::warn!(slot = key.0, "finalize: {e:#}");
@@ -141,6 +153,18 @@ pub async fn tick(state: &State, chain: &impl Chain, payer: &Payer) -> Option<Fi
                     g.publish(&key, None);
                 }
             }
+            None
+        }
+        Outcome::Expired => {
+            let mut g = state.lock();
+            g.finalize_failures.remove(&key);
+            if let Some(c) = g.candidates.get_mut(&key) {
+                if c.status != CheckpointState::Finalized {
+                    c.status = CheckpointState::Expired;
+                    g.publish(&key, None);
+                }
+            }
+            tracing::warn!(slot = key.0, "candidate expired: its slot is not openable");
             None
         }
         Outcome::Failed => {
@@ -256,6 +280,7 @@ async fn finalize(
     key: CandidateKey,
     message: &[u8; MESSAGE_LEN],
     epoch: u64,
+    tip_slot: u64,
 ) -> Result<Outcome> {
     let slot = key.0;
     let quorum = ix::quorum_address(slot, message);
@@ -293,6 +318,10 @@ async fn finalize(
             );
         }
         None => {
+            // About to leave SlotHashes: `open` would fail (or land too late).
+            if slot.saturating_add(CANDIDATE_LIFETIME) < tip_slot {
+                return Ok(Outcome::Expired);
+            }
             let open = ix::open(&payer.pubkey(), &set.table, message);
             // Recorded before sending: however the send ends, it may land,
             // and the purger closes what did (and forgets what did not).
@@ -301,13 +330,16 @@ async fn finalize(
                 Sent::Ok(_) => {}
                 Sent::Unconfirmed(_) => return Ok(Outcome::Retry),
                 // Someone else may have opened it first: then it is there.
-                Sent::Failed(_) if chain.quorum_account(&quorum).await?.is_some() => {}
+                Sent::Failed(..) if chain.quorum_account(&quorum).await?.is_some() => {}
                 // Latest reached the slot meanwhile: the program refuses
                 // to open at or below it.
-                Sent::Failed(_) if superseded(chain, slot, &quorum).await? => {
+                Sent::Failed(..) if superseded(chain, slot, &quorum).await? => {
                     return Ok(Outcome::Superseded)
                 }
-                Sent::Failed(_) => return Ok(Outcome::Failed),
+                // Not this cluster's bank hash at the slot, or aged out:
+                // retrying cannot help.
+                Sent::Failed(_, Some(ERR_UNKNOWN_SLOT_HASH)) => return Ok(Outcome::Expired),
+                Sent::Failed(..) => return Ok(Outcome::Failed),
             }
         }
     }
@@ -355,7 +387,7 @@ async fn finalize(
                     verify_txs += 1;
                     last_tx = Some(sig);
                 }
-                Ok(Sent::Failed(_)) => failed.push(batch),
+                Ok(Sent::Failed(..)) => failed.push(batch),
                 Ok(Sent::Unconfirmed(_)) => pending = true,
                 Err(e) => {
                     tracing::warn!(slot, "verify: {e:#}");

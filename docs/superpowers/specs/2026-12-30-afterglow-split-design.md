@@ -50,6 +50,7 @@ holds a valid finalization certificate for it. See 2.4 for how that was checked.
 | A block that cannot be replayed, or whose bank hash is wrong | Honest nodes mark it dead and never root it: Firedancer exits ("HARD FORK DETECTED"), Agave stalls and keeps repairing. Sidecars stop signing; no new Falcon checkpoint. **Stopped.** |
 | Different blocks, shown to different nodes | Nodes root different banks; signatures split; neither side reaches 60% without more than 20% of stake signing both. Even then the program finalizes only the first bank hash at a slot (Part 3). **Stopped.** |
 | A *valid* block that honest validators did not vote for, shown to every node before the honest certificates | Every node replays it, roots it, and signs it. **Not stopped.** The ledger is still valid (every block replayed by 60%), but the attacker chose between valid histories. |
+| (No forgery needed) Cross-cluster message replay on a shared program id: a devnet checkpoint, at a much higher slot, opened on mainnet and signed by stake that reuses keys | Would move `Latest` past every real mainnet checkpoint and stall finalization. **Stopped by the SlotHashes check at open** (Part 3). |
 
 The third row is out of scope for phase 1. Phase 2 (Part 8) adds an own-vote gate: the sidecar
 refuses to sign a slot its validator did not itself vote to finalize, which closes that row for
@@ -137,20 +138,34 @@ New in this design (decided with Dean): **one canonical finalization per slot, o
 "Highest quantum-finalized block" is `Latest`. The program gets no locked-stake logic in this
 design.
 
-Program ids stay as they are. The cross-cluster caveat (one id on devnet and mainnet) stays
-documented.
+**Bound to this cluster's SlotHashes** (added 2026-12-30, Task 8a). `open` reads the message's
+`(slot, bank_hash)` and fails `UnknownSlotHash` (custom error 25, appended after `Superseded`)
+unless this cluster's `SlotHashes` sysvar (the newest 512 `(slot, hash)` pairs) holds exactly that
+pair. It runs after the `Superseded` check and before the PDA derivation. The sysvar is read with
+the `sol_get_sysvar` syscall (SIMD-0127, active on mainnet-beta and devnet) at a few 40-byte
+entries: no extra account. Because entries are newest first with strictly decreasing slots, the
+slot can only be at index `<= newest - slot` (exact when nothing in between was skipped); the
+program probes there first, then bisects the remaining range. This binds every quorum to this
+cluster (devnet and mainnet share the program id, and the program cannot check the genesis hash
+field) and proves onchain that the bank hash is the one this cluster has at that slot. As a
+consequence, a quorum can only be opened while its slot is among the newest 512; verifying an open
+quorum has no age limit.
+
+Program ids stay as they are.
 
 ## 4. afterglow-coordinator
 
 Today's `server/`, renamed. It keeps everything it does now: ingest and verify attestations, track
-candidates for 640 slots, open and verify quorums onchain with the smallest set that reaches 60%,
+candidates for 448 slots (`CANDIDATE_LIFETIME`; `open` needs the slot within SlotHashes' 512),
+open and verify quorums onchain with the smallest set that reaches 60%,
 submit registrations and key actions for validators, close old quorums, rate limits and metrics.
 
 Changes:
 
 1. **Offchain finality.** A candidate is `final_offchain` as soon as verified signatures reach 60%
    of the epoch's stake, before any transaction lands. States per candidate: `collecting` →
-   `final_offchain` → `final_onchain` (or `expired` after 640 slots).
+   `final_offchain` → `final_onchain` (or `expired`: dropped after 448 slots, and marked
+   `expired` at once if `open` fails `UnknownSlotHash`).
 2. **Live stream.** `GET /v1/stream` (Server-Sent Events) emits one event per state change and one
    per stake change, at most every 200 ms per candidate:
    `{slot, message_hash, bank_hash, state, signed_stake, locked_stake, total_stake, signers, tx?}`.
@@ -169,7 +184,7 @@ One coordinator per network, each with its own fee payer, RPC and config. State 
 (my call). Sidecars never re-sign, so to survive a coordinator restart:
 
 7. **Boot id.** Every coordinator response carries `boot_id` (random per process start). When a
-   sidecar sees it change, it re-posts the signatures it already made for windows less than 640
+   sidecar sees it change, it re-posts the signatures it already made for windows less than 448
    slots old (it keeps them next to its slot record). Re-posting an existing signature is not
    re-signing: the double-sign guard is unchanged. A restart therefore costs nothing for any
    checkpoint still open.
@@ -256,7 +271,7 @@ slot twice across restarts (slot record written before the post), and exits if t
 ### 6.3 Changes
 
 - Replace catch-up with the baseline rule in 2.4 (snapshot boot).
-- Keep each signature made for the last 640 slots and re-post them when the coordinator's
+- Keep each signature made for the last 448 slots and re-post them when the coordinator's
   `boot_id` changes (Part 4, item 7).
 - The rooted check in 6.1.
 - Log the lock hint (2.3).

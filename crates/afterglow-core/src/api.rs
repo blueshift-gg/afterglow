@@ -29,7 +29,7 @@ pub struct AttestationAccepted {
     pub total_stake: u64,
     /// Random per coordinator process (16 bytes, hex). When it changes, the
     /// coordinator restarted and lost what it held: re-post every signature
-    /// still within 640 slots (re-posting is not re-signing).
+    /// still within `CANDIDATE_LIFETIME` slots (re-posting is not re-signing).
     pub boot_id: String,
     /// The vote's Falcon key has a signature in a quorum that finalized, and
     /// BLS recovery is still on: time to lock the key against BLS takeover.
