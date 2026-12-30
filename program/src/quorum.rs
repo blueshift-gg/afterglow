@@ -334,6 +334,10 @@ fn verify_falcon(msg: &[u8], prepared: &[u8; PREPARED_LEN], sig: &[u8]) -> Resul
 /// quorum after the batch); a batch that adds signers to a quorum that was
 /// already final emits a `SignedEvent` with the ranks it added. Other
 /// batches emit nothing.
+// Both lints come from a newer clippy than this code was written against.
+// Rewriting the loop would change the SBF build and its stack frames, so
+// they are allowed on this one function, not crate-wide.
+#[allow(clippy::manual_is_multiple_of, clippy::chunks_exact_to_as_chunks)]
 pub fn verify(program_id: &Address, accounts: &mut [AccountView], data: &[u8]) -> ProgramResult {
     let [quorum, table, latest, event_authority, program, keys @ ..] = accounts else {
         return Err(ProgramError::NotEnoughAccountKeys);
