@@ -855,8 +855,8 @@ mod tests {
             }),
         );
         let url = serve(app).await;
-        // None of the posted slots (63..=511) expires.
-        let (_tip_tx, tip) = watch::channel(500);
+        // None of the posted slots (63..=511) expires (63 would at 479).
+        let (_tip_tx, tip) = watch::channel(400);
         let (mut p, _m) = poster(&url, tip);
         let posted: Vec<u64> = (0..8).map(|i| 63 + 64 * i).collect();
         for &slot in &posted {
