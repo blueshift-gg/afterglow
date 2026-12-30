@@ -72,6 +72,14 @@ groups:
         annotations:
           summary: "afterglow-api last reached the chain's tip {{ $value | humanizeDuration }} ago"
 
+      # The lag is NaN until the first gap fill, and NaN > 300 is false.
+      - alert: AfterglowApiNeverIndexed
+        expr: afterglow_api_index_lag_seconds != afterglow_api_index_lag_seconds
+        for: 15m
+        labels: {severity: critical}
+        annotations:
+          summary: "afterglow-api on {{ $labels.instance }} has not finished its first gap fill in 15 minutes"
+
   - name: epoch-stakes
     rules:
       # Its own /health allows 10 minutes into an epoch.
@@ -87,6 +95,14 @@ groups:
         labels: {severity: warning}
         annotations:
           summary: "epoch-stakes-service on {{ $labels.network }} has had no successful check for {{ $value | humanizeDuration }}"
+
+      # The two series above do not exist until a first check succeeds.
+      - alert: EpochStakesNeverChecked
+        expr: epoch_stakes_check_failures_consecutive > 0
+        for: 10m
+        labels: {severity: critical}
+        annotations:
+          summary: "epoch-stakes-service on {{ $labels.network }} has failed every check for 10 minutes"
 
   # For validators. Send these to your own alerting.
   - name: afterglow-sidecar

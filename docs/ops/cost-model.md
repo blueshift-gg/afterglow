@@ -24,7 +24,7 @@ daily figure here would be 46% lower.
 
 One `open`, one `close`, and one `verify` per five signers. The coordinator
 submits only the **fewest, highest-stake signers that reach 60%**
-(`coordinator/src/finalizer.rs:448`). So extra signers cost nothing on
+(`coordinator/src/finalizer.rs:477`). So extra signers cost nothing on
 chain, and missing *large* validators are what costs.
 
 | Who signs | Signers needed | Transactions |

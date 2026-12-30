@@ -43,14 +43,14 @@ to hold.
 
 | Threat | Stopped by | Where |
 |---|---|---|
-| Certificates for a block that cannot be replayed, or has a wrong bank hash | Only blocks the node itself replayed and rooted are signed | rooted check, `sidecar/src/run.rs:314`; Firedancer roots, `sidecar/src/source/firedancer.rs:185` |
+| Certificates for a block that cannot be replayed, or has a wrong bank hash | Only blocks the node itself replayed and rooted are signed | rooted check, `sidecar/src/run.rs:334`; Firedancer roots, `sidecar/src/source/firedancer.rs:185` |
 | Different blocks shown to different nodes | Neither side reaches 60%; the first to finalize a slot is the only one | `program/src/quorum.rs:364` |
 | Replaying another cluster's checkpoint | `(slot, bank_hash)` must be in this cluster's `SlotHashes` | `program/src/quorum.rs:102` |
 | Replacing a registered Falcon key with a forged BLS signature | Delay of two full epochs; the holder can cancel, or turn BLS recovery off for good | `program/src/registry.rs:329`, `program/src/registry.rs:256` |
 | Outrunning the holder's cancel with repeated requests | One request per epoch while one is pending | `program/src/registry.rs:263` |
 | Replaying a key action | A counter in every signed message, raised by every change | `program/src/registry.rs:196` |
 | Invented stake | Only epoch-stakes' two accounts, by address and owner, for the right epoch, not empty | `program/src/quorum.rs:144` |
-| Hash values from a snapshot's producer | Nothing at or below the session's baseline is signed | `sidecar/src/run.rs:302` |
+| Hash values from a snapshot's producer | Nothing up to and including the first bank the session read is signed | `sidecar/src/run.rs:322` |
 | Swapping the tap, or pointing it at forged memory | Tap owned by root only; validator config owned by root or its user; neither writable by others, nor any directory above | `sidecar/src/source/firedancer.rs:302`, `sidecar/src/source/firedancer.rs:328` |
 | A tap built for another Firedancer version misreading memory | Commit and topology layout must match the running validator | `firedancer-tap/tap.c:140` |
 | Draining the coordinator's payer | Checks everything the program would before paying; rate limits; one paid action per vote, kind and epoch | `coordinator/src/submit.rs:178` |
@@ -82,13 +82,15 @@ but the attacker picks between valid histories.
 **Sidecar**
 
 8. The slot record is on disk, synced, before the signature is made.
-   `sidecar/src/run.rs:330`, `sidecar/src/signer.rs:100`
+   `sidecar/src/run.rs:350`, `sidecar/src/signer.rs:100`
 9. At most one signature per 64-slot window per vote, across restarts.
    `sidecar/src/signer.rs:102`
-10. One sidecar per key and per vote on a host. Nothing enforces this across
-    hosts. `sidecar/src/signer.rs:72`
+    The record lies beside the key: this holds only while every key used for
+    the vote stays in one directory.
+10. One sidecar per key and per vote *in one key directory*. Nothing enforces
+    this across directories or hosts. `sidecar/src/signer.rs:72`
 11. The node's genesis hash is checked before signing.
-    `sidecar/src/run.rs:288`
+    `sidecar/src/run.rs:304`
 
 **Tap**
 
@@ -127,9 +129,10 @@ to be built first: its tests load the `.so`.
 ```sh
 cargo build-sbf --manifest-path program/Cargo.toml --arch v3
 scripts/check-sbf-frames.sh            # stack frames within limits
-cargo test --workspace                 # 357 tests on 2026-12-30
+cargo test --workspace                 # 367 tests on 2026-12-31
 node idl/check.mjs                     # IDL against the program
-scripts/e2e-local.sh                   # one test validator, end to end
+# One test validator, end to end; what to build first is in the script header.
+EPOCH_STAKES_DIR=../epoch-stakes-program scripts/e2e-local.sh <work-dir>
 ```
 
 The four-validator and mixed Agave + Firedancer clusters are described in the
@@ -154,4 +157,5 @@ Full logs are in [`handoff/ledgers`](../superpowers/handoff/ledgers/).
 | During core work | One program id on every cluster let a devnet checkpoint stall mainnet; led to the `SlotHashes` check at `open` |
 | Firedancer adapter | A cyclic parent chain could hang the walk; the block map was unbounded; missing bounds checks and memory ordering in the tap |
 | Whole branch | The tap ran as root with no ownership check; it could write to the validator's log |
+| Final, whole branch | On Agave the baseline was one block low, so a snapshot's own block could be signed; `/health` stayed green while nothing was signed; under congestion the coordinator could keep abandoning quorums; the API could skip pruned history |
 | Per-client binaries | No signing findings; installer problems: a prefix install failed, a default Firedancer layout could never sign, reruns overwrote unit edits, a stale binary could be installed |

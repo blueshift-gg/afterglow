@@ -20,7 +20,9 @@ It works when `afterglow_sidecar_posts_ok` rises about once per window.
 
 ### Back up the key and its slot record
 
-Four files in `/var/lib/afterglow`:
+Four files in `/var/lib/afterglow`. `falcon.key` below means **the file
+`falcon_key` names in your config**: after a [rotation](#rotate-the-key) it has
+another name.
 
 | File | What it is | If you lose it |
 |---|---|---|
@@ -29,7 +31,8 @@ Four files in `/var/lib/afterglow`:
 | `<vote>.slot` | newest slot signed: the double-sign guard | see below before starting again |
 | `<vote>.posts.json` | recent signatures, for re-posting | at most a few checkpoints |
 
-Back up `falcon.key` and `falcon.key.pub` once, offline. A backup of
+Back up `falcon.key` and `falcon.key.pub` offline: once at install, and again
+for each new key you rotate to. A backup of
 `<vote>.slot` goes stale within seconds, so **never restore an old one**. Copy
 it from the stopped sidecar when you move, or rebuild it as below.
 
@@ -42,12 +45,12 @@ for good first.
 1. Old host: `sudo systemctl disable --now afterglow-agave`, then check that
    `pgrep -af afterglow-` prints nothing.
 2. New host: run `scripts/install.sh` and edit the config. Do not start it.
-3. Copy all four files into `/var/lib/afterglow`, owned by the service user,
-   `falcon.key` mode 0600.
+3. Copy all four files (the key files are the ones `falcon_key` names) into
+   `/var/lib/afterglow`, owned by the service user, the secret key mode 0600.
 4. New host: run `check`. `slot record directory` must say
    `newest slot signed <N>`, with the same N as the old host's file.
 5. `sudo systemctl enable --now afterglow-agave`.
-6. Delete `falcon.key` from the old host.
+6. Delete the secret key, and any older ones, from the old host.
 
 **If the old host is dead and `<vote>.slot` is gone:** make sure the old host
 cannot come back, then find a slot at or above the last one it signed. The
@@ -63,11 +66,17 @@ The sidecar then signs only windows after that slot.
 
 ```sh
 sudo -u afterglow afterglow-agave keygen --out /var/lib/afterglow/falcon-new.key
+# Now back up falcon-new.key and falcon-new.key.pub, offline.
 sudo -u afterglow afterglow-agave rotate --falcon /var/lib/afterglow/falcon.key \
   --new-falcon /var/lib/afterglow/falcon-new.key --vote <VOTE> --coordinator <URL> --rpc <RPC>
 sudoedit /etc/afterglow/agave.toml      # falcon_key = ".../falcon-new.key"
 sudo systemctl restart afterglow-agave
 ```
+
+**Back up the new key before you run `rotate`.** From then on it is the only
+key that counts; if yours is locked and you lose it, there is no way back. If
+`rotate` prints `NOT confirmed`, leave the config alone until
+`afterglow-agave status` shows the new key.
 
 Keep the new key in the same directory, so `<vote>.slot` still applies. Until
 the restart, `afterglow_sidecar_key_mismatch` is 1 and posts are rejected. The
@@ -79,7 +88,8 @@ epochs (429 `EpochLimit` otherwise).
 
 Until you lock it, whoever holds your BLS key can start replacing your Falcon
 key. Lock once the sidecar logs `Falcon key proven onchain`, and only with a
-tested backup of `falcon.key`:
+tested backup of the key in use (the file `falcon_key` names; put its path in
+the command):
 
 ```sh
 sudo -u afterglow afterglow-agave disable-bls-recovery --falcon /var/lib/afterglow/falcon.key \
@@ -127,6 +137,7 @@ affected. To take part again you need a new vote account.
 | `no roots yet` | No successful read since the start | Normal for a few seconds. If it stays: is the node up, is `rpc` right? Run `check` with the service stopped |
 | `stale: last root slot N, Ns ago` | The node's finalized tip has not moved for 30 s | Look at the validator, not the sidecar. If every validator shows it, the cluster has stopped |
 | `rooted check failing for Ns` | Agave: new slots arrive, but for 120 s `getBlocks` has not confirmed the checkpoint blocks as rooted | Check that the node's RPC answers `getBlocks` at `finalized`. If it does and this persists, the node disagrees with the certified chain: **do not work around it**, tell us |
+| `nothing signed for N slots` | Roots arrive, but no window was signed for 640 slots. Either polls keep failing in between (`afterglow_sidecar_sessions` keeps rising), or `<vote>.slot` is ahead of the chain (the journal says `window already signed`) | Polls: look at the node's RPC. Slot record: it came from another cluster or a wrong RPC. Only if you are sure of that, stop the sidecar and rebuild it as in [Move to a new host](#move-to-a-new-host) |
 | `checkpoint source down (Firedancer tap not attached)` | The tap exited or cannot start; it retries after 3 s, doubling to 60 s | The journal has the reason. After an upgrade, see [below](#upgrade-firedancer) |
 
 `/health` does not cover delivery. Watch `posts_ok`, and alert on
@@ -202,8 +213,8 @@ It has 60% of stake, but the transactions are not landing. In order:
 4. `giving up on candidate` (`finalize_giveups_total`): attempts kept failing
    with no signer to blame. Save the log and look for a code or program change.
 
-One stuck checkpoint does no harm: the next one supersedes it. Act when
-several in a row are stuck.
+One stuck checkpoint does no harm: it is retried up to three times, then a
+newer one takes over. Act when several in a row are stuck.
 
 ### Emergency stop: a client bug is suspected
 

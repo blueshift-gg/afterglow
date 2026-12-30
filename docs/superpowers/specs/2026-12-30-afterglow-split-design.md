@@ -89,8 +89,9 @@ cannot be recovered.
 - **Snapshot boot.** A node started from a snapshot has up to 512 `SlotHashes` entries it did not
   compute (they come from the snapshot's producer), and nothing over RPC says reliably where they
   end. So the sidecar only signs a checkpoint when both the checkpoint block and the block that
-  closes its window are newer than the baseline. The baseline is the newest finalized slot of the first
-  successful poll of a session; a session starts when the sidecar starts and again after any
+  closes its window are newer than the baseline. The baseline is the finalized bank read by the first
+  successful poll of a session (on Agave the block after its newest `SlotHashes` entry, since a
+  bank's `SlotHashes` ends at its parent); a session starts when the sidecar starts and again after any
   failed poll (a restarting node is unreachable for minutes, so it always ends a session). Every block it signs from was therefore replayed
   while the sidecar watched. This drops Leo's catch-up of windows that closed while the sidecar was
   down (6.2): a restart costs a few checkpoints, never a signature over a hash the node did not
@@ -316,7 +317,8 @@ the genesis the validator booted from (its genesis tile loads it and checks
 `expected_genesis_hash` if set), so no RPC is needed and "wrong cluster → stop" holds. A missing
 file means no genesis in `hello`, and the sidecar never signs.
 
-`/health` is red while the tap is down, when no root advanced for 30 s, or when signing is stuck.
+`/health` is red while the tap is down, when no root advanced for 30 s, or when signing is stuck
+(the rooted check failing for 120 s, or 640 slots with nothing signed).
 A failed tap, or one that cannot be started, is restarted after 3 s, doubling to at most 60 s (the
 wait is logged once); a tap that says hello and delivers a root resets the delay. `rpc` is optional
 for `afterglow-firedancer`: it is read only for the

@@ -145,11 +145,28 @@ else
   SVC_GROUP=$SVC_USER
 fi
 
+# Refused before anything is touched: step 4 gives $STATE to $SVC_USER, which
+# would lock a sidecar running as another user out of its slot record.
+if [ -e "$UNIT" ]; then
+  UNIT_USER=$(unit_value User)
+  [ "$UNIT_USER" = "$SVC_USER" ] || die "$UNIT runs as ${UNIT_USER:-root}, not $SVC_USER: stop the service, edit or delete the unit, and give $STATE to $SVC_USER"
+fi
+if [ -d "$STATE" ]; then
+  STATE_USER=$(stat -c %U "$STATE" 2>/dev/null || stat -f %Su "$STATE")
+  case "$STATE_USER" in
+    "$SVC_USER"|root) ;;
+    *) die "$STATE belongs to $STATE_USER, not $SVC_USER (the other client's sidecar?): stop and disable that service, then chown -R $SVC_USER $STATE" ;;
+  esac
+fi
+
 say "afterglow-$CLIENT as $SVC_USER:$SVC_GROUP, prefix ${PREFIX:-/}, unit $UNIT_NAME"
 [ "$DRY" = 1 ] && say "dry run: nothing is changed"
 
 # --- 1. The binary.
 say "building $BIN (release)"
+# Removed first: if the builder's cargo config sends the output elsewhere, the
+# install below fails instead of installing an old build.
+as_builder rm -f "$TARGET/release/$BIN"
 as_builder cargo build --release --locked --manifest-path "$ROOT/Cargo.toml" --target-dir "$TARGET" -p "$BIN"
 run install -d -m 0755 "$BIN_DIR"
 run install -o root -g root -m 0755 "$TARGET/release/$BIN" "$BIN_DIR/$BIN"
@@ -212,9 +229,9 @@ esac
 if [ -e "$UNIT" ]; then
   say "keeping $UNIT (delete it first to install the packaged one)"
   PROTECT_HOME=$(unit_value ProtectHome)
-  UNIT_USER=$(unit_value User)
-  [ "$UNIT_USER" = "$SVC_USER" ] || die "$UNIT runs as ${UNIT_USER:-root}, not $SVC_USER: edit or delete it, and move the files in $STATE to $SVC_USER"
+  WRITABLE=$(unit_value ReadWritePaths)
 else
+  WRITABLE=$STATE
   run install -d -o root -g root -m 0755 "$UNIT_DIR"
   sed -e "s|^User=.*|User=$SVC_USER|; s|^Group=.*|Group=$SVC_GROUP|" \
       -e "s|^ExecStart=.*|ExecStart=$BIN_DIR/$BIN run --config $CONFIG$TAP_FLAG|" \
@@ -233,7 +250,7 @@ CHECK=("$BIN_DIR/$BIN" check --config "$CONFIG")
 [ -n "$TAP_FLAG" ] && CHECK+=(--tap-path "$TAP")
 SANDBOXED=(systemd-run --quiet --wait --pipe --collect
   -p "User=$SVC_USER" -p "Group=$SVC_GROUP" -p NoNewPrivileges=yes -p PrivateTmp=yes
-  -p ProtectSystem=strict -p "ProtectHome=${PROTECT_HOME:-no}" -p "ReadWritePaths=$STATE"
+  -p ProtectSystem=strict -p "ProtectHome=${PROTECT_HOME:-no}" -p "ReadWritePaths=$WRITABLE"
   -- "${CHECK[@]}")
 RUNNING=0
 if [ "$DRY" = 0 ] && systemctl is-active --quiet "$UNIT_NAME"; then RUNNING=1; fi

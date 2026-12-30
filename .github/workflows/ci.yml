@@ -29,6 +29,16 @@ jobs:
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    # For afterglow-api's Postgres store tests, which skip without a server.
+    services:
+      postgres:
+        image: postgres:17@sha256:00bac32e99d4924150fa2a55aa5ae7ef0cea493b04f9484af55219ca20152a57
+        env:
+          POSTGRES_PASSWORD: test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd pg_isready --health-interval 5s
+          --health-timeout 5s --health-retries 10
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Install Rust
@@ -48,7 +58,9 @@ jobs:
       - name: Build the program (SBF v3)
         run: scripts/check-sbf-frames.sh
       - name: Test
-        run: cargo test --workspace
+        run: cargo test --workspace --locked
+        env:
+          TEST_DATABASE_URL: postgres://postgres:test@localhost:5432/postgres
 
   lint:
     runs-on: ubuntu-latest
@@ -61,20 +73,20 @@ jobs:
           rustup default "$RUST_VERSION"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
       # Alone, each binary builds the sidecar library with only its own
       # checkpoint source (the workspace build turns both on).
       - name: Clippy (afterglow-agave alone)
-        run: cargo clippy -p afterglow-agave --all-targets -- -D warnings
+        run: cargo clippy -p afterglow-agave --all-targets --locked -- -D warnings
       - name: Clippy (afterglow-firedancer alone)
-        run: cargo clippy -p afterglow-firedancer --all-targets -- -D warnings
+        run: cargo clippy -p afterglow-firedancer --all-targets --locked -- -D warnings
       # program/ is not rustfmt-clean (by decision), so it is left out.
       - name: Rustfmt (every crate except program/)
         run: >
           cargo fmt --check
           -p afterglow -p afterglow-core -p afterglow-client
           -p afterglow-coordinator -p afterglow-sidecar -p afterglow-agave
-          -p afterglow-firedancer -p afterglow-loadgen
+          -p afterglow-firedancer -p afterglow-loadgen -p afterglow-api
 
   idl:
     runs-on: ubuntu-latest

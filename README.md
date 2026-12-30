@@ -112,7 +112,7 @@ that locks it ([lock prompt](#lock-prompt)).
 | `rotate` | Falcon signature, current key | Replace the key now; clears any pending re-registration |
 | `request_reregister` | BLS key of the vote account | Start a delayed replacement (fails if `bls_recovery = 0`) |
 | `cancel_reregister` | Falcon signature, current key | Clear the pending request |
-| `finish_reregister` | anyone, from `pending_epoch + 2` | Install the key matching the pending hash; `counter` increases |
+| `finish_reregister` | anyone, from `pending_epoch + 3` | Install the key matching the pending hash; `counter` increases |
 | `set_bls_recovery` | Falcon signature, current key | Turn BLS recovery off or on; off also clears any pending request |
 
 Every signed message is `"pq-quorum-<action>-v1" ‖ program ‖ vote ‖ … ‖ counter`
@@ -182,16 +182,16 @@ Cost: a verify transaction carries 5 signatures, about 840k-918k CU and 3,821 B
 (TXv1, no lookup tables); one signature is about 167k-185k CU and 1,017 B. On
 mainnet (690 validators) 58 signers reach 60%, so a quorum is about 12 verify
 transactions (plus `open`, 410 B: 5,302 CU in Mollusk, 5.8k-6.9k CU live, the
-rest being the `SlotHashes` search), about 10.7M CU, plus about 0.003
+rest being the `SlotHashes` search), about 10.7M CU, plus about 0.0011
 SOL rent until the coordinator closes it, 640 slots after a newer quorum is
-`Latest` (about ten quorums, 0.03 SOL, held at a time). At one
+`Latest` (about eleven quorums, 0.012 SOL, held at a time). At one
 checkpoint per 64 slots that is about 170k CU per block on average.
 
 **Epoch-boundary gap.** A checkpoint in epoch E can only finalize once the
 epoch-stakes `current` account holds E (`open` checks the slot's epoch;
 `previous` holds E-1). The production crank runs every 30 minutes, so up to
-about 30 minutes of checkpoints at the start of each epoch (about every 2
-days) expire unfinalized: the coordinator answers 503 `NoStakeSet` and counts
+about 30 minutes of checkpoints at the start of each epoch (about every
+26 hours) expire unfinalized: the coordinator answers 503 `NoStakeSet` and counts
 `afterglow_coordinator_epochs_without_stake_set_total`, the sidecars retry until
 the checkpoint is 448 slots old. Accepted for now; an epoch-boundary crank
 would close the gap.
@@ -278,7 +278,8 @@ the `genesis.bin` the tap reads, under `/home` by default.
 **`check`** verifies everything `run` needs and signs nothing: the config
 parses, the key files are a matching Falcon-512 pair, the key's directory
 takes a new file and its slot record parses, no sidecar holds the lock,
-the source works (Agave: RPC answers and is on `genesis_hash`'s cluster;
+`metrics_bind` is free, the source works (Agave: RPC is on `genesis_hash`'s
+cluster and answers for `SlotHashes` and `getBlocks`;
 Firedancer: the tap and the validator's config pass the trust checks, the
 tap starts, says hello and reports `genesis_hash`, then is stopped), the
 coordinator answers `/v1/boot`, and the vote's `FalconKey` holds the local
@@ -310,7 +311,9 @@ itself be in `SlotHashes`, which delays each signature by about one block.
 session starts when the sidecar starts and again after any failed poll; its
 first poll sets a baseline and signs nothing. After that, a window is signed
 only if both its checkpoint and the block that closes it are newer than the
-baseline. A node booted from a snapshot holds up to 512 `SlotHashes` entries
+baseline. On Agave the baseline includes the block after the newest
+`SlotHashes` entry: a bank's `SlotHashes` ends at its parent, so that block
+is the bank the first poll read, possibly the snapshot's own. A node booted from a snapshot holds up to 512 `SlotHashes` entries
 it never computed, and nothing over RPC says where they end, so windows that
 closed while the sidecar or its node was down are never signed: a restart
 costs a few checkpoints, never a signature over a hash the node did not
@@ -508,7 +511,7 @@ genesis_hash = "<base58>"                      # startup and signing fail if the
 metrics_bind = "127.0.0.1:9464"                # /health and /metrics (this default)
 ```
 
-Metrics (`afterglow_sidecar_*`): `windows_signed`, `posts_ok`,
+Metrics (`afterglow_sidecar_*`): `windows_signed`, `sessions`, `posts_ok`,
 `posts_failed` (each failed attempt), `posts_rejected`, `posts_stale` (422
 `NotNewerThanLatest` or `TooOld`: benign, common after a coordinator
 restart, not counted as rejected), `posts_expired`,
@@ -518,7 +521,8 @@ attached), `fd_tap_starts`, `fd_session_resets` (gap, tap exit, bad record,
 bank hash mismatch) and `fd_bank_hash_mismatches`. `/health` returns 503 if
 the finalized tip has not advanced in 30 s, if checkpoints have waited on
 the rooted check for 120 s without one passing (`rooted check failing for
-<n>s`), or while the Firedancer tap is down.
+<n>s`), if the tip has moved 640 slots with nothing signed, or while the
+Firedancer tap is down.
 
 The sidecar keeps every attestation it posted for 416 slots (finalized tip), also in
 `<vote>.posts.json` beside the slot record, so they survive its own restart
@@ -649,7 +653,8 @@ Metrics (`afterglow_coordinator_*`): `attestations_accepted_total`,
 `equivocations_total` (a vote signed two messages for one slot),
 `finalized_total`, `finalize_giveups_total`, `tx_failures_total`,
 `epochs_without_stake_set_total`, `candidates`, `finalize_latency_slots`
-(tip minus checkpoint slot when it finalized), `payer_balance_lamports`.
+(tip minus checkpoint slot when it finalized), `payer_balance_lamports`
+(absent without a payer).
 
 **Funding the payer.** The payer signs every transaction the coordinator sends.
 Per checkpoint: `open` plus about 12 `verify` transactions on mainnet
@@ -737,7 +742,7 @@ create it once, e.g. `kubectl exec` into the Postgres pod and run
 | `GET /v1/checkpoints?before=&limit=` | Finalized checkpoints newest first (limit 50, max 100): `{slot, bank_hash, quorum, epoch, state, signed_stake, locked_stake, unknown_stake, total_stake, pq_final, signers, txs}` |
 | `GET /v1/checkpoints/{slot}` | One, with `signers: [{rank, vote, stake, locked_at_the_time}]` (`null`s when the epoch's stake set is unknown to the API) |
 | `GET /v1/stream` | The coordinator's SSE stream; a new subscriber first gets the latest event of every live candidate |
-| `GET /health`, `GET /metrics` | 503 when the indexer last reached the chain's tip more than 5 minutes ago or the coordinator stream is down; Prometheus text |
+| `GET /health`, `GET /metrics` | 503 when the indexer last caught up to a new finalized slot more than 5 minutes ago or the coordinator stream is down; Prometheus text |
 
 Errors are `{"code", "message"}` JSON (400 for query or path values that do
 not parse). `GET /openapi.json` and `GET /docs` (Swagger UI, bundled)
