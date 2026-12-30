@@ -7,6 +7,7 @@ pub mod decode;
 pub mod http;
 pub mod indexer;
 pub mod keys;
+pub mod locked;
 pub mod openapi;
 pub mod pg;
 pub mod store;

@@ -576,11 +576,12 @@ coordinator.
 
 Where its data comes from:
 
-- **Chain** (the source of truth). An indexer subscribes to the program's
-  transactions (`logsSubscribe` at `finalized`) and, every 30 s and whenever
-  the websocket errors or is silent for 60 s, fills the gap with
+- **Chain** (the source of truth). An indexer fills the gap with
   `getSignaturesForAddress` back to the last transaction it processed, then
-  `getTransaction`. It decodes the program's `FinalizedEvent` and `Signed`
+  `getTransaction`, applying everything in order: every 30 s, whenever the
+  `logsSubscribe` websocket (at `finalized`, pinged every 20 s) announces a
+  program transaction, and when it errors or is silent for 60 s. A
+  transaction it cannot read is retried, never skipped. It decodes the program's `FinalizedEvent` and `Signed`
   events (inner `EMIT` instructions) and the registry instructions (each
   Falcon key's history). Failed transactions are skipped. History starts at
   `INDEX_FROM_SLOT`, the network's v2 program upgrade.
@@ -595,9 +596,14 @@ Where its data comes from:
 
 A key is **locked** when BLS recovery is off and no re-registration is
 pending. A checkpoint's `locked_stake` is the stake of its signers whose keys
-were locked at the checkpoint's slot; it is **PQ-final** when
-`locked_stake * 10000 >= total_stake * 6000`. Reported, not enforced:
-unlocked keys still count toward the program's 60%.
+were locked at the checkpoint's slot; it is **PQ-final** when that meets
+60% (`locked * 10000 >= total * 6000`). A signer whose key state then is not
+known yet (registered before `INDEX_FROM_SLOT`, not seeded yet) counts in
+`unknown_stake`, never as unlocked: `locked_stake` is then `null`, and
+`pq_final` only says `true` or `false` when the known part decides it. The
+indexer stores these per checkpoint and recomputes them when their inputs
+change. Reported, not enforced: unlocked keys still count toward the
+program's 60%.
 
 ```sh
 cargo build --release -p afterglow-api
@@ -610,7 +616,7 @@ INDEX_FROM_SLOT=<slot of the v2 upgrade> afterglow-api
 |---|---|
 | `RPC_URL` | JSON-RPC (may carry an API key; never logged). Required. |
 | `WS_URL` | Websocket. Default: `RPC_URL` with `http(s)` → `ws(s)`. |
-| `DATABASE_URL` | Postgres. Without it everything is in memory (development only). |
+| `DATABASE_URL` | Postgres. Required; `memory` keeps everything in memory instead (development only). |
 | `COORDINATOR_URL` | The network's coordinator. Required. |
 | `INDEX_FROM_SLOT` | First slot indexed. Required. |
 | `PORT` | Default 8080. |
@@ -625,13 +631,14 @@ create it once, e.g. `kubectl exec` into the Postgres pod and run
 | `GET /v1/summary` | `{registered_stake, locked_stake, total_stake, epoch, latest_finalized_slot, latest_final_offchain_slot, latest_pq_final_slot}` |
 | `GET /v1/validators` | Every registered vote account: `{vote, falcon_key_hash, registered_slot, bls_recovery, pending_reregister_epoch, counter, stake, last_signed_slot, locked}` |
 | `GET /v1/validators/{vote}` | One of those, plus `recent: [{slot, signed}]` for the newest 50 checkpoints |
-| `GET /v1/checkpoints?before=&limit=` | Finalized checkpoints newest first (limit 50, max 500): `{slot, bank_hash, quorum, epoch, state, signed_stake, locked_stake, total_stake, pq_final, signers, txs}` |
+| `GET /v1/checkpoints?before=&limit=` | Finalized checkpoints newest first (limit 50, max 100): `{slot, bank_hash, quorum, epoch, state, signed_stake, locked_stake, unknown_stake, total_stake, pq_final, signers, txs}` |
 | `GET /v1/checkpoints/{slot}` | One, with `signers: [{rank, vote, stake, locked_at_the_time}]` (`null`s when the epoch's stake set is unknown to the API) |
 | `GET /v1/stream` | The coordinator's SSE stream; a new subscriber first gets the latest event of every live candidate |
 | `GET /health`, `GET /metrics` | 503 when the indexer last reached the chain's tip more than 5 minutes ago or the coordinator stream is down; Prometheus text |
 
-`GET /openapi.json` and `GET /docs` (Swagger UI, bundled) document every
-route, its types and where each figure comes from.
+Errors are `{"code", "message"}` JSON (400 for query or path values that do
+not parse). `GET /openapi.json` and `GET /docs` (Swagger UI, bundled)
+document every route, its types and where each figure comes from.
 
 Tests: `cargo test -p afterglow-api`. The Postgres store tests also run when
 `TEST_DATABASE_URL` points at a throwaway server (each test creates its own

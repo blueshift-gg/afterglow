@@ -8,7 +8,7 @@ use anyhow::Result;
 use tokio::signal::unix::{signal, SignalKind};
 
 use afterglow_api::chain::RpcChain;
-use afterglow_api::config::Config;
+use afterglow_api::config::{Config, Database};
 use afterglow_api::http::{router, App};
 use afterglow_api::indexer::{self, Health, Indexer};
 use afterglow_api::pg::PgStore;
@@ -27,10 +27,10 @@ async fn main() -> Result<()> {
         )
         .init();
     let cfg = Config::from_env()?;
-    let store: Arc<dyn Store> = match &cfg.database_url {
-        Some(url) => Arc::new(PgStore::connect(url).await?),
-        None => {
-            tracing::warn!("DATABASE_URL not set: keeping the index in memory");
+    let store: Arc<dyn Store> = match &cfg.database {
+        Database::Postgres(url) => Arc::new(PgStore::connect(url).await?),
+        Database::Memory => {
+            tracing::warn!("DATABASE_URL=memory: the index is lost on restart");
             Arc::new(MemStore::new())
         }
     };

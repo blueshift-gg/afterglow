@@ -26,6 +26,15 @@ pub struct SigInfo {
     pub failed: bool,
 }
 
+/// What the subscription says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Note {
+    /// A program transaction finalized: time for a gap fill.
+    Transaction,
+    /// Any other frame (a pong, a confirmation): the connection is alive.
+    Alive,
+}
+
 /// Most `getSignaturesForAddress` returns per call.
 pub const SIGNATURE_PAGE: usize = 1000;
 
@@ -49,9 +58,10 @@ pub trait Chain: Send + Sync + 'static {
     async fn stake_sets(&self) -> Result<Vec<Vec<u8>>>;
     /// Every `FalconKey` account's data, with the slot it was read at.
     async fn falcon_keys(&self) -> Result<(u64, Vec<Vec<u8>>)>;
-    /// Signatures of the program's transactions as they finalize
-    /// (`logsSubscribe`). The channel closes when the subscription fails.
-    async fn subscribe(&self) -> Result<mpsc::Receiver<Signature>>;
+    /// Notes from `logsSubscribe` for the program at `finalized`. The
+    /// channel closes when the subscription fails; dropping the receiver
+    /// ends the subscription.
+    async fn subscribe(&self) -> Result<mpsc::Receiver<Note>>;
 }
 
 /// [`Chain`] over Solana JSON-RPC and its websocket.
@@ -267,55 +277,68 @@ impl Chain for RpcChain {
         Ok((r.context.slot, data))
     }
 
-    async fn subscribe(&self) -> Result<mpsc::Receiver<Signature>> {
-        // The URL may carry an API key: keep it out of the error.
-        let (mut ws, _) = tokio_tungstenite::connect_async(self.ws_url.as_str())
-            .await
-            .map_err(|e| anyhow!("websocket connect failed: {}", ws_error(&e)))?;
-        let sub = json!({
-            "jsonrpc": "2.0", "id": 1, "method": "logsSubscribe",
-            "params": [{"mentions": [program()]}, {"commitment": "finalized"}]
-        });
-        ws.send(tokio_tungstenite::tungstenite::Message::text(
-            sub.to_string(),
-        ))
+    async fn subscribe(&self) -> Result<mpsc::Receiver<Note>> {
+        subscribe_ws(&self.ws_url, PING_EVERY).await
+    }
+}
+
+/// How often the websocket is pinged, so a quiet cluster still shows the
+/// connection alive (the pong is a frame) and a dead one fails a write.
+pub const PING_EVERY: Duration = Duration::from_secs(20);
+
+/// `logsSubscribe` for the program on `url`. The reader task ends, closing
+/// the socket, when the websocket fails or the receiver is dropped.
+pub async fn subscribe_ws(url: &str, ping_every: Duration) -> Result<mpsc::Receiver<Note>> {
+    use tokio_tungstenite::tungstenite::Message;
+    // The URL may carry an API key: keep it out of the error.
+    let (mut ws, _) = tokio_tungstenite::connect_async(url)
+        .await
+        .map_err(|e| anyhow!("websocket connect failed: {}", ws_error(&e)))?;
+    let sub = json!({
+        "jsonrpc": "2.0", "id": 1, "method": "logsSubscribe",
+        "params": [{"mentions": [program()]}, {"commitment": "finalized"}]
+    });
+    ws.send(Message::text(sub.to_string()))
         .await
         .map_err(|e| anyhow!("websocket send failed: {}", ws_error(&e)))?;
-        let (tx, rx) = mpsc::channel(1024);
-        tokio::spawn(async move {
-            use tokio_tungstenite::tungstenite::Message;
-            while let Some(msg) = ws.next().await {
-                let text = match msg {
-                    Ok(Message::Text(t)) => t,
-                    Ok(Message::Close(_)) | Err(_) => break,
-                    Ok(_) => continue,
-                };
-                let Ok(v) = serde_json::from_str::<Value>(&text) else {
-                    continue;
-                };
-                if v.get("error").is_some() {
-                    tracing::warn!(error = %v["error"], "logsSubscribe failed");
-                    break;
-                }
-                if v["method"] != "logsNotification" {
+    let (tx, rx) = mpsc::channel(64);
+    tokio::spawn(async move {
+        let mut ping =
+            tokio::time::interval_at(tokio::time::Instant::now() + ping_every, ping_every);
+        loop {
+            let note = tokio::select! {
+                _ = tx.closed() => break,
+                _ = ping.tick() => {
+                    if ws.send(Message::Ping(Vec::new().into())).await.is_err() {
+                        break;
+                    }
                     continue;
                 }
-                let value = &v["params"]["result"]["value"];
-                // A failed transaction changed nothing: the gap fill skips it too.
-                if !value["err"].is_null() {
-                    continue;
-                }
-                let Some(sig) = value["signature"].as_str().and_then(|s| s.parse().ok()) else {
-                    continue;
-                };
-                if tx.send(sig).await.is_err() {
-                    break;
-                }
+                msg = ws.next() => match msg {
+                    None | Some(Err(_)) | Some(Ok(Message::Close(_))) => break,
+                    Some(Ok(Message::Text(t))) => match serde_json::from_str::<Value>(&t) {
+                        Ok(v) if v.get("error").is_some() => {
+                            tracing::warn!(error = %v["error"], "logsSubscribe failed");
+                            break;
+                        }
+                        // A failed transaction changed nothing: only a
+                        // successful one is worth a gap fill.
+                        Ok(v) if v["method"] == "logsNotification"
+                            && v["params"]["result"]["value"]["err"].is_null() => Note::Transaction,
+                        _ => Note::Alive,
+                    },
+                    Some(Ok(_)) => Note::Alive,
+                },
+            };
+            // Full means notes are already waiting: this one adds nothing.
+            if let Err(mpsc::error::TrySendError::Closed(_)) = tx.try_send(note) {
+                break;
             }
-            // Dropping `tx` tells the indexer the subscription is gone.
-        });
-        Ok(rx)
-    }
+        }
+        let _ = ws.close(None).await;
+        // Dropping `tx` tells the indexer the subscription is gone.
+    });
+    Ok(rx)
 }
 
 /// A websocket error without the URL (tungstenite's HTTP errors carry the
@@ -346,7 +369,7 @@ pub mod fake {
         /// Page size of `signatures` (to exercise paging).
         pub page: usize,
         /// Open subscriptions; never written to unless a test does.
-        pub subs: Vec<mpsc::Sender<Signature>>,
+        pub subs: Vec<mpsc::Sender<Note>>,
         pub subscribes: usize,
     }
 
@@ -421,12 +444,73 @@ pub mod fake {
             Ok(self.0.lock().unwrap().keys.clone())
         }
 
-        async fn subscribe(&self) -> Result<mpsc::Receiver<Signature>> {
+        async fn subscribe(&self) -> Result<mpsc::Receiver<Note>> {
             let (tx, rx) = mpsc::channel(16);
             let mut g = self.0.lock().unwrap();
             g.subs.push(tx);
             g.subscribes += 1;
             Ok(rx)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::tungstenite::Message;
+
+    async fn within<T>(what: &str, f: impl std::future::Future<Output = T>) -> T {
+        tokio::time::timeout(Duration::from_secs(3), f)
+            .await
+            .unwrap_or_else(|_| panic!("timed out: {what}"))
+    }
+
+    #[tokio::test]
+    async fn websocket_pings_reports_any_frame_and_closes_when_dropped() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            tokio_tungstenite::accept_async(tcp).await.unwrap()
+        });
+        let mut rx = subscribe_ws(&url, Duration::from_millis(50)).await.unwrap();
+        let mut ws = server.await.unwrap();
+        let Some(Ok(Message::Text(sub))) = within("subscribe", ws.next()).await else {
+            panic!("expected the subscription request")
+        };
+        assert!(sub.contains("logsSubscribe"));
+        let note = serde_json::json!({"jsonrpc": "2.0", "method": "logsNotification", "params": {
+            "result": {"context": {"slot": 5}, "value": {"signature": "1111111111111111111111111111111111111111111111111111111111111111", "err": null, "logs": []}},
+            "subscription": 1
+        }});
+        ws.send(Message::text(note.to_string())).await.unwrap();
+        assert_eq!(
+            within("notification", rx.recv()).await,
+            Some(Note::Transaction)
+        );
+        // Any frame is a sign of life (a ping here; pongs the same).
+        ws.send(Message::Ping(vec![1].into())).await.unwrap();
+        assert_eq!(within("alive", rx.recv()).await, Some(Note::Alive));
+        // The client pings on its own.
+        within("a ping from the client", async {
+            loop {
+                if let Some(Ok(Message::Ping(_))) = ws.next().await {
+                    break;
+                }
+            }
+        })
+        .await;
+        // The indexer drops the receiver (silence timeout): the socket closes.
+        drop(rx);
+        within("the old socket to close", async {
+            loop {
+                match ws.next().await {
+                    None | Some(Err(_)) | Some(Ok(Message::Close(_))) => break,
+                    Some(Ok(_)) => {}
+                }
+            }
+        })
+        .await;
     }
 }

@@ -39,11 +39,14 @@ one network: it holds no key and sends no transaction.
 **Where the data comes from.**
 
 - *The chain* (the source of truth). An indexer follows the program's \
-transactions: a `logsSubscribe` websocket at `finalized` commitment, plus a \
-gap fill every 30 s (and whenever the subscription errors or is silent for \
-60 s) that pages `getSignaturesForAddress` back to the last transaction it \
-processed and fetches each with `getTransaction`. Failed transactions are \
-skipped. From each transaction it decodes the program's events (inner \
+transactions with a gap fill that pages `getSignaturesForAddress` back to \
+the last transaction it processed and fetches each with `getTransaction`, \
+applying them in order. It runs every 30 s, whenever a `logsSubscribe` \
+websocket at `finalized` commitment announces a program transaction, and \
+when that websocket errors or is silent for 60 s (it is pinged every \
+20 s). Failed transactions are skipped; one that cannot be read is retried, \
+never skipped. Same-slot key changes are ordered by their position in the \
+block. From each transaction it decodes the program's events (inner \
 `EMIT` instructions signed by the program's event authority): a \
 `FinalizedEvent` when a quorum crosses 60% (slot, bank hash, epoch, signed \
 and total stake, signer bitmap) and a `Signed` event when signers are added \
@@ -68,7 +71,8 @@ checkpoint is **PQ-final** when `locked_stake * 10000 >= total_stake * \
 program's 60%.
 
 Indexed history is kept in Postgres, so a restart resumes from the last \
-processed transaction.";
+processed transaction. Errors are `{\"code\", \"message\"}` JSON, including \
+400 for query or path values that do not parse.";
 
 #[derive(OpenApi)]
 #[openapi(
@@ -148,10 +152,11 @@ fn metrics() {}
 /// checkpoint indexed from a `FinalizedEvent`. `latest_final_offchain_slot`
 /// is the newest slot the coordinator's stream reported `final_offchain`
 /// (or `finalized`) since this process started; `null` until then.
-/// `latest_pq_final_slot` is the newest finalized checkpoint whose signers'
-/// stake with keys locked *at the checkpoint's slot* (replayed from the
-/// indexed key history) reaches 60% of its total stake; checkpoints whose
-/// epoch's stake set was never stored cannot qualify.
+/// `latest_pq_final_slot` is the newest finalized checkpoint stored with
+/// `pq_final: true`: its signers whose keys were locked *at the
+/// checkpoint's slot* (replayed from the indexed key history) hold 60% of
+/// its total stake. Checkpoints whose epoch's stake set was never stored
+/// cannot qualify.
 #[utoipa::path(get, path = "/v1/summary", tag = "checkpoints", responses(
     (status = 200, description = "The summary.", body = Summary),
 ))]
@@ -200,14 +205,17 @@ fn validator() {}
 ///
 /// Checkpoints indexed from the program's `FinalizedEvent`s, newest slot
 /// first, older than `before` if given; `limit` defaults to 50 and is
-/// clamped to 1..=500. `signed_stake` is the newest of the finalization's
+/// clamped to 1..=100. `signed_stake` is the newest of the finalization's
 /// and later `Signed` events'; `signers` counts the ranks in the finalized
-/// bitmap and every later `Signed` event. `locked_stake` and `pq_final`
-/// are computed per request: the stake of signers whose keys were locked at
-/// the checkpoint's slot, replayed from the indexed key history, and
-/// whether it reaches 60% of `total_stake`. They are `null` when the
-/// checkpoint's epoch stake set was never stored. `txs` are the finalizing
-/// transaction and then those that added signers.
+/// bitmap and every later `Signed` event. `locked_stake`, `unknown_stake`
+/// and `pq_final` are the values the indexer stored for the checkpoint (see
+/// the overview): signers' keys locked at the checkpoint's slot, signers
+/// whose state then is unknown, and whether the locked stake meets 60%.
+/// All three are `null` when the checkpoint's epoch stake set was never
+/// stored, and for a checkpoint indexed within the last moments, before its
+/// first derivation. `txs` are the finalizing transaction and then those
+/// that added signers. 400 `BadQuery` when `before` or `limit` is not a
+/// non-negative integer.
 #[utoipa::path(get, path = "/v1/checkpoints", tag = "checkpoints",
     params(
         ("before" = Option<u64>, Query, description = "Only checkpoints with a smaller slot."),
@@ -215,13 +223,16 @@ fn validator() {}
     ),
     responses(
         (status = 200, description = "Checkpoints.", body = [Checkpoint]),
+        (status = 400, description = "`BadQuery`.", body = ApiError),
     ))]
 #[allow(dead_code)]
 fn checkpoints() {}
 
 /// One finalized checkpoint with its signers
 ///
-/// As in `/v1/checkpoints`, with `signers` listing each rank. A rank is
+/// As in `/v1/checkpoints`, with `signers` listing each rank, and the
+/// locked, unknown and PQ-final figures computed for this request from the
+/// signers' key history (the same rules as the stored ones). A rank is
 /// resolved to its vote account and stake through the checkpoint's epoch
 /// stake set, and `locked_at_the_time` is that key's state at the
 /// checkpoint's slot, replayed from the registry instructions the indexer
@@ -229,12 +240,16 @@ fn checkpoints() {}
 /// `finish_reregister`; keys registered before the indexed history start
 /// from their `getProgramAccounts` state once the indexer has caught up).
 /// When the epoch's stake set was never stored, signers are listed by rank
-/// with `vote`, `stake` and `locked_at_the_time` `null`. 404
-/// `UnknownCheckpoint` when no checkpoint was finalized at the slot.
+/// with `vote`, `stake` and `locked_at_the_time` `null`;
+/// `locked_at_the_time` is also `null` for a signer whose state then is
+/// unknown (counted in `unknown_stake`). 404 `UnknownCheckpoint` when no
+/// checkpoint was finalized at the slot; 400 `BadPath` when the slot is not
+/// a non-negative integer.
 #[utoipa::path(get, path = "/v1/checkpoints/{slot}", tag = "checkpoints",
     params(("slot" = u64, Path, description = "The checkpoint's slot.", example = 1088)),
     responses(
         (status = 200, description = "The checkpoint.", body = CheckpointDetail),
+        (status = 400, description = "`BadPath`.", body = ApiError),
         (status = 404, description = "`UnknownCheckpoint`.", body = ApiError),
     ))]
 #[allow(dead_code)]

@@ -8,12 +8,13 @@ use anyhow::{Context, Result};
 use async_trait::async_trait;
 use solana_pubkey::Pubkey;
 use solana_signature::Signature;
-use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgRow};
 use sqlx::types::Json;
 use sqlx::{PgPool, Postgres, Row, Transaction};
 
-use crate::decode::{Decoded, KeyChange, Record};
+use crate::decode::{Decoded, KeyChange, Record, BASELINE_ORDER};
 use crate::keys::{KeyHistory, KeyState};
+use crate::locked::Derived;
 use crate::store::{CheckpointRow, StakeSetRow, Store};
 
 pub struct PgStore {
@@ -36,6 +37,13 @@ fn pubkey(s: &str) -> Result<Pubkey> {
 fn signature(s: &str) -> Result<Signature> {
     Signature::from_str(s).with_context(|| format!("bad signature in database: {s}"))
 }
+
+const CHECKPOINT_COLUMNS: &str = "slot, quorum, message, epoch, signed_stake, total_stake, \
+     finalized_tx, signer_count, locked_stake, unknown_stake, pq_final";
+
+/// Marks dirty every checkpoint whose derived values a key event at
+/// `slot` can change.
+const DIRTY_FROM_SLOT: &str = "UPDATE checkpoints SET dirty = TRUE WHERE slot >= $1 AND NOT dirty";
 
 impl PgStore {
     /// Connects and applies pending migrations.
@@ -64,51 +72,79 @@ impl PgStore {
         quorum: &str,
         ranks: Option<&[i32]>,
     ) -> Result<()> {
-        match ranks {
-            Some(ranks) => {
-                sqlx::query(
-                    "INSERT INTO last_signed (vote, slot)
-                     SELECT ss.vote, c.slot FROM checkpoints c
-                     JOIN stake_sets ss ON ss.epoch = c.epoch AND ss.rank = ANY($2)
-                     WHERE c.quorum = $1
-                     ON CONFLICT (vote) DO UPDATE SET slot = GREATEST(last_signed.slot, EXCLUDED.slot)",
-                )
-                .bind(quorum)
-                .bind(ranks)
-                .execute(&mut **t)
-                .await?;
+        let q = match ranks {
+            Some(_) => {
+                "INSERT INTO last_signed (vote, slot)
+                 SELECT ss.vote, c.slot FROM checkpoints c
+                 JOIN stake_sets ss ON ss.epoch = c.epoch AND ss.rank = ANY($2)
+                 WHERE c.quorum = $1
+                 ON CONFLICT (vote) DO UPDATE SET slot = GREATEST(last_signed.slot, EXCLUDED.slot)"
             }
             None => {
-                sqlx::query(
-                    "INSERT INTO last_signed (vote, slot)
-                     SELECT ss.vote, c.slot FROM checkpoints c
-                     JOIN quorum_signers qs ON qs.quorum = c.quorum
-                     JOIN stake_sets ss ON ss.epoch = c.epoch AND ss.rank = qs.rank
-                     WHERE c.quorum = $1
-                     ON CONFLICT (vote) DO UPDATE SET slot = GREATEST(last_signed.slot, EXCLUDED.slot)",
-                )
-                .bind(quorum)
-                .execute(&mut **t)
-                .await?;
+                "INSERT INTO last_signed (vote, slot)
+                 SELECT ss.vote, c.slot FROM checkpoints c
+                 JOIN quorum_signers qs ON qs.quorum = c.quorum
+                 JOIN stake_sets ss ON ss.epoch = c.epoch AND ss.rank = qs.rank
+                 WHERE c.quorum = $1
+                 ON CONFLICT (vote) DO UPDATE SET slot = GREATEST(last_signed.slot, EXCLUDED.slot)"
             }
+        };
+        let mut query = sqlx::query(q).bind(quorum);
+        if let Some(r) = ranks {
+            query = query.bind(r);
         }
+        query.execute(&mut **t).await?;
         Ok(())
     }
 
-    async fn rows(&self, cps: Vec<sqlx::postgres::PgRow>) -> Result<Vec<CheckpointRow>> {
+    /// Sets the checkpoint of `quorum`'s signer count from its signers, and
+    /// marks it dirty.
+    async fn recount(t: &mut Transaction<'_, Postgres>, quorum: &str) -> Result<()> {
+        sqlx::query(
+            "UPDATE checkpoints SET dirty = TRUE,
+             signer_count = (SELECT count(*) FROM quorum_signers WHERE quorum = $1)
+             WHERE quorum = $1",
+        )
+        .bind(quorum)
+        .execute(&mut **t)
+        .await?;
+        Ok(())
+    }
+
+    async fn add_signers(
+        t: &mut Transaction<'_, Postgres>,
+        quorum: &str,
+        ranks: &[i32],
+    ) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO quorum_signers (quorum, rank) SELECT $1, unnest($2::int[])
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(quorum)
+        .bind(ranks)
+        .execute(&mut **t)
+        .await?;
+        Ok(())
+    }
+
+    /// Rows from `cps` (selected with [`CHECKPOINT_COLUMNS`]), with signer
+    /// lists when `with_signers`.
+    async fn rows(&self, cps: Vec<PgRow>, with_signers: bool) -> Result<Vec<CheckpointRow>> {
         let quorums: Vec<String> = cps.iter().map(|r| r.get::<String, _>("quorum")).collect();
         let mut signers: HashMap<String, Vec<u16>> = HashMap::new();
-        for r in sqlx::query(
-            "SELECT quorum, rank FROM quorum_signers WHERE quorum = ANY($1) ORDER BY quorum, rank",
-        )
-        .bind(&quorums)
-        .fetch_all(&self.pool)
-        .await?
-        {
-            signers
-                .entry(r.get("quorum"))
-                .or_default()
-                .push(r.get::<i32, _>("rank") as u16);
+        if with_signers {
+            for r in sqlx::query(
+                "SELECT quorum, rank FROM quorum_signers WHERE quorum = ANY($1) ORDER BY quorum, rank",
+            )
+            .bind(&quorums)
+            .fetch_all(&self.pool)
+            .await?
+            {
+                signers
+                    .entry(r.get("quorum"))
+                    .or_default()
+                    .push(r.get::<i32, _>("rank") as u16);
+            }
         }
         let mut updates: HashMap<String, Vec<(String, u64)>> = HashMap::new();
         for r in sqlx::query(
@@ -145,16 +181,53 @@ impl PgStore {
                         .map(|(_, s)| *s)
                         .fold(u(r.get("signed_stake")), u64::max),
                     total_stake: u(r.get("total_stake")),
+                    signer_count: r.get::<i32, _>("signer_count") as u32,
                     signers: signers.remove(&q).unwrap_or_default(),
                     txs,
+                    derived: Derived {
+                        locked_stake: r.get::<Option<i64>, _>("locked_stake").map(u),
+                        unknown_stake: r.get::<Option<i64>, _>("unknown_stake").map(u),
+                        pq_final: r.get("pq_final"),
+                    },
                 })
             })
             .collect()
     }
-}
 
-const CHECKPOINT_COLUMNS: &str =
-    "slot, quorum, message, epoch, signed_stake, total_stake, finalized_tx";
+    async fn history(&self, keys: Option<&[Pubkey]>, until: u64) -> Result<KeyHistory> {
+        let rows = match keys {
+            None => {
+                sqlx::query(
+                    "SELECT key, slot, change FROM key_events WHERE slot <= $1
+                     ORDER BY key, slot, tx_index, ix_index, id",
+                )
+                .bind(i(until))
+                .fetch_all(&self.pool)
+                .await?
+            }
+            Some(keys) => {
+                let keys: Vec<String> = keys.iter().map(|k| k.to_string()).collect();
+                sqlx::query(
+                    "SELECT key, slot, change FROM key_events WHERE slot <= $1 AND key = ANY($2)
+                     ORDER BY key, slot, tx_index, ix_index, id",
+                )
+                .bind(i(until))
+                .bind(&keys)
+                .fetch_all(&self.pool)
+                .await?
+            }
+        };
+        let mut h = KeyHistory::default();
+        for r in rows {
+            let Json(change): Json<KeyChange> = r.get("change");
+            h.events
+                .entry(pubkey(r.get::<&str, _>("key"))?)
+                .or_default()
+                .push((u(r.get("slot")), change));
+        }
+        Ok(h)
+    }
+}
 
 #[async_trait]
 impl Store for PgStore {
@@ -195,14 +268,8 @@ impl Store for PgStore {
                         continue;
                     }
                     let ranks: Vec<i32> = f.ranks().map(i32::from).collect();
-                    sqlx::query(
-                        "INSERT INTO quorum_signers (quorum, rank) SELECT $1, unnest($2::int[])
-                         ON CONFLICT DO NOTHING",
-                    )
-                    .bind(&q)
-                    .bind(&ranks)
-                    .execute(&mut *t)
-                    .await?;
+                    Self::add_signers(&mut t, &q, &ranks).await?;
+                    Self::recount(&mut t, &q).await?;
                     Self::credit(&mut t, &q, None).await?;
                 }
                 Record::Signed {
@@ -222,27 +289,28 @@ impl Store for PgStore {
                     .bind(i(*signed_stake))
                     .execute(&mut *t)
                     .await?;
-                    sqlx::query(
-                        "INSERT INTO quorum_signers (quorum, rank) SELECT $1, unnest($2::int[])
-                         ON CONFLICT DO NOTHING",
-                    )
-                    .bind(&q)
-                    .bind(&ranks)
-                    .execute(&mut *t)
-                    .await?;
+                    Self::add_signers(&mut t, &q, &ranks).await?;
+                    Self::recount(&mut t, &q).await?;
                     Self::credit(&mut t, &q, Some(&ranks)).await?;
                 }
                 Record::Key(k) => {
                     sqlx::query(
-                        "INSERT INTO key_events (key, vote, slot, tx, change) VALUES ($1, $2, $3, $4, $5)",
+                        "INSERT INTO key_events (key, vote, slot, tx_index, ix_index, tx, change)
+                         VALUES ($1, $2, $3, $4, $5, $6, $7)",
                     )
                     .bind(k.key.to_string())
                     .bind(k.vote.map(|v| v.to_string()))
                     .bind(i(k.slot))
+                    .bind(i64::from(k.tx_index))
+                    .bind(i64::from(k.ix_index))
                     .bind(&sig)
                     .bind(Json(k.change))
                     .execute(&mut *t)
                     .await?;
+                    sqlx::query(DIRTY_FROM_SLOT)
+                        .bind(i(k.slot))
+                        .execute(&mut *t)
+                        .await?;
                 }
             }
         }
@@ -307,6 +375,10 @@ impl Store for PgStore {
         .bind(i(epoch))
         .execute(&mut *t)
         .await?;
+        sqlx::query("UPDATE checkpoints SET dirty = TRUE WHERE epoch = $1")
+            .bind(i(epoch))
+            .execute(&mut *t)
+            .await?;
         t.commit().await?;
         Ok(())
     }
@@ -327,34 +399,37 @@ impl Store for PgStore {
     }
 
     async fn stake_set_epochs(&self) -> Result<Vec<u64>> {
-        let rows = sqlx::query("SELECT DISTINCT epoch FROM stake_sets ORDER BY epoch")
+        let rows = sqlx::query("SELECT epoch FROM stake_sets WHERE rank = 0 ORDER BY epoch")
             .fetch_all(&self.pool)
             .await?;
         Ok(rows.iter().map(|r| u(r.get("epoch"))).collect())
     }
 
     async fn key_history(&self) -> Result<KeyHistory> {
-        let rows = sqlx::query("SELECT key, slot, change FROM key_events ORDER BY key, slot, id")
-            .fetch_all(&self.pool)
-            .await?;
-        let mut h = KeyHistory::default();
-        for r in rows {
-            let Json(change): Json<KeyChange> = r.get("change");
-            h.events
-                .entry(pubkey(r.get::<&str, _>("key"))?)
-                .or_default()
-                .push((u(r.get("slot")), change));
-        }
-        Ok(h)
+        self.history(None, u64::MAX >> 1).await
+    }
+
+    async fn key_history_for(&self, keys: &[Pubkey], until: u64) -> Result<KeyHistory> {
+        self.history(Some(keys), until.min(u64::MAX >> 1)).await
     }
 
     async fn add_baseline(&self, key: &Pubkey, slot: u64, state: KeyState) -> Result<()> {
-        sqlx::query("INSERT INTO key_events (key, slot, change) VALUES ($1, $2, $3)")
-            .bind(key.to_string())
+        let mut t = self.pool.begin().await?;
+        sqlx::query(
+            "INSERT INTO key_events (key, slot, tx_index, ix_index, change) VALUES ($1, $2, $3, $4, $5)",
+        )
+        .bind(key.to_string())
+        .bind(i(slot))
+        .bind(i64::from(BASELINE_ORDER.0))
+        .bind(i64::from(BASELINE_ORDER.1))
+        .bind(Json(KeyChange::Baseline(state)))
+        .execute(&mut *t)
+        .await?;
+        sqlx::query(DIRTY_FROM_SLOT)
             .bind(i(slot))
-            .bind(Json(KeyChange::Baseline(state)))
-            .execute(&self.pool)
+            .execute(&mut *t)
             .await?;
+        t.commit().await?;
         Ok(())
     }
 
@@ -371,21 +446,78 @@ impl Store for PgStore {
         let cps = sqlx::query(&format!(
             "SELECT {CHECKPOINT_COLUMNS} FROM checkpoints WHERE slot < $1 ORDER BY slot DESC LIMIT $2"
         ))
-        .bind(before.map(i).unwrap_or(i64::MAX))
+        .bind(before.map(|b| i(b.min(u64::MAX >> 1))).unwrap_or(i64::MAX))
         .bind(i64::from(limit))
         .fetch_all(&self.pool)
         .await?;
-        self.rows(cps).await
+        self.rows(cps, false).await
     }
 
     async fn checkpoint(&self, slot: u64) -> Result<Option<CheckpointRow>> {
+        let Ok(slot) = i64::try_from(slot) else {
+            return Ok(None);
+        };
         let cps = sqlx::query(&format!(
             "SELECT {CHECKPOINT_COLUMNS} FROM checkpoints WHERE slot = $1"
         ))
-        .bind(i(slot))
+        .bind(slot)
         .fetch_all(&self.pool)
         .await?;
-        Ok(self.rows(cps).await?.pop())
+        Ok(self.rows(cps, true).await?.pop())
+    }
+
+    async fn dirty_checkpoints(&self, limit: u32) -> Result<Vec<CheckpointRow>> {
+        let cps = sqlx::query(&format!(
+            "SELECT {CHECKPOINT_COLUMNS} FROM checkpoints WHERE dirty ORDER BY slot LIMIT $1"
+        ))
+        .bind(i64::from(limit))
+        .fetch_all(&self.pool)
+        .await?;
+        self.rows(cps, true).await
+    }
+
+    async fn set_derived(&self, slot: u64, d: Derived) -> Result<()> {
+        sqlx::query(
+            "UPDATE checkpoints SET locked_stake = $2, unknown_stake = $3, pq_final = $4, dirty = FALSE
+             WHERE slot = $1",
+        )
+        .bind(i(slot))
+        .bind(d.locked_stake.map(i))
+        .bind(d.unknown_stake.map(i))
+        .bind(d.pq_final)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn latest_pq_final(&self) -> Result<Option<u64>> {
+        let r = sqlx::query("SELECT max(slot) AS slot FROM checkpoints WHERE pq_final")
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(r.get::<Option<i64>, _>("slot").map(u))
+    }
+
+    async fn recent_for_vote(&self, vote: &Pubkey, limit: u32) -> Result<Vec<(u64, Option<bool>)>> {
+        let rows = sqlx::query(
+            "SELECT c.slot,
+                    EXISTS (SELECT 1 FROM stake_sets s WHERE s.epoch = c.epoch AND s.rank = 0) AS has_set,
+                    EXISTS (SELECT 1 FROM stake_sets r
+                            JOIN quorum_signers qs ON qs.quorum = c.quorum AND qs.rank = r.rank
+                            WHERE r.epoch = c.epoch AND r.vote = $1) AS signed
+             FROM (SELECT slot, quorum, epoch FROM checkpoints ORDER BY slot DESC LIMIT $2) c
+             ORDER BY c.slot DESC",
+        )
+        .bind(vote.to_string())
+        .bind(i64::from(limit))
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .iter()
+            .map(|r| {
+                let has: bool = r.get("has_set");
+                (u(r.get("slot")), has.then(|| r.get("signed")))
+            })
+            .collect())
     }
 }
 

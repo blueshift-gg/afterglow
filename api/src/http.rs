@@ -2,7 +2,10 @@
 //! signatures base58; hashes hex. Errors are `{"code", "message"}`.
 //!
 //! What each route serves, and where it comes from, is written up in
-//! [`crate::openapi`] (served at `/docs`).
+//! [`crate::openapi`] (served at `/docs`). Requests read what the indexer
+//! stored (derived values included) and do bounded work: at most
+//! [`MAX_LIMIT`] checkpoints, and for one checkpoint only its signers'
+//! key history.
 
 use std::collections::HashMap;
 use std::str::FromStr;
@@ -10,6 +13,7 @@ use std::sync::atomic::Ordering::Relaxed;
 use std::sync::Arc;
 
 use afterglow_core::api::CheckpointState;
+use axum::extract::rejection::{PathRejection, QueryRejection};
 use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -21,7 +25,8 @@ use tower_http::cors::{AllowOrigin, CorsLayer};
 use utoipa::ToSchema;
 
 use crate::indexer::{Health, SharedKeys};
-use crate::keys::KeyHistory;
+use crate::keys::falcon_key_address;
+use crate::locked::{derive, Derived};
 use crate::store::{CheckpointRow, StakeSetRow, Store};
 use crate::stream::Hub;
 
@@ -29,34 +34,15 @@ use crate::stream::Hub;
 /// ago than this.
 pub const MAX_INDEX_LAG_SECS: u64 = 300;
 pub const DEFAULT_LIMIT: u32 = 50;
-pub const MAX_LIMIT: u32 = 500;
+pub const MAX_LIMIT: u32 = 100;
 /// Checkpoints a validator's detail lists.
 pub const RECENT: u32 = 50;
-/// When looking for the latest PQ-final checkpoint, checkpoints this many
-/// slots behind the newest already scanned are scanned again: `Signed`
-/// events can add locked stake to a checkpoint for as long as the
-/// coordinator holds its candidate.
-pub const PQ_RESCAN_SLOTS: u64 = 2 * afterglow_core::CANDIDATE_LIFETIME;
-
-/// Whether `part` is at least 60% of `total`: the program's threshold
-/// (`afterglow::THRESHOLD_BPS`), `part * 10000 >= total * 6000`.
-pub fn meets_threshold(part: u64, total: u64) -> bool {
-    part as u128 * 10_000 >= total as u128 * afterglow::THRESHOLD_BPS as u128
-}
-
-#[derive(Default)]
-struct PqScan {
-    /// Newest checkpoint slot scanned.
-    scanned_through: Option<u64>,
-    latest: Option<u64>,
-}
 
 pub struct App {
     pub store: Arc<dyn Store>,
     pub keys: SharedKeys,
     pub health: Arc<Health>,
     pub hub: Arc<Hub>,
-    pq: tokio::sync::Mutex<PqScan>,
 }
 
 impl App {
@@ -71,7 +57,6 @@ impl App {
             keys,
             health,
             hub,
-            pq: Default::default(),
         }
     }
 }
@@ -150,8 +135,8 @@ pub struct ValidatorDetail {
 #[schema(examples(json!({
     "slot": 1088, "bank_hash": "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90",
     "quorum": "Gk3rZ7q1ZQmK6bKXqZ5n2C9yq3wV8f1m4t7u5B6dJx2H", "epoch": 2, "state": "finalized",
-    "signed_stake": 6200000, "locked_stake": 4100000, "total_stake": 10000000, "pq_final": false,
-    "signers": 41,
+    "signed_stake": 6200000, "locked_stake": 4100000, "unknown_stake": 0, "total_stake": 10000000,
+    "pq_final": false, "signers": 41,
     "txs": ["5VERv8NMvzbJMEkV8xnrLkEaWRtSz9CosKDYjCJjBRnbJLgp8uirBgmQpjKhoR4tjF3ZpRzrFmBV6UjKdiSZkQUW"]
 })))]
 pub struct Checkpoint {
@@ -163,11 +148,18 @@ pub struct Checkpoint {
     /// Always `finalized`: the API lists what the program finalized.
     pub state: CheckpointState,
     pub signed_stake: u64,
-    /// Signed stake whose keys were locked at the checkpoint's slot; `null`
-    /// when the epoch's stake set is unknown to the API.
+    /// Signed stake whose keys were locked at the checkpoint's slot. `null`
+    /// when the epoch's stake set is unknown to the API, and while any
+    /// signer's key state at the slot is unknown (`unknown_stake > 0`).
     pub locked_stake: Option<u64>,
+    /// Signed stake whose key state at the slot is unknown: keys registered
+    /// before the indexed history, until the indexer seeds them from a key
+    /// snapshot. `null` when the stake set is unknown.
+    pub unknown_stake: Option<u64>,
     pub total_stake: u64,
-    /// `locked_stake` reached 60% of `total_stake`.
+    /// Locked stake reached 60% of `total_stake`: `true` once the known
+    /// locked stake does, `false` once it could not even with every unknown
+    /// key locked, else `null`.
     pub pq_final: Option<bool>,
     /// Number of signers.
     pub signers: u32,
@@ -200,6 +192,7 @@ pub struct CheckpointDetail {
     pub state: CheckpointState,
     pub signed_stake: u64,
     pub locked_stake: Option<u64>,
+    pub unknown_stake: Option<u64>,
     pub total_stake: u64,
     pub pq_final: Option<bool>,
     pub txs: Vec<String>,
@@ -239,77 +232,29 @@ impl From<anyhow::Error> for ApiError {
     }
 }
 
+impl ApiError {
+    fn bad_request(code: &'static str, message: impl Into<String>) -> Self {
+        ApiError(StatusCode::BAD_REQUEST, code, message.into())
+    }
+}
+
+impl From<QueryRejection> for ApiError {
+    fn from(e: QueryRejection) -> Self {
+        ApiError::bad_request("BadQuery", e.body_text())
+    }
+}
+
+impl From<PathRejection> for ApiError {
+    fn from(e: PathRejection) -> Self {
+        ApiError::bad_request("BadPath", e.body_text())
+    }
+}
+
 type ApiResult<T> = Result<Json<T>, ApiError>;
 
-// ------------------------------------------------------- locked stake math
+// --------------------------------------------------------------- handlers
 
-/// Signers of `cp` with their votes, stakes and key states at its slot,
-/// and the locked stake (both need the epoch's stake set).
-fn signers(
-    cp: &CheckpointRow,
-    set: Option<&StakeSetRow>,
-    history: &KeyHistory,
-) -> (Vec<Signer>, Option<u64>) {
-    let Some(set) = set else {
-        let ranks = cp
-            .signers
-            .iter()
-            .map(|r| Signer {
-                rank: *r,
-                vote: None,
-                stake: None,
-                locked_at_the_time: None,
-            })
-            .collect();
-        return (ranks, None);
-    };
-    let mut locked = 0u64;
-    let list = cp
-        .signers
-        .iter()
-        .map(|r| {
-            let entry = set.entries.get(*r as usize);
-            let at = entry
-                .and_then(|(v, _)| history.vote_state_at(v, cp.slot))
-                .map(|s| s.locked());
-            if let (Some((_, stake)), Some(true)) = (entry, at) {
-                locked += stake;
-            }
-            Signer {
-                rank: *r,
-                vote: entry.map(|(v, _)| v.to_string()),
-                stake: entry.map(|(_, s)| *s),
-                locked_at_the_time: at,
-            }
-        })
-        .collect();
-    (list, Some(locked))
-}
-
-/// Stake sets fetched once per request.
-struct Sets<'a> {
-    store: &'a dyn Store,
-    cache: HashMap<u64, Option<StakeSetRow>>,
-}
-
-impl<'a> Sets<'a> {
-    fn new(store: &'a dyn Store) -> Self {
-        Self {
-            store,
-            cache: HashMap::new(),
-        }
-    }
-
-    async fn get(&mut self, epoch: u64) -> anyhow::Result<Option<&StakeSetRow>> {
-        if !self.cache.contains_key(&epoch) {
-            let s = self.store.stake_set(epoch).await?;
-            self.cache.insert(epoch, s);
-        }
-        Ok(self.cache[&epoch].as_ref())
-    }
-}
-
-fn checkpoint_view(cp: &CheckpointRow, locked: Option<u64>) -> Checkpoint {
+fn checkpoint_view(cp: &CheckpointRow, d: Derived) -> Checkpoint {
     Checkpoint {
         slot: cp.slot,
         bank_hash: hex::encode(cp.bank_hash()),
@@ -317,57 +262,19 @@ fn checkpoint_view(cp: &CheckpointRow, locked: Option<u64>) -> Checkpoint {
         epoch: cp.epoch,
         state: CheckpointState::Finalized,
         signed_stake: cp.signed_stake,
-        locked_stake: locked,
+        locked_stake: d.locked_stake,
+        unknown_stake: d.unknown_stake,
         total_stake: cp.total_stake,
-        pq_final: locked.map(|l| meets_threshold(l, cp.total_stake)),
-        signers: cp.signers.len() as u32,
+        pq_final: d.pq_final,
+        signers: cp.signer_count,
         txs: cp.txs.iter().map(|t| t.to_string()).collect(),
     }
 }
-
-// --------------------------------------------------------------- handlers
 
 async fn current_set(store: &dyn Store) -> anyhow::Result<Option<StakeSetRow>> {
     match store.stake_set_epochs().await?.last() {
         Some(e) => store.stake_set(*e).await,
         None => Ok(None),
-    }
-}
-
-impl App {
-    /// The newest finalized checkpoint whose locked stake meets 60%,
-    /// scanning only checkpoints newer than the last scan (less
-    /// [`PQ_RESCAN_SLOTS`]).
-    async fn latest_pq_final(&self) -> anyhow::Result<Option<u64>> {
-        let mut scan = self.pq.lock().await;
-        let floor = scan
-            .scanned_through
-            .map(|s| s.saturating_sub(PQ_RESCAN_SLOTS));
-        let history = self.store.key_history().await?;
-        let mut sets = Sets::new(&*self.store);
-        let mut before = None;
-        let mut newest = None;
-        'scan: loop {
-            let page = self.store.checkpoints(before, 200).await?;
-            let Some(last) = page.last() else { break };
-            before = Some(last.slot);
-            for cp in &page {
-                newest = newest.max(Some(cp.slot));
-                if floor.is_some_and(|f| cp.slot <= f) || scan.latest.is_some_and(|l| cp.slot <= l)
-                {
-                    break 'scan;
-                }
-                let set = sets.get(cp.epoch).await?;
-                if let (_, Some(locked)) = signers(cp, set, &history) {
-                    if meets_threshold(locked, cp.total_stake) {
-                        scan.latest = scan.latest.max(Some(cp.slot));
-                        break 'scan;
-                    }
-                }
-            }
-        }
-        scan.scanned_through = scan.scanned_through.max(newest);
-        Ok(scan.latest)
     }
 }
 
@@ -393,7 +300,7 @@ async fn summary(State(app): State<Arc<App>>) -> ApiResult<Summary> {
         epoch: set.as_ref().map(|s| s.epoch),
         latest_finalized_slot: latest.first().map(|c| c.slot),
         latest_final_offchain_slot: app.hub.latest_final_offchain(),
-        latest_pq_final_slot: app.latest_pq_final().await?,
+        latest_pq_final_slot: app.store.latest_pq_final().await?,
     }))
 }
 
@@ -427,21 +334,13 @@ async fn validators(State(app): State<Arc<App>>) -> ApiResult<Vec<Validator>> {
     Ok(Json(validator_rows(&app).await?))
 }
 
-fn parse_vote(s: &str) -> Result<Pubkey, ApiError> {
-    Pubkey::from_str(s).map_err(|_| {
-        ApiError(
-            StatusCode::BAD_REQUEST,
-            "BadVote",
-            "expected a base58 vote account".into(),
-        )
-    })
-}
-
 async fn validator(
     State(app): State<Arc<App>>,
-    Path(vote): Path<String>,
+    vote: Result<Path<String>, PathRejection>,
 ) -> ApiResult<ValidatorDetail> {
-    let v = parse_vote(&vote)?;
+    let Path(vote) = vote?;
+    let v = Pubkey::from_str(&vote)
+        .map_err(|_| ApiError::bad_request("BadVote", "expected a base58 vote account"))?;
     let key = v.to_string();
     let Some(row) = validator_rows(&app)
         .await?
@@ -454,18 +353,13 @@ async fn validator(
             "no Falcon key for this vote account".into(),
         ));
     };
-    let mut sets = Sets::new(&*app.store);
-    let mut recent = Vec::new();
-    for cp in app.store.checkpoints(None, RECENT).await? {
-        let signed = sets.get(cp.epoch).await?.map(|set| {
-            set.rank_of(&v)
-                .is_some_and(|r| cp.signers.binary_search(&r).is_ok())
-        });
-        recent.push(RecentCheckpoint {
-            slot: cp.slot,
-            signed,
-        });
-    }
+    let recent = app
+        .store
+        .recent_for_vote(&v, RECENT)
+        .await?
+        .into_iter()
+        .map(|(slot, signed)| RecentCheckpoint { slot, signed })
+        .collect();
     Ok(Json(ValidatorDetail {
         validator: row,
         recent,
@@ -480,24 +374,23 @@ struct Page {
 
 async fn checkpoints(
     State(app): State<Arc<App>>,
-    Query(p): Query<Page>,
+    page: Result<Query<Page>, QueryRejection>,
 ) -> ApiResult<Vec<Checkpoint>> {
+    let Query(p) = page?;
     let limit = p.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
     let rows = app.store.checkpoints(p.before, limit).await?;
-    let history = app.store.key_history().await?;
-    let mut sets = Sets::new(&*app.store);
-    let mut out = Vec::with_capacity(rows.len());
-    for cp in &rows {
-        let (_, locked) = signers(cp, sets.get(cp.epoch).await?, &history);
-        out.push(checkpoint_view(cp, locked));
-    }
-    Ok(Json(out))
+    Ok(Json(
+        rows.iter()
+            .map(|cp| checkpoint_view(cp, cp.derived))
+            .collect(),
+    ))
 }
 
 async fn checkpoint(
     State(app): State<Arc<App>>,
-    Path(slot): Path<u64>,
+    slot: Result<Path<u64>, PathRejection>,
 ) -> ApiResult<CheckpointDetail> {
+    let Path(slot) = slot?;
     let Some(cp) = app.store.checkpoint(slot).await? else {
         return Err(ApiError(
             StatusCode::NOT_FOUND,
@@ -505,10 +398,16 @@ async fn checkpoint(
             "no finalized checkpoint at this slot".into(),
         ));
     };
-    let history = app.store.key_history().await?;
     let set = app.store.stake_set(cp.epoch).await?;
-    let (list, locked) = signers(&cp, set.as_ref(), &history);
-    let v = checkpoint_view(&cp, locked);
+    // Only this checkpoint's signers' key history.
+    let pdas: Vec<Pubkey> = set
+        .iter()
+        .flat_map(|s| cp.signers.iter().filter_map(|r| s.entries.get(*r as usize)))
+        .map(|(v, _)| falcon_key_address(v))
+        .collect();
+    let history = app.store.key_history_for(&pdas, cp.slot).await?;
+    let (list, d) = derive(cp.slot, &cp.signers, cp.total_stake, set.as_ref(), &history);
+    let v = checkpoint_view(&cp, d);
     Ok(Json(CheckpointDetail {
         slot: v.slot,
         bank_hash: v.bank_hash,
@@ -517,10 +416,19 @@ async fn checkpoint(
         state: v.state,
         signed_stake: v.signed_stake,
         locked_stake: v.locked_stake,
+        unknown_stake: v.unknown_stake,
         total_stake: v.total_stake,
         pq_final: v.pq_final,
         txs: v.txs,
-        signers: list,
+        signers: list
+            .into_iter()
+            .map(|s| Signer {
+                rank: s.rank,
+                vote: s.vote.map(|v| v.to_string()),
+                stake: s.stake,
+                locked_at_the_time: s.locked,
+            })
+            .collect(),
     }))
 }
 
@@ -728,6 +636,7 @@ mod tests {
         for (n, slot, records) in events {
             store.apply(&dtx(n, slot, records)).await.unwrap();
         }
+        crate::indexer::derive_dirty(&*store).await.unwrap();
         let keys = KeySnapshot {
             slot: 300,
             keys: [
@@ -789,6 +698,7 @@ mod tests {
             .apply(&dtx(7, 260, vec![finalized(256, 2, pk(63), &[1], 90)]))
             .await
             .unwrap();
+        crate::indexer::derive_dirty(&*app.store).await.unwrap();
         let (_, j) = get_json(&r, "/v1/summary").await;
         assert_eq!(
             (
@@ -897,6 +807,111 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unknown_signer_state_is_not_counted_as_unlocked() {
+        let (app, r) = fixture().await;
+        // c's key predates the indexed history: no events, no baseline yet.
+        // 140: a (65, locked) and c (10, unknown). 320: b (25, unlocked) and c.
+        app.store
+            .apply(&dtx(8, 145, vec![finalized(140, 2, pk(64), &[0, 2], 75)]))
+            .await
+            .unwrap();
+        app.store
+            .apply(&dtx(9, 330, vec![finalized(320, 2, pk(65), &[1, 2], 35)]))
+            .await
+            .unwrap();
+        crate::indexer::derive_dirty(&*app.store).await.unwrap();
+        let (_, j) = get_json(&r, "/v1/checkpoints/140").await;
+        assert_eq!(j["locked_stake"], Value::Null, "{j}");
+        assert_eq!(j["unknown_stake"], 10);
+        // a alone already holds 65%: PQ-final whatever c's key was.
+        assert_eq!(j["pq_final"], true);
+        assert_eq!(j["signers"][1]["locked_at_the_time"], Value::Null);
+        let (_, l) = get_json(&r, "/v1/checkpoints?limit=1").await;
+        assert_eq!(
+            (
+                l[0]["slot"].clone(),
+                l[0]["locked_stake"].clone(),
+                l[0]["unknown_stake"].clone(),
+                l[0]["pq_final"].clone()
+            ),
+            (320.into(), Value::Null, 10.into(), false.into())
+        );
+        // Undecided: 50 locked of 100 plus 20 unknown.
+        let (d, e) = (pk(4), pk(5));
+        app.store
+            .put_stake_set(3, &[(d, 50), (e, 20), (pk(6), 30)])
+            .await
+            .unwrap();
+        app.store
+            .apply(&dtx(
+                10,
+                400,
+                vec![
+                    key(d, 400, KeyChange::Registered),
+                    key(d, 400, KeyChange::RecoverySet { enabled: false }),
+                ],
+            ))
+            .await
+            .unwrap();
+        app.store
+            .apply(&dtx(11, 420, vec![finalized(416, 3, pk(66), &[0, 1], 70)]))
+            .await
+            .unwrap();
+        crate::indexer::derive_dirty(&*app.store).await.unwrap();
+        let (_, j) = get_json(&r, "/v1/checkpoints/416").await;
+        assert_eq!(
+            (
+                j["locked_stake"].clone(),
+                j["unknown_stake"].clone(),
+                j["pq_final"].clone()
+            ),
+            (Value::Null, 20.into(), Value::Null)
+        );
+        // A baseline for c arrives (locked): stored values are re-derived.
+        app.store
+            .add_baseline(
+                &crate::keys::falcon_key_address(&pk(3)),
+                0,
+                KeyState {
+                    registered_slot: 1,
+                    bls_recovery: false,
+                    pending_epoch: None,
+                    counter: 2,
+                },
+            )
+            .await
+            .unwrap();
+        crate::indexer::derive_dirty(&*app.store).await.unwrap();
+        let (_, l) = get_json(&r, "/v1/checkpoints?before=141&limit=1").await;
+        assert_eq!(
+            (l[0]["locked_stake"].clone(), l[0]["unknown_stake"].clone()),
+            (75.into(), 0.into())
+        );
+        let (_, sm) = get_json(&r, "/v1/summary").await;
+        assert_eq!(sm["latest_pq_final_slot"], 140);
+    }
+
+    #[tokio::test]
+    async fn bad_query_and_path_values_are_json_400() {
+        let (_app, r) = fixture().await;
+        for uri in [
+            "/v1/checkpoints?limit=abc",
+            "/v1/checkpoints?before=-1",
+            "/v1/checkpoints/not-a-slot",
+            "/v1/checkpoints/99999999999999999999999",
+            "/v1/validators/not-base58!",
+        ] {
+            let (s, j) = get_json(&r, uri).await;
+            assert_eq!(s, StatusCode::BAD_REQUEST, "{uri}");
+            assert!(
+                j["code"].is_string() && j["message"].is_string(),
+                "{uri}: {j}"
+            );
+        }
+        assert_eq!(MAX_LIMIT, 100);
+    }
+
+    #[tokio::test]
     async fn checkpoint_without_stake_set_lists_ranks() {
         let (app, r) = fixture().await;
         app.store
@@ -997,6 +1012,16 @@ mod tests {
             .map(|(m, p)| (m.to_string(), p.to_string()))
             .collect();
         assert_eq!(documented, routes);
+        for (path, code) in [
+            ("/v1/checkpoints", "400"),
+            ("/v1/checkpoints/{slot}", "400"),
+            ("/v1/validators/{vote}", "400"),
+        ] {
+            assert!(
+                doc["paths"][path]["get"]["responses"][code].is_object(),
+                "{path} documents {code}"
+            );
+        }
         let info = doc["info"]["description"].as_str().unwrap();
         assert!(info.contains("60%") && info.contains("locked"));
         // The schemas have the wire JSON's property names.

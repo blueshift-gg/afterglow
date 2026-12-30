@@ -1,23 +1,28 @@
 //! Follows the program's transactions into the [`Store`], and keeps the
 //! stake sets and the current Falcon key accounts.
 //!
-//! - **Gap fill** (every [`GAP_FILL_EVERY`], and whenever the subscription
-//!   fails or is silent for [`SILENCE`]): `getSignaturesForAddress` back to
-//!   the store's cursor (or to `INDEX_FROM_SLOT` on an empty store), then
-//!   `getTransaction` for each, oldest first, moving the cursor after each.
-//!   This alone is complete; the subscription only makes it faster.
-//! - **Live**: `logsSubscribe` at `finalized`; each signature is fetched and
-//!   applied at once. It does not move the cursor (it can run ahead of a gap),
-//!   and applying is idempotent, so the gap fill and the subscription can
-//!   deliver the same transaction in either order.
-//! - **Snapshots** (every [`SNAPSHOT_EVERY`]): the epoch-stakes `current` and
-//!   `previous` accounts, storing each epoch's set once; and every
-//!   `FalconKey` account by `getProgramAccounts`, for `/v1/validators` and to
-//!   seed the history of keys registered before the indexed range.
+//! Everything is written by one path, [`Indexer::sync`], so the store
+//! always holds a prefix of the chain's history, applied in order:
+//!
+//! - **Gap fill**: `getSignaturesForAddress` back to the store's cursor (or
+//!   to `INDEX_FROM_SLOT` on an empty store), then `getTransaction` for
+//!   each, oldest first, moving the cursor after each.
+//! - **Seeding**: baselines for keys registered before the indexed range,
+//!   from the last `FalconKey` snapshot, once a gap fill has passed its slot.
+//! - **Deriving**: each dirty checkpoint's locked stake and PQ-finality
+//!   (see [`crate::locked`]), stored so requests read them.
+//!
+//! A sync runs every [`GAP_FILL_EVERY`], when the `logsSubscribe`
+//! websocket announces a program transaction (it only wakes the gap fill,
+//! it never applies anything itself), when the websocket fails or is
+//! silent for [`SILENCE`], and after each snapshot. **Snapshots** (every
+//! [`SNAPSHOT_EVERY`]): the epoch-stakes `current` and `previous` accounts,
+//! storing each epoch's set once, and every `FalconKey` account by
+//! `getProgramAccounts`, for `/v1/validators` and seeding.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, Result};
@@ -25,13 +30,13 @@ use futures_util::StreamExt;
 use sha2::{Digest, Sha256};
 use solana_epoch_schedule::EpochSchedule;
 use solana_pubkey::Pubkey;
-use solana_signature::Signature;
 use tokio::sync::mpsc;
 use tokio::time::{interval, sleep_until, Instant, MissedTickBehavior};
 
-use crate::chain::{Chain, SigInfo};
+use crate::chain::{Chain, Note, SigInfo};
 use crate::decode::decode;
 use crate::keys::{falcon_key_address, KeyState};
+use crate::locked::derive;
 use crate::store::Store;
 
 pub const GAP_FILL_EVERY: Duration = Duration::from_secs(30);
@@ -39,6 +44,8 @@ pub const GAP_FILL_EVERY: Duration = Duration::from_secs(30);
 /// (websockets can drop without a close frame).
 pub const SILENCE: Duration = Duration::from_secs(60);
 pub const SNAPSHOT_EVERY: Duration = Duration::from_secs(60);
+/// Checkpoints re-derived per store read.
+pub const DERIVE_BATCH: u32 = 200;
 /// `getTransaction` calls in flight during a gap fill.
 pub const FETCH_CONCURRENCY: usize = 8;
 
@@ -122,6 +129,9 @@ pub struct Indexer<C> {
     pub health: Arc<Health>,
     pub keys: SharedKeys,
     schedule: EpochSchedule,
+    /// The last key snapshot, until a gap fill passes its slot and its
+    /// baselines are seeded.
+    unseeded: Mutex<Option<KeySnapshot>>,
 }
 
 impl<C: Chain> Indexer<C> {
@@ -143,11 +153,22 @@ impl<C: Chain> Indexer<C> {
             health,
             keys,
             schedule,
+            unseeded: Mutex::new(None),
         })
     }
 
+    /// Gap fill, then seeding, then deriving: the only writer of the index.
+    pub async fn sync(&self) -> Result<usize> {
+        let applied = self.gap_fill().await?;
+        self.seed().await?;
+        self.derive().await?;
+        Ok(applied)
+    }
+
     /// Applies every program transaction newer than the cursor, oldest
-    /// first. Returns how many it applied.
+    /// first. Returns how many it applied. A transaction that cannot be
+    /// read (missing on the node, or without its status) fails the gap fill
+    /// before the cursor passes it: the next one retries.
     pub async fn gap_fill(&self) -> Result<usize> {
         let tip = self.chain.slot().await?;
         let cursor = self.store.cursor().await?;
@@ -183,8 +204,8 @@ impl<C: Chain> Indexer<C> {
         let mut applied = 0;
         while let Some(r) = fetched.next().await {
             let (s, tx) = r?;
-            // Malformed (no signature, not JSON): nothing we can read.
-            if let Some(d) = tx.as_ref().and_then(|t| decode(t, &self.schedule)) {
+            if let Some(tx) = &tx {
+                let d = decode(tx, &self.schedule)?;
                 applied += self.store.apply(&d).await? as usize;
             }
             self.store.set_cursor(s.slot, &s.signature).await?;
@@ -193,21 +214,6 @@ impl<C: Chain> Indexer<C> {
         self.health.chain_slot.store(tip, Relaxed);
         self.health.last_indexed_unix_ms.store(now_ms(), Relaxed);
         Ok(applied)
-    }
-
-    /// Applies one transaction the subscription announced.
-    pub async fn live(&self, signature: &Signature) -> Result<()> {
-        // Not available yet on this node: the next gap fill gets it.
-        let Some(tx) = self.chain.transaction(signature).await? else {
-            return Ok(());
-        };
-        if tx.slot < self.from_slot {
-            return Ok(());
-        }
-        if let Some(d) = decode(&tx, &self.schedule) {
-            self.store.apply(&d).await?;
-        }
-        Ok(())
     }
 
     /// Stores each new epoch's stake set.
@@ -235,56 +241,114 @@ impl<C: Chain> Indexer<C> {
         Ok(())
     }
 
-    /// Reads every `FalconKey` account into [`Self::keys`] and seeds a
-    /// baseline for each key whose state the indexed history cannot tell.
-    ///
-    /// A key registered before `INDEX_FROM_SLOT` has no `register` event.
-    /// Once the gap fill has caught up past the snapshot's slot `S`, every
-    /// change between the key's last indexed event (or the start of the
-    /// history) and `S` is known to be none, so its account at `S` is its
-    /// state from that event on.
+    /// Reads every `FalconKey` account into [`Self::keys`], and keeps the
+    /// snapshot for [`Self::seed`].
     pub async fn snapshot_keys(&self) -> Result<()> {
         let (slot, accounts) = self.chain.falcon_keys().await?;
         let snap = parse_keys(slot, &accounts);
-        if self.health.chain_slot.load(Relaxed) >= slot {
-            let history = self.store.key_history().await?;
-            for (vote, acct) in &snap.keys {
-                let pda = falcon_key_address(vote);
-                match history.state_at(&pda, slot) {
-                    None => {
-                        let at = history
-                            .last_event_at_or_before(&pda, slot)
-                            .unwrap_or(self.from_slot.min(slot));
-                        self.store.add_baseline(&pda, at, acct.state).await?;
-                    }
-                    Some(s) if s != acct.state => {
-                        tracing::warn!(%vote, ?s, onchain = ?acct.state, "replayed key state differs from the account");
-                    }
-                    Some(_) => {}
-                }
-            }
-        }
+        *self.unseeded.lock().unwrap() = Some(snap.clone());
         *self.keys.write().unwrap() = Some(snap);
         Ok(())
+    }
+
+    /// Seeds a baseline for each key of the kept snapshot whose state the
+    /// indexed history cannot tell, once a gap fill has reached the
+    /// snapshot's slot `S` (until then it waits for a later gap fill).
+    ///
+    /// A key registered before `INDEX_FROM_SLOT` has no `register` event.
+    /// With every transaction up to `S` applied, no change happened between
+    /// the key's last indexed event (or the start of the history) and `S`,
+    /// so its account at `S` is its state from that event on. Returns how
+    /// many it seeded.
+    pub async fn seed(&self) -> Result<usize> {
+        let Some(snap) = self.unseeded.lock().unwrap().clone() else {
+            return Ok(0);
+        };
+        if self.health.chain_slot.load(Relaxed) < snap.slot {
+            return Ok(0);
+        }
+        let slot = snap.slot;
+        let history = self.store.key_history().await?;
+        let mut seeded = 0;
+        for (vote, acct) in &snap.keys {
+            let pda = falcon_key_address(vote);
+            match history.state_at(&pda, slot) {
+                None => {
+                    let at = history
+                        .last_event_at_or_before(&pda, slot)
+                        .unwrap_or(self.from_slot.min(slot));
+                    self.store.add_baseline(&pda, at, acct.state).await?;
+                    seeded += 1;
+                }
+                Some(s) if s != acct.state => {
+                    tracing::warn!(%vote, ?s, onchain = ?acct.state, "replayed key state differs from the account");
+                }
+                Some(_) => {}
+            }
+        }
+        // Only a newer snapshot replaces it meanwhile: keep that one.
+        let mut kept = self.unseeded.lock().unwrap();
+        if kept.as_ref().is_some_and(|k| k.slot == slot) {
+            *kept = None;
+        }
+        Ok(seeded)
+    }
+
+    /// Re-derives every dirty checkpoint: see [`derive_dirty`].
+    pub async fn derive(&self) -> Result<usize> {
+        derive_dirty(&*self.store).await
+    }
+}
+
+/// Re-derives every dirty checkpoint (see [`crate::store`]). Run after a
+/// gap fill: every key event at or before a stored checkpoint's slot is
+/// then applied, so the values hold until something marks it dirty again.
+pub async fn derive_dirty(store: &dyn Store) -> Result<usize> {
+    let mut history: Option<crate::keys::KeyHistory> = None;
+    let mut sets: HashMap<u64, Option<crate::store::StakeSetRow>> = HashMap::new();
+    let mut n = 0;
+    loop {
+        let batch = store.dirty_checkpoints(DERIVE_BATCH).await?;
+        if batch.is_empty() {
+            return Ok(n);
+        }
+        if history.is_none() {
+            history = Some(store.key_history().await?);
+        }
+        let h = history.as_ref().expect("loaded");
+        for cp in batch {
+            if let std::collections::hash_map::Entry::Vacant(e) = sets.entry(cp.epoch) {
+                e.insert(store.stake_set(cp.epoch).await?);
+            }
+            let (_, d) = derive(
+                cp.slot,
+                &cp.signers,
+                cp.total_stake,
+                sets[&cp.epoch].as_ref(),
+                h,
+            );
+            store.set_derived(cp.slot, d).await?;
+            n += 1;
+        }
     }
 }
 
 /// Runs the indexer until the process stops. Errors are logged and retried
 /// on the next tick.
 pub async fn run<C: Chain>(indexer: Indexer<C>) {
-    let mut sub: Option<mpsc::Receiver<Signature>> = None;
+    let mut sub: Option<mpsc::Receiver<Note>> = None;
     let mut gap = interval(GAP_FILL_EVERY);
     gap.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut snap = interval(SNAPSHOT_EVERY);
     snap.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut heard = Instant::now();
-    let fill = |why: &'static str| {
+    let sync = |why: &'static str| {
         let ix = &indexer;
         async move {
-            match ix.gap_fill().await {
-                Ok(n) if n > 0 => tracing::info!(applied = n, why, "gap fill"),
+            match ix.sync().await {
+                Ok(n) if n > 0 => tracing::info!(applied = n, why, "synced"),
                 Ok(_) => {}
-                Err(e) => tracing::warn!(error = %format!("{e:#}"), why, "gap fill failed"),
+                Err(e) => tracing::warn!(error = %format!("{e:#}"), why, "sync failed"),
             }
         }
     };
@@ -303,7 +367,7 @@ pub async fn run<C: Chain>(indexer: Indexer<C>) {
             }
         };
         tokio::select! {
-            _ = gap.tick() => fill("tick").await,
+            _ = gap.tick() => sync("tick").await,
             _ = snap.tick() => {
                 if let Err(e) = indexer.snapshot_stakes().await {
                     tracing::warn!(error = %format!("{e:#}"), "stake snapshot failed");
@@ -311,24 +375,29 @@ pub async fn run<C: Chain>(indexer: Indexer<C>) {
                 if let Err(e) = indexer.snapshot_keys().await {
                     tracing::warn!(error = %format!("{e:#}"), "key snapshot failed");
                 }
+                sync("snapshot").await;
             }
-            s = next => match s {
-                Some(sig) => {
+            n = next => match n {
+                Some(Note::Alive) => heard = Instant::now(),
+                Some(Note::Transaction) => {
                     heard = Instant::now();
-                    if let Err(e) = indexer.live(&sig).await {
-                        tracing::warn!(error = %format!("{e:#}"), %sig, "live apply failed");
+                    // Coalesce what arrived meanwhile into this one sync.
+                    if let Some(rx) = sub.as_mut() {
+                        while rx.try_recv().is_ok() {}
                     }
+                    sync("notification").await;
                 }
                 None => {
                     tracing::warn!("subscription closed");
                     sub = None;
-                    fill("subscription closed").await;
+                    sync("subscription closed").await;
                 }
             },
             _ = sleep_until(heard + SILENCE) => {
                 tracing::info!("subscription silent; resubscribing");
+                // Dropping the receiver ends its websocket.
                 sub = None;
-                fill("silence").await;
+                sync("silence").await;
             }
         }
     }
@@ -338,11 +407,14 @@ pub async fn run<C: Chain>(indexer: Indexer<C>) {
 mod tests {
     use super::*;
     use crate::chain::fake::FakeChain;
+    use crate::chain::Note;
     use crate::decode::Decoded;
     use crate::keys::KeyHistory;
+    use crate::locked::Derived;
     use crate::store::{CheckpointRow, MemStore, StakeSetRow};
     use crate::testutil::*;
     use async_trait::async_trait;
+    use solana_signature::Signature;
     use std::sync::Mutex;
 
     /// A [`MemStore`] that records what the indexer did to it.
@@ -389,6 +461,21 @@ mod tests {
         }
         async fn checkpoint(&self, slot: u64) -> Result<Option<CheckpointRow>> {
             self.inner.checkpoint(slot).await
+        }
+        async fn key_history_for(&self, k: &[Pubkey], until: u64) -> Result<KeyHistory> {
+            self.inner.key_history_for(k, until).await
+        }
+        async fn dirty_checkpoints(&self, l: u32) -> Result<Vec<CheckpointRow>> {
+            self.inner.dirty_checkpoints(l).await
+        }
+        async fn set_derived(&self, slot: u64, d: Derived) -> Result<()> {
+            self.inner.set_derived(slot, d).await
+        }
+        async fn latest_pq_final(&self) -> Result<Option<u64>> {
+            self.inner.latest_pq_final().await
+        }
+        async fn recent_for_vote(&self, v: &Pubkey, l: u32) -> Result<Vec<(u64, Option<bool>)>> {
+            self.inner.recent_for_vote(v, l).await
         }
     }
 
@@ -469,22 +556,40 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn live_notifications_apply_without_moving_the_cursor() {
+    async fn notifications_wake_the_gap_fill() {
         let chain = Arc::new(FakeChain::new());
         let (store, ix) = setup(chain.clone(), 0).await;
         tokio::spawn(run(ix));
         settle().await;
         chain.push(recovery_tx(1, 101, pk(1), false));
         let sub = chain.0.lock().unwrap().subs[0].clone();
-        sub.send(sig(1)).await.unwrap();
+        sub.send(Note::Transaction).await.unwrap();
         settle().await;
+        // Applied through the gap fill, in order, well before its tick.
         assert_eq!(*store.applied.lock().unwrap(), vec![sig(1)]);
-        assert_eq!(store.cursor().await.unwrap(), None);
-        // The gap fill passes it once more, idempotently.
-        tokio::time::advance(GAP_FILL_EVERY + Duration::from_millis(1)).await;
-        settle().await;
         assert_eq!(store.cursor().await.unwrap(), Some((101, sig(1))));
-        assert_eq!(store.key_history().await.unwrap().events.len(), 1);
+        // Frames that are not notifications keep the subscription alive.
+        for _ in 0..3 {
+            tokio::time::advance(SILENCE / 2).await;
+            sub.send(Note::Alive).await.unwrap();
+            settle().await;
+        }
+        assert_eq!(chain.0.lock().unwrap().subscribes, 1);
+    }
+
+    #[tokio::test]
+    async fn unreadable_transaction_is_retried_not_skipped() {
+        let chain = Arc::new(FakeChain::new());
+        let mut t = recovery_tx(1, 101, pk(1), false);
+        t.meta = None;
+        chain.push(t);
+        let (store, ix) = setup(chain.clone(), 0).await;
+        assert!(ix.gap_fill().await.is_err());
+        assert_eq!(store.cursor().await.unwrap(), None);
+        // The node serves it whole later.
+        chain.0.lock().unwrap().txs[0] = recovery_tx(1, 101, pk(1), false);
+        assert_eq!(ix.gap_fill().await.unwrap(), 1);
+        assert_eq!(store.cursor().await.unwrap(), Some((101, sig(1))));
     }
 
     fn stake_data(epoch: u64, entries: &[(Pubkey, u64)]) -> Vec<u8> {
@@ -575,7 +680,6 @@ mod tests {
             &[],
             false,
         ));
-        chain.0.lock().unwrap().slot = 200;
         let locked = |counter, registered_slot| KeyState {
             registered_slot,
             bls_recovery: false,
@@ -597,12 +701,18 @@ mod tests {
             ],
         );
         let (store, ix) = setup(chain.clone(), 100).await;
-        // Before the history has caught up, nothing is seeded.
+        // The real order: a gap fill reaches the finalized tip (180), then
+        // the snapshot is read at a newer slot (190) than that tip.
+        chain.0.lock().unwrap().slot = 180;
+        ix.sync().await.unwrap();
         ix.snapshot_keys().await.unwrap();
-        assert!(store.key_state_at(&quiet, 150).await.unwrap().is_none());
         assert_eq!(ix.keys.read().unwrap().as_ref().unwrap().keys.len(), 3);
-        ix.gap_fill().await.unwrap();
-        ix.snapshot_keys().await.unwrap();
+        // A sync whose tip is still below the snapshot seeds nothing yet...
+        assert_eq!(ix.sync().await.unwrap(), 0);
+        assert!(store.key_state_at(&quiet, 150).await.unwrap().is_none());
+        // ...the next one past it does, without a new snapshot.
+        chain.0.lock().unwrap().slot = 200;
+        ix.sync().await.unwrap();
         assert_eq!(
             store.key_state_at(&quiet, 100).await.unwrap(),
             Some(locked(2, 6))
@@ -618,6 +728,8 @@ mod tests {
         );
         // Seeded once.
         ix.snapshot_keys().await.unwrap();
+        chain.0.lock().unwrap().slot = 210;
+        ix.sync().await.unwrap();
         let h = store.key_history().await.unwrap();
         assert_eq!(h.events[&falcon_key_address(&quiet)].len(), 1);
         assert_eq!(h.events[&falcon_key_address(&old)].len(), 2);

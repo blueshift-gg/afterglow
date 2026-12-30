@@ -11,6 +11,9 @@ use solana_signature::Signature;
 #[serde(rename_all = "camelCase")]
 pub struct RpcTransaction {
     pub slot: u64,
+    /// Position in its block (newer RPC nodes send it).
+    #[serde(default)]
+    pub transaction_index: Option<u32>,
     pub transaction: RpcTransactionBody,
     pub meta: Option<RpcMeta>,
 }
@@ -116,8 +119,20 @@ pub struct KeyEvent {
     pub vote: Option<Pubkey>,
     /// The transaction's slot.
     pub slot: u64,
+    /// The transaction's position in its block ([`UNKNOWN_TX_INDEX`] if
+    /// RPC did not say), and the instruction's position in execution order
+    /// within it: together with `slot`, the order the program applied
+    /// key changes in, whatever order they are indexed in.
+    pub tx_index: u32,
+    pub ix_index: u32,
     pub change: KeyChange,
 }
+
+/// `tx_index` when RPC sends no `transactionIndex`: such events sort after
+/// the slot's known positions (and before baselines, see [`BASELINE_ORDER`]).
+pub const UNKNOWN_TX_INDEX: u32 = u32::MAX - 1;
+/// `(tx_index, ix_index)` of a baseline: after every event at its slot.
+pub const BASELINE_ORDER: (u32, u32) = (u32::MAX, u32::MAX);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -158,38 +173,51 @@ struct Ix {
 
 /// Decodes `tx` (fetched with `"json"` encoding). Failed transactions
 /// decode to no records: their logs may still mention the program, but
-/// nothing they did happened. `None` only when the transaction itself is
-/// malformed (no signature, not JSON-encoded).
+/// nothing they did happened. An error when the transaction cannot be read
+/// (no status, no signature, bad account keys): the caller retries rather
+/// than mark it applied.
 pub fn decode(
     tx: &RpcTransaction,
     schedule: &solana_epoch_schedule::EpochSchedule,
-) -> Option<Decoded> {
-    let signature: Signature = tx.transaction.signatures.first()?.parse().ok()?;
+) -> anyhow::Result<Decoded> {
+    use anyhow::Context;
+    let signature: Signature = tx
+        .transaction
+        .signatures
+        .first()
+        .context("transaction has no signature")?
+        .parse()
+        .context("bad transaction signature")?;
     let slot = tx.slot;
     let mut out = Decoded {
         signature,
         slot,
         records: Vec::new(),
     };
-    let Some(meta) = &tx.meta else {
-        // No status: we cannot tell it succeeded.
-        return Some(out);
-    };
+    // No status: we cannot tell whether it succeeded.
+    let meta = tx
+        .meta
+        .as_ref()
+        .with_context(|| format!("transaction {signature} has no meta"))?;
     if meta.err.is_some() {
-        return Some(out);
+        return Ok(out);
     }
     let msg = &tx.transaction.message;
+    let bad = || format!("transaction {signature} has a bad account key");
     // Static keys, then the loaded writable and readonly addresses.
     let mut keys: Vec<Pubkey> = msg
         .account_keys
         .iter()
-        .map(|k| k.parse().ok())
-        .collect::<Option<_>>()?;
+        .map(|k| k.parse())
+        .collect::<Result<_, _>>()
+        .with_context(bad)?;
     if let Some(loaded) = &meta.loaded_addresses {
         for k in loaded.writable.iter().chain(&loaded.readonly) {
-            keys.push(k.parse().ok()?);
+            keys.push(k.parse().with_context(bad)?);
         }
     }
+    let tx_index = tx.transaction_index.unwrap_or(UNKNOWN_TX_INDEX);
+    let mut ix_index = 0u32;
     let resolve = |i: &RpcInstruction| -> Option<Ix> {
         Some(Ix {
             program: *keys.get(i.program_id_index as usize)?,
@@ -209,20 +237,36 @@ pub fn decode(
         .collect();
     let program = Pubkey::new_from_array(afterglow::ID);
     // Execution order: each top-level instruction, then its inner ones.
+    let at = |ix_index: u32| Position {
+        slot,
+        tx_index,
+        ix_index,
+    };
     for (i, top) in msg.instructions.iter().enumerate() {
         if let Some(ix) = resolve(top) {
             if ix.program == program {
-                out.records.extend(key_event(&ix, slot, schedule));
+                out.records.extend(key_event(&ix, at(ix_index), schedule));
             }
         }
+        ix_index += 1;
         for (_, ixs) in inner.iter().filter(|(g, _)| *g as usize == i) {
-            for ix in ixs.iter().filter(|ix| ix.program == program) {
-                out.records
-                    .extend(event(ix).or_else(|| key_event(ix, slot, schedule)));
+            for ix in ixs {
+                if ix.program == program {
+                    out.records
+                        .extend(event(ix).or_else(|| key_event(ix, at(ix_index), schedule)));
+                }
+                ix_index += 1;
             }
         }
     }
-    Some(out)
+    Ok(out)
+}
+
+#[derive(Clone, Copy)]
+struct Position {
+    slot: u64,
+    tx_index: u32,
+    ix_index: u32,
 }
 
 /// An `EMIT` self-CPI: only the program can sign for the event authority, so
@@ -259,9 +303,10 @@ fn event(ix: &Ix) -> Option<Record> {
 /// `request_reregister` `[falcon_key, vote]`, the rest `[falcon_key]`.
 fn key_event(
     ix: &Ix,
-    slot: u64,
+    at: Position,
     schedule: &solana_epoch_schedule::EpochSchedule,
 ) -> Option<Record> {
+    let slot = at.slot;
     let (&tag, rest) = ix.data.split_first()?;
     let (key, vote, change) = match tag {
         afterglow::REGISTER => (
@@ -294,6 +339,8 @@ fn key_event(
         key: *key,
         vote: vote.copied(),
         slot,
+        tx_index: at.tx_index,
+        ix_index: at.ix_index,
         change,
     }))
 }
@@ -416,6 +463,8 @@ mod tests {
                     key,
                     vote: v,
                     slot: 1000,
+                    tx_index: UNKNOWN_TX_INDEX,
+                    ix_index: 0,
                     change
                 })],
                 "case {n}"
@@ -452,6 +501,53 @@ mod tests {
         let d = decode(&t, &schedule()).unwrap();
         assert_eq!((d.signature, d.slot), (sig(3), 1100));
         assert!(d.records.is_empty(), "{:?}", d.records);
+    }
+
+    #[test]
+    fn missing_meta_is_an_error() {
+        let mut t = tx(sig(6), 1100, &[verify_ix(&pk(9))], &[], false);
+        t.meta = None;
+        // Not "no records": the caller must retry, never mark it applied.
+        assert!(decode(&t, &schedule()).is_err());
+        let mut t = tx(sig(7), 1100, &[verify_ix(&pk(9))], &[], false);
+        t.transaction.signatures.clear();
+        assert!(decode(&t, &schedule()).is_err());
+    }
+
+    #[test]
+    fn key_events_carry_their_block_position() {
+        let vote = pk(5);
+        let s = [3u8; afterglow::FALCON_SIG_LEN];
+        let mut t = tx(
+            sig(8),
+            1000,
+            &[
+                ix::set_bls_recovery(&vote, false, &s),
+                verify_ix(&pk(9)),
+                ix::cancel_reregister(&vote, &s),
+            ],
+            &[(1, ix::set_bls_recovery(&vote, true, &s))],
+            false,
+        );
+        t.transaction_index = Some(42);
+        let d = decode(&t, &schedule()).unwrap();
+        let order: Vec<(u32, u32)> = d
+            .records
+            .iter()
+            .map(|r| match r {
+                Record::Key(k) => (k.tx_index, k.ix_index),
+                _ => panic!(),
+            })
+            .collect();
+        // Execution order: top 0, top 1, its inner, top 2.
+        assert_eq!(order, vec![(42, 0), (42, 2), (42, 3)]);
+        // Without `transactionIndex` from RPC, events sort after known ones.
+        t.transaction_index = None;
+        let d = decode(&t, &schedule()).unwrap();
+        let Record::Key(k) = &d.records[0] else {
+            panic!()
+        };
+        assert_eq!(k.tx_index, UNKNOWN_TX_INDEX);
     }
 
     #[test]
