@@ -201,9 +201,12 @@ JSON-RPC. One binary and one config serve both clients:
 
 - **Agave:** start the validator with `--rpc-port` and keep RPC on
   localhost (`--rpc-bind-address 127.0.0.1`).
-- **Firedancer:** enable the `[rpc]` tile. Its `finalized` bank is already
-  its root, so the rooted check below is redundant there but harmless. (An
-  end-to-end run against a Firedancer node is still a release gate.)
+- **Firedancer: not supported yet.** Its RPC tile answers HTTP 501 to
+  `getBlocks` (checked at v26.12.2 and `main` on 2026-12-30), so the rooted
+  check below never passes and the sidecar signs nothing. It fails safe, and
+  its `/health` goes red after two minutes. See
+  [Firedancer, 2026-12-30](#firedancer-2026-12-30-blocked-on-getblocks). The
+  end-to-end run against a Firedancer node is still an open release gate.
 
 The sidecar calls only `getAccountInfo` (`SlotHashes`, at `finalized`),
 `getBlocks` (at `finalized`) and `getGenesisHash`, plus `getAccountInfo` on
@@ -735,6 +738,26 @@ the stream showed each go `pending` → `final_offchain` → `finalized`.
 `SlotHashes` and `verify` carries the event authority and the program for the
 self-CPI event, so both are larger than in the runs below. The bootstrap
 validator holds most of the stake, so one signature finalizes.
+
+### Firedancer, 2026-12-30: blocked on `getBlocks`
+
+The Part 10 gate, one sidecar against a Firedancer node with its signatures
+accepted, **did not pass. No checkpoint was signed, so none was finalized.**
+Firedancer v26.12.2 (`afdbf90cb074df301550fed6f7a5c9d543d8d76c`, full client)
+ran as a single-node development cluster (Alpenglow votor, socket networking on
+loopback) and served `getAccountInfo` on `SlotHashes` and `getGenesisHash`
+like Agave. But its RPC tile answers **HTTP 501 to `getBlocks`** for any range.
+The method is dispatched to a stub at that tag, at `main` 8b3a838, and at
+2182226, the commit spec 6.1 cites. So the sidecar's rooted check never passes.
+
+Against the node's RPC, the release sidecar polled for 150 s from baseline 77.
+All 46 rooted checks failed on the 501. It ended with `windows_signed 0` and
+`/health` 503 (`rooted check failing for 137s`). Restarted, it began a new
+session at baseline 885 with no slot mark and signed nothing again. No
+coordinator ran: the tile also answers 501 to `sendTransaction` and
+`getProgramAccounts`, and with nothing signed there was nothing to accept. The recorded answers, the
+fixture tests (`firedancer_fixtures_parse`, `firedancer_node_signs_nothing`)
+and the script are in [`scripts/fd`](scripts/fd/README.md).
 
 ### Runs with message version 2, 2026-12-29
 

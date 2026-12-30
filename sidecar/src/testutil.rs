@@ -128,3 +128,99 @@ impl Node {
         wait_until("polls", || async { self.polls.load(Relaxed) >= want }).await;
     }
 }
+
+type Answer = (u16, &'static [u8]);
+
+/// A node that answers with raw HTTP responses recorded from a real one
+/// (status and body, byte for byte). A method given several answers gives
+/// them in turn and then repeats the last; any other method panics.
+pub struct Recorded {
+    /// Per method: (HTTP status, body), in the order given.
+    answers: std::sync::Mutex<std::collections::HashMap<String, Vec<Answer>>>,
+    /// Calls answered, per method.
+    pub calls: std::sync::Mutex<std::collections::HashMap<String, u64>>,
+}
+
+impl Recorded {
+    pub fn new(answers: &[(&str, u16, &'static [u8])]) -> Arc<Self> {
+        let mut map = std::collections::HashMap::<String, Vec<_>>::new();
+        for &(method, status, body) in answers {
+            map.entry(method.to_string())
+                .or_default()
+                .push((status, body));
+        }
+        Arc::new(Recorded {
+            answers: std::sync::Mutex::new(map),
+            calls: Default::default(),
+        })
+    }
+
+    pub fn calls(&self, method: &str) -> u64 {
+        self.calls.lock().unwrap().get(method).copied().unwrap_or(0)
+    }
+
+    fn answer(&self, call: &Value) -> Answer {
+        let method = call["method"].as_str().unwrap();
+        *self.calls.lock().unwrap().entry(method.into()).or_default() += 1;
+        let mut answers = self.answers.lock().unwrap();
+        let queue = answers
+            .get_mut(method)
+            .unwrap_or_else(|| panic!("unexpected RPC method {method}"));
+        if queue.len() > 1 {
+            queue.remove(0)
+        } else {
+            queue[0]
+        }
+    }
+
+    /// Serve the recording; returns its URL.
+    pub async fn serve(self: &Arc<Self>) -> String {
+        let node = self.clone();
+        let app = Router::new().route(
+            "/",
+            post(move |Json(call): Json<Value>| async move {
+                let (status, body) = node.answer(&call);
+                (
+                    axum::http::StatusCode::from_u16(status).unwrap(),
+                    [(axum::http::header::CONTENT_TYPE, "application/json")],
+                    body,
+                )
+            }),
+        );
+        serve(app).await
+    }
+}
+
+/// Raw answers of a Firedancer v26.12.2 node (full client, RPC tile) on a
+/// local development cluster, from `scripts/fd/fixtures/` (see
+/// `scripts/fd/README.md`). Two recordings: the first probe, and a second
+/// chain where `SlotHashes` was read twice, 136 slots apart.
+pub mod firedancer {
+    macro_rules! fixture {
+        ($name:literal) => {
+            include_bytes!(concat!("../../scripts/fd/fixtures/", $name))
+        };
+    }
+    /// `getAccountInfo(SysvarS1otHashes…, {finalized, base64})`: context
+    /// slot 282, newest entry 281.
+    pub const SLOT_HASHES: &[u8] = fixture!("getAccountInfo-slothashes.body");
+    pub const GENESIS: &[u8] = fixture!("getGenesisHash.body");
+    pub const GENESIS_HASH: &str = "734uDxgajmtrvc8WuqTUhoMxFDRov6BwAaPqx83ijaA2";
+    /// `getBlocks` answers HTTP 501 with an empty body for every range,
+    /// below the first block or not: the RPC tile does not implement it.
+    pub const GET_BLOCKS_STATUS: &[u8] = fixture!("getBlocks-recent.status");
+    pub const GET_BLOCKS_FROM_ZERO_STATUS: &[u8] = fixture!("getBlocks-from-zero.status");
+    pub const GET_BLOCKS: &[u8] = fixture!("getBlocks-recent.body");
+    pub const GET_BLOCKS_FROM_ZERO: &[u8] = fixture!("getBlocks-from-zero.body");
+    /// Second chain: newest entries 281 and 417.
+    pub const SLOT_HASHES_A: &[u8] = fixture!("run2-slothashes-a.body");
+    pub const SLOT_HASHES_B: &[u8] = fixture!("run2-slothashes-b.body");
+    pub const GENESIS_2: &[u8] = fixture!("run2-getGenesisHash.body");
+    pub const GENESIS_HASH_2: &str = "HrjQQA8DmEXFbVrjEHng7BW1BUpxEeyx23YhEieL6HEG";
+    pub const GET_BLOCKS_2_STATUS: &[u8] = fixture!("run2-getBlocks-window.status");
+
+    /// A recorded status file ("501") as a number.
+    pub fn status(raw: &[u8]) -> u16 {
+        std::str::from_utf8(raw).unwrap().trim().parse().unwrap()
+    }
+}

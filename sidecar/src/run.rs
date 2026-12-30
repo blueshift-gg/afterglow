@@ -722,6 +722,56 @@ mod tests {
         assert_eq!(r.posted().await, [(127, 127), (191, 191)]);
     }
 
+    /// A Firedancer node, replayed from two recorded `SlotHashes` reads
+    /// 136 slots apart (windows 319 and 383 close between them): the
+    /// first poll sets the baseline, the second finds both checkpoints,
+    /// and `getBlocks` answers 501 every time. Nothing is signed, the
+    /// cursor stays put, and the waits count towards a red `/health`.
+    #[tokio::test]
+    async fn firedancer_node_signs_nothing() {
+        use crate::testutil::{firedancer as fd, Recorded};
+        let mut r = rig().await;
+        let m = r.metrics.clone();
+        r.signer.genesis = bs58::decode(fd::GENESIS_HASH_2)
+            .into_vec()
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let blocks = fd::status(fd::GET_BLOCKS_2_STATUS);
+        assert_eq!(blocks, 501);
+        let node = Recorded::new(&[
+            ("getAccountInfo", 200, fd::SLOT_HASHES_A),
+            ("getAccountInfo", 200, fd::SLOT_HASHES_B),
+            ("getGenesisHash", 200, fd::GENESIS_2),
+            ("getBlocks", blocks, b""),
+        ]);
+        let rpc = node.serve().await;
+        r.drive(&rpc, async {
+            wait_until("rooted checks", || async { node.calls("getBlocks") >= 3 }).await;
+        })
+        .await;
+        assert_eq!(r.signed(), 0);
+        assert!(m.rooted_check_waits.load(Relaxed) >= 3);
+        assert_ne!(m.rooted_waiting_since_ms.load(Relaxed), 0);
+        assert_eq!(m.last_root_slot.load(Relaxed), 417);
+        // After a restart the node still answers with the newer read: the
+        // new session's baseline is 417, so 319 and 383 are never signed
+        // and not even checked again.
+        r.restart("falcon.key");
+        let (polls, checks) = (node.calls("getAccountInfo"), node.calls("getBlocks"));
+        r.drive(&rpc, async {
+            wait_until("polls", || async {
+                node.calls("getAccountInfo") >= polls + 4
+            })
+            .await;
+        })
+        .await;
+        assert_eq!(node.calls("getBlocks"), checks);
+        assert_eq!(r.signed(), 0);
+        assert!(r.posts.lock().unwrap().is_empty());
+        assert_eq!(r.mark.slot(), None);
+    }
+
     #[tokio::test]
     async fn restart_does_not_resign_marked_slot() {
         let mut r = rig().await;

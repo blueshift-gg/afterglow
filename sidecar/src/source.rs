@@ -118,6 +118,64 @@ mod tests {
         assert!(c.is_empty());
     }
 
+    /// `finalized`, `rooted` and the genesis check on answers recorded
+    /// from a Firedancer node. `SlotHashes` parses like Agave's (the context
+    /// slot, 282, is one past the newest entry and is not used). `getBlocks`
+    /// is HTTP 501, so the rooted check is an error: nothing gets signed.
+    #[tokio::test]
+    async fn firedancer_fixtures_parse() {
+        use crate::commands::fetch_genesis_hash;
+        use crate::testutil::{firedancer as fd, Recorded};
+        let blocks = fd::status(fd::GET_BLOCKS_STATUS);
+        assert_eq!(blocks, 501);
+        assert_eq!(fd::status(fd::GET_BLOCKS_FROM_ZERO_STATUS), 501);
+        let node = Recorded::new(&[
+            ("getAccountInfo", 200, fd::SLOT_HASHES),
+            ("getGenesisHash", 200, fd::GENESIS),
+            ("getBlocks", blocks, fd::GET_BLOCKS),
+            ("getBlocks", blocks, fd::GET_BLOCKS_FROM_ZERO),
+        ]);
+        let rpc = node.serve().await;
+
+        // Decode the recording by hand: u64 count, then (u64 slot, hash).
+        let v: serde_json::Value = serde_json::from_slice(fd::SLOT_HASHES).unwrap();
+        assert_eq!(v["result"]["context"]["slot"], 282);
+        assert_eq!(v["result"]["value"]["data"][1], "base64");
+        let raw = B64
+            .decode(v["result"]["value"]["data"][0].as_str().unwrap())
+            .unwrap();
+        let n = u64::from_le_bytes(raw[..8].try_into().unwrap()) as usize;
+        let entry = |i: usize| {
+            let e = &raw[8 + 40 * i..8 + 40 * (i + 1)];
+            (u64::from_le_bytes(e[..8].try_into().unwrap()), &e[8..])
+        };
+        assert_eq!((n, entry(0).0, entry(n - 1).0), (282, 281, 0));
+
+        let (newest, c) = finalized(&rpc, None, 0).await.unwrap();
+        assert_eq!(newest, 281);
+        let got: Vec<_> = c.iter().map(|c| (c.attestation.slot, c.child)).collect();
+        assert_eq!(got, [(63, 64), (127, 128), (191, 192), (255, 256)]);
+        for c in &c {
+            let (slot, hash) = entry((281 - c.attestation.slot) as usize);
+            assert_eq!(
+                (slot, &c.attestation.bank_hash[..]),
+                (c.attestation.slot, hash)
+            );
+        }
+        let (_, c) = finalized(&rpc, None, 200).await.unwrap();
+        assert_eq!(c.len(), 1, "baseline 200 leaves only 255");
+
+        let genesis = fetch_genesis_hash(&rpc).await.unwrap();
+        assert_eq!(bs58::encode(genesis).into_string(), fd::GENESIS_HASH);
+
+        // A recent window, then a range from slot 0: both fail.
+        for slots in [[255, 256], [0, 256]] {
+            let e = rooted(&rpc, &slots).await.unwrap_err();
+            assert!(format!("{e:#}").contains("501"), "{e:#}");
+        }
+        assert_eq!(node.calls("getBlocks"), 2);
+    }
+
     #[tokio::test]
     async fn rooted_needs_every_slot() {
         let node = Node::new([1; 32], 300, |s| [s as u8; 32]);

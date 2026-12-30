@@ -1,0 +1,80 @@
+# Firedancer (full client, firedancer-dev) single-node development cluster
+# for the Afterglow sidecar check on a shared host. Every port is moved off
+# the defaults (8000-8020, 8899/8900 and 8080 are often taken), networking
+# uses the socket provider on loopback (never XDP, no ethtool), and tiles
+# sleep when idle ("efficient" mode) instead of spinning a core each.
+name = "afterglow-fd"
+# Firedancer refuses to run as root and drops to this user after its
+# privileged setup. `nobody` avoids adding a user to a shared host.
+user = "nobody"
+
+# No reports to the Firedancer event server from a throwaway test node.
+telemetry = false
+
+[paths]
+    base = "/root/afterglow-fd/run"
+
+[hugetlbfs]
+    mount_path = "/root/afterglow-fd/hugetlbfs"
+    max_page_size = "huge"
+
+[accounts]
+    max_accounts = 1048576
+
+[runtime]
+    max_live_slots = 512
+
+[layout]
+    mode = "efficient"
+    verify_tile_count = 1
+    execrp_tile_count = 1
+
+[net]
+    provider = "socket"
+    interface = "lo"
+    bind_address = "127.0.0.1"
+
+[gossip]
+    port = 18001
+
+[snapshots.server]
+    http_listen_port = 18902
+
+[tiles.quic]
+    regular_transaction_listen_port = 19001
+    quic_transaction_listen_port = 19007
+
+[tiles.shred]
+    shred_listen_port = 18003
+    max_pending_shred_sets = 512
+
+[tiles.repair]
+    repair_client_listen_port = 18701
+
+[tiles.rserve]
+    repair_serve_listen_port = 18702
+
+[tiles.metric]
+    prometheus_listen_address = "127.0.0.1"
+    prometheus_listen_port = 17999
+
+[tiles.gui]
+    enabled = false
+
+[tiles.rpc]
+    enabled = true
+    rpc_listen_address = "127.0.0.1"
+    rpc_listen_port = 18899
+    send_buffer_size_mb = 64
+    max_http_connections = 64
+    max_websocket_connections = 8
+
+[failover]
+    listen_port = 18010
+
+[development.votor]
+    quic_client_listen_port = 18005
+    quic_server_listen_port = 18004
+
+[development.gossip]
+    allow_private_address = true

@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","id":1,"method":"getAccountInfo","params":["SysvarS1otHashes111111111111111111111111111",{"commitment":"finalized","encoding":"base64"}]}
