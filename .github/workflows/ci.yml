@@ -10,7 +10,7 @@ permissions:
 
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/master' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -36,22 +36,12 @@ jobs:
           rustup toolchain install "$RUST_VERSION" --profile minimal
           rustup default "$RUST_VERSION"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - name: Cache Agave and platform-tools
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: |
-            ~/.local/share/solana
-            ~/.cache/solana
-          key: agave-${{ env.AGAVE_VERSION }}-tools-${{ env.PLATFORM_TOOLS_VERSION }}
-      - name: Install Agave (cargo-build-sbf and platform-tools)
-        run: |
-          if [ ! -x "$HOME/.local/share/solana/install/active_release/bin/cargo-build-sbf" ]; then
-            sh -c "$(curl -sSfL "https://release.anza.xyz/$AGAVE_VERSION/install")"
-          fi
-          echo "$HOME/.local/share/solana/install/active_release/bin" >> "$GITHUB_PATH"
+      - uses: ./.github/actions/agave
       - name: Check the pinned platform-tools
         run: |
-          cargo build-sbf --version 2>&1 | tee /dev/stderr | grep -q "Default platform-tools: $PLATFORM_TOOLS_VERSION"
+          out=$(cargo build-sbf --version 2>&1)
+          echo "$out"
+          grep -q "Default platform-tools: $PLATFORM_TOOLS_VERSION" <<<"$out"
       # Builds program/ for SBF v3 into target/deploy (SBF_OUT_DIR in
       # .cargo/config.toml), which the program tests load, and fails on a
       # stack frame overflow.
@@ -99,10 +89,7 @@ jobs:
         working-directory: idl
       # The fixtures are accounts the program test suite produces (register,
       # init_latest, open, verify in Mollusk); the tests load the SBF .so.
-      - name: Install Agave
-        run: |
-          sh -c "$(curl -sSfL "https://release.anza.xyz/$AGAVE_VERSION/install")"
-          echo "$HOME/.local/share/solana/install/active_release/bin" >> "$GITHUB_PATH"
+      - uses: ./.github/actions/agave
       - name: Build the program (SBF v3)
         run: cargo build-sbf --manifest-path program/Cargo.toml --arch v3
       - name: Write the fixtures

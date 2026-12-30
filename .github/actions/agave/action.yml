@@ -1,0 +1,21 @@
+name: Install Agave
+description: >
+  Installs Agave (cargo-build-sbf and the platform-tools) at the version in the
+  workflow's AGAVE_VERSION env, cached by version, and puts it on PATH.
+runs:
+  using: composite
+  steps:
+    - name: Cache Agave and platform-tools
+      uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      with:
+        path: |
+          ~/.local/share/solana
+          ~/.cache/solana
+        key: ${{ runner.os }}-agave-${{ env.AGAVE_VERSION }}-tools-${{ env.PLATFORM_TOOLS_VERSION }}
+    - name: Install Agave (cargo-build-sbf and platform-tools)
+      shell: bash
+      run: |
+        if [ ! -x "$HOME/.local/share/solana/install/active_release/bin/cargo-build-sbf" ]; then
+          sh -c "$(curl -sSfL "https://release.anza.xyz/$AGAVE_VERSION/install")"
+        fi
+        echo "$HOME/.local/share/solana/install/active_release/bin" >> "$GITHUB_PATH"
