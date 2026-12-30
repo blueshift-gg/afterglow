@@ -108,16 +108,18 @@ pub fn set_bls_recovery(vote: &Pubkey, enabled: bool, sig: &[u8; FALCON_SIG_LEN]
     )
 }
 
-/// `[payer s,w; quorum w; table; system]`, `OPEN ‖ message`. `table` is the
-/// epoch-stakes `current` or `previous` account
+/// `[payer s,w; quorum w; table; latest; system]`, `OPEN ‖ message`. `table`
+/// is the epoch-stakes `current` or `previous` account
 /// ([`afterglow::stakes::STAKES_CURRENT`] / [`afterglow::stakes::STAKES_PREVIOUS`]),
-/// whichever holds the epoch of the message's slot.
+/// whichever holds the epoch of the message's slot. Fails `Superseded` unless
+/// the message's slot is newer than `Latest.slot`.
 pub fn open(payer: &Pubkey, table: &Pubkey, message: &[u8; MESSAGE_LEN]) -> Instruction {
     ix(
         vec![
             AccountMeta::new(*payer, true),
             AccountMeta::new(quorum_address(message_slot(message), message), false),
             AccountMeta::new_readonly(*table, false),
+            AccountMeta::new_readonly(latest_address(), false),
             AccountMeta::new_readonly(SYSTEM_PROGRAM, false),
         ],
         tagged(OPEN, &[message]),

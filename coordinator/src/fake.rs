@@ -6,7 +6,7 @@ use std::sync::Mutex;
 
 use afterglow::stakes::{StakeSet, STAKES_CURRENT, STAKES_PREVIOUS};
 use afterglow::*;
-use afterglow_client::ix::{falcon_key_address, message_slot, quorum_address};
+use afterglow_client::ix::{falcon_key_address, latest_address, message_slot, quorum_address};
 use afterglow_client::quorum::signature_valid;
 use anyhow::{bail, Result};
 use sha2::{Digest, Sha256};
@@ -280,6 +280,12 @@ impl FakeState {
                 if w.accounts.contains_key(&a[1]) {
                     return Err("AlreadyInitialized");
                 }
+                let Some(latest) = w.latest.filter(|_| a[3] == latest_address()) else {
+                    return Err("WrongPda");
+                };
+                if slot <= latest.slot {
+                    return Err("Superseded");
+                }
                 let epoch = self.epoch_of(slot);
                 let (held, data) = self.table(&a[2]).ok_or("WrongTable")?;
                 if held != epoch {
@@ -312,6 +318,9 @@ impl FakeState {
                 };
                 let q = w.accounts.get_mut(&a[0]).ok_or("NotOwned")?;
                 let slot = u64_at(q, Q_SLOT);
+                if q[Q_STATUS] == 0 && slot <= latest.slot {
+                    return Err("Superseded");
+                }
                 let (held, data) = self.table(&a[1]).ok_or("WrongTable")?;
                 let set = StakeSet::parse_data(data).unwrap();
                 if held != u64_at(q, Q_EPOCH) || set.total_stake() != u64_at(q, Q_TOTAL) {
@@ -349,20 +358,22 @@ impl FakeState {
                 q[Q_SIGNED..Q_SIGNED + 8].copy_from_slice(&signed.to_le_bytes());
                 q[Q_SIGNERS..Q_SIGNERS + 4].copy_from_slice(&signers.to_le_bytes());
                 if q[Q_STATUS] == 0 && set.meets(signed, THRESHOLD_BPS) {
+                    // `slot > latest.slot`: checked above.
                     q[Q_STATUS] = 1;
-                    if slot > latest.slot {
-                        w.latest = Some(LatestInfo {
-                            slot,
-                            quorum: a[0],
-                            message_hash: sha256(&message),
-                        });
-                    }
+                    w.latest = Some(LatestInfo {
+                        slot,
+                        quorum: a[0],
+                        message_hash: sha256(&message),
+                    });
                 }
             }
             CLOSE => {
                 let q = w.accounts.get(&a[0]).ok_or("NotOwned")?;
-                if w.latest.is_none_or(|l| l.slot <= u64_at(q, Q_SLOT)) {
-                    return Err("NotSuperseded");
+                let slot = u64_at(q, Q_SLOT);
+                if w.latest
+                    .is_none_or(|l| l.slot < slot || (l.slot == slot && l.quorum == a[0]))
+                {
+                    return Err("TooEarly");
                 }
                 if q[Q_OPENER..Q_OPENER + 32] != a[1].to_bytes() {
                     return Err("WrongOpener");

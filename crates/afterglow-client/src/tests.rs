@@ -337,7 +337,10 @@ fn instruction_layouts_match_program() {
     let i = ix::open(&payer, &table, &msg);
     assert_eq!((i.data.len(), i.data[0]), (1 + msg.len(), afterglow::OPEN));
     assert_eq!(i.accounts[1].pubkey, ix::quorum_address(77, &msg));
-    assert_eq!(i.accounts.len(), 4);
+    assert_eq!(i.accounts.len(), 5);
+    assert_eq!(i.accounts[3].pubkey, ix::latest_address());
+    assert!(!i.accounts[3].is_writable && !i.accounts[3].is_signer);
+    assert_eq!(i.accounts[4].pubkey, ix::SYSTEM_PROGRAM);
 
     let q = ix::quorum_address(77, &msg);
     let items = vec![(3u16, vote, [9u8; 666]), (4u16, payer, [8u8; 666])];

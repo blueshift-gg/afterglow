@@ -930,7 +930,8 @@
           "Open a quorum for a checkpoint message against the epoch-stakes program's current or previous account,",
           "whichever holds the epoch of the message slot.",
           "The message must be 94 bytes and start with \"afterglow-attestation\" || version 2.",
-          "The quorum PDA is [\"quorum\", slot LE, sha256(message)]."
+          "The quorum PDA is [\"quorum\", slot LE, sha256(message)].",
+          "Fails Superseded unless the message slot is newer than latest.slot."
         ],
         "optionalAccountStrategy": "programId",
         "accounts": [
@@ -963,6 +964,20 @@
             "defaultValue": {
               "kind": "publicKeyValueNode",
               "publicKey": "9rWmn3hLqDRk1o336UPsqCi7hsBys2mAdRcDtMPWDQVa"
+            }
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "latest",
+            "isWritable": false,
+            "isSigner": false,
+            "isOptional": false,
+            "defaultValue": {
+              "kind": "pdaValueNode",
+              "pda": {
+                "kind": "pdaLinkNode",
+                "name": "latest"
+              }
             }
           },
           {
@@ -1022,7 +1037,9 @@
         "docs": [
           "Verify up to 5 Falcon signatures over the quorum message. Accounts after `latest` are the signers' FalconKey",
           "accounts in item order (remaining accounts). A new rank needs a key registered by the message slot.",
-          "A batch that reaches 60% finalizes the quorum and advances Latest if newer."
+          "A quorum that is not final and whose slot is not newer than latest.slot fails Superseded before any signature",
+          "is checked. The batch that reaches 60% finalizes the quorum and moves Latest to it in the same instruction:",
+          "one canonical finalization per slot, and Latest only moves forward. A final quorum still adds signers."
         ],
         "optionalAccountStrategy": "programId",
         "accounts": [
@@ -1127,7 +1144,8 @@
         "kind": "instructionNode",
         "name": "close",
         "docs": [
-          "Close a superseded quorum (latest.slot > quorum.slot); rent goes to its opener. Permissionless."
+          "Close a superseded quorum (latest.slot > quorum.slot, or latest.slot == quorum.slot and the quorum is not",
+          "latest.quorum); rent goes to its opener. Permissionless."
         ],
         "optionalAccountStrategy": "programId",
         "accounts": [
@@ -1490,6 +1508,12 @@
         "name": "alreadyInitialized",
         "code": 23,
         "message": "The account is already initialized"
+      },
+      {
+        "kind": "errorNode",
+        "name": "superseded",
+        "code": 24,
+        "message": "The quorum slot is at or below latest.slot"
       }
     ]
   }

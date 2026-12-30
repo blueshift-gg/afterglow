@@ -290,6 +290,11 @@ async fn finalize(
                 Sent::Unconfirmed(_) => return Ok(Outcome::Retry),
                 // Someone else may have opened it first: then it is there.
                 Sent::Failed(_) if chain.quorum_account(&quorum).await?.is_some() => {}
+                // Latest reached the slot meanwhile: the program refuses
+                // to open at or below it.
+                Sent::Failed(_) if superseded(chain, slot, &quorum).await? => {
+                    return Ok(Outcome::Superseded)
+                }
                 Sent::Failed(_) => return Ok(Outcome::Failed),
             }
         }

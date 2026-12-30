@@ -99,6 +99,7 @@ fn write_idl_fixtures() {
                 AccountMeta::new(payer, true),
                 AccountMeta::new(quorum, false),
                 AccountMeta::new_readonly(table, false),
+                AccountMeta::new_readonly(latest, false),
                 AccountMeta::new_readonly(SYSTEM, false),
             ],
         ),

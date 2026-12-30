@@ -240,6 +240,7 @@ const instructions = [
     'whichever holds the epoch of the message slot.',
     `The message must be ${MESSAGE_LEN} bytes and start with "afterglow-attestation" || version 2.`,
     'The quorum PDA is ["quorum", slot LE, sha256(message)].',
+    'Fails Superseded unless the message slot is newer than latest.slot.',
   ], [
     payer('Pays rent and receives it back on close.'),
     instructionAccountNode({ name: 'quorum', isSigner: false, isWritable: true }),
@@ -250,12 +251,15 @@ const instructions = [
       defaultValue: publicKeyValueNode(STAKES_CURRENT),
       docs: [`Epoch-stakes current (${STAKES_CURRENT}) or previous (${STAKES_PREVIOUS}) holding the message epoch.`],
     }),
+    instructionAccountNode({ name: 'latest', isSigner: false, isWritable: false, defaultValue: latestDefault }),
     sys,
   ], [bytesArg('message', MESSAGE_LEN, 'Afterglow attestation message.')]),
   ix('verify', 7, [
     'Verify up to 5 Falcon signatures over the quorum message. Accounts after `latest` are the signers\' FalconKey',
     'accounts in item order (remaining accounts). A new rank needs a key registered by the message slot.',
-    'A batch that reaches 60% finalizes the quorum and advances Latest if newer.',
+    'A quorum that is not final and whose slot is not newer than latest.slot fails Superseded before any signature',
+    'is checked. The batch that reaches 60% finalizes the quorum and moves Latest to it in the same instruction:',
+    'one canonical finalization per slot, and Latest only moves forward. A final quorum still adds signers.',
   ], [
     instructionAccountNode({ name: 'quorum', isSigner: false, isWritable: true }),
     instructionAccountNode({
@@ -275,7 +279,8 @@ const instructions = [
     ), 'At most 5; no count prefix.'),
   ]),
   ix('close', 8, [
-    'Close a superseded quorum (latest.slot > quorum.slot); rent goes to its opener. Permissionless.',
+    'Close a superseded quorum (latest.slot > quorum.slot, or latest.slot == quorum.slot and the quorum is not',
+    'latest.quorum); rent goes to its opener. Permissionless.',
   ], [
     instructionAccountNode({ name: 'quorum', isSigner: false, isWritable: true }),
     instructionAccountNode({ name: 'opener', isSigner: false, isWritable: true }),
@@ -314,6 +319,7 @@ const errors = [
   ['wrongOpener', 'The receiving account is not the quorum opener'],
   ['notOwned', 'The account is not owned by this program'],
   ['alreadyInitialized', 'The account is already initialized'],
+  ['superseded', 'The quorum slot is at or below latest.slot'],
 ].map(([name, message], code) => errorNode({ name, code, message }));
 
 const root = rootNode(

@@ -15,11 +15,11 @@ pub mod bls;
 pub mod quorum;
 pub mod registry;
 
-use pinocchio::{entrypoint, error::ProgramError, AccountView, Address, ProgramResult};
 use afterglow::{
     CANCEL_REREGISTER, CLOSE, FINISH_REREGISTER, INIT_LATEST, OPEN, REGISTER, REQUEST_REREGISTER,
     ROTATE, SET_BLS_RECOVERY, VERIFY,
 };
+use pinocchio::{entrypoint, error::ProgramError, AccountView, Address, ProgramResult};
 
 entrypoint!(process);
 
@@ -64,6 +64,9 @@ pub enum Error {
     WrongOpener,
     NotOwned,
     AlreadyInitialized,
+    /// The quorum's slot is at or below `Latest.slot`: it can no longer be
+    /// opened, or collect signatures unless it is already final.
+    Superseded,
 }
 
 impl From<Error> for ProgramError {

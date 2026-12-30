@@ -85,7 +85,13 @@ fn latest_pda() -> (Pubkey, u8) {
     Pubkey::find_program_address(&[afterglow::LATEST_SEED], &PROGRAM)
 }
 
-fn open_ix(payer: &Pubkey, quorum: &Pubkey, table: &Pubkey, msg: &[u8]) -> Instruction {
+fn open_ix(
+    payer: &Pubkey,
+    quorum: &Pubkey,
+    table: &Pubkey,
+    latest: &Pubkey,
+    msg: &[u8],
+) -> Instruction {
     let mut data = vec![afterglow::OPEN];
     data.extend_from_slice(msg);
     Instruction::new_with_bytes(
@@ -95,6 +101,7 @@ fn open_ix(payer: &Pubkey, quorum: &Pubkey, table: &Pubkey, msg: &[u8]) -> Instr
             AccountMeta::new(*payer, true),
             AccountMeta::new(*quorum, false),
             AccountMeta::new_readonly(*table, false),
+            AccountMeta::new_readonly(*latest, false),
             AccountMeta::new_readonly(SYSTEM, false),
         ],
     )
@@ -247,7 +254,7 @@ impl Env {
     fn open_with(&mut self, msg: &[u8; MESSAGE_LEN], table: &Pubkey) -> Pubkey {
         let slot = u64::from_le_bytes(msg[54..62].try_into().unwrap());
         let q = quorum_pda(slot, msg).0;
-        let ix = open_ix(&self.payer, &q, table, msg);
+        let ix = open_ix(&self.payer, &q, table, &self.latest, msg);
         let r = self.ok(&ix);
         println!("open: {} CU", r.compute_units_consumed);
         q
@@ -392,7 +399,7 @@ fn open_twice_fails() {
     let mut env = Env::new(&small_stakes(), 0);
     let msg = message(64, 1);
     let q = env.open(&msg);
-    let ix = open_ix(&env.payer, &q, &env.table, &msg);
+    let ix = open_ix(&env.payer, &q, &env.table, &env.latest, &msg);
     let r = env.run(&ix);
     assert_err(&r, Error::AlreadyInitialized);
 }
@@ -402,7 +409,7 @@ fn open_rejects_slot_mismatch() {
     let mut env = Env::new(&small_stakes(), 0);
     let msg = message(64, 1);
     let wrong = quorum_pda(65, &msg).0;
-    let ix = open_ix(&env.payer, &wrong, &env.table, &msg);
+    let ix = open_ix(&env.payer, &wrong, &env.table, &env.latest, &msg);
     let r = env.run(&ix);
     assert_err(&r, Error::WrongPda);
 }
@@ -415,7 +422,13 @@ fn open_rejects_other_message_kinds() {
     for at in [0, 21] {
         let mut msg = message(64, 1);
         msg[at] ^= 1;
-        let ix = open_ix(&env.payer, &quorum_pda(64, &msg).0, &env.table, &msg);
+        let ix = open_ix(
+            &env.payer,
+            &quorum_pda(64, &msg).0,
+            &env.table,
+            &env.latest,
+            &msg,
+        );
         assert_err(&env.run(&ix), Error::BadInstruction);
     }
 }
@@ -452,7 +465,13 @@ fn open_rejects_empty_stakes() {
     let mut env = Env::new(&small_stakes(), 0);
     env.zero_stakes(PREVIOUS);
     let msg = message(64, 1);
-    let ix = open_ix(&env.payer, &quorum_pda(64, &msg).0, &PREVIOUS, &msg);
+    let ix = open_ix(
+        &env.payer,
+        &quorum_pda(64, &msg).0,
+        &PREVIOUS,
+        &env.latest,
+        &msg,
+    );
     let r = env.run(&ix);
     assert_err(&r, Error::TableNotFinal);
 }
@@ -463,7 +482,13 @@ fn open_rejects_zero_total_stake() {
     let mut env = Env::new(&small_stakes(), 0);
     env.accounts.get_mut(&CURRENT).unwrap().data[8..16].fill(0);
     let msg = message(64, 1);
-    let ix = open_ix(&env.payer, &quorum_pda(64, &msg).0, &CURRENT, &msg);
+    let ix = open_ix(
+        &env.payer,
+        &quorum_pda(64, &msg).0,
+        &CURRENT,
+        &env.latest,
+        &msg,
+    );
     assert_err(&env.run(&ix), Error::TableNotFinal);
 }
 
@@ -472,7 +497,13 @@ fn open_rejects_table_of_other_epoch() {
     let mut env = Env::new(&small_stakes(), 0);
     env.set_stakes(PREVIOUS, 1);
     let msg = message(64, 1);
-    let ix = open_ix(&env.payer, &quorum_pda(64, &msg).0, &PREVIOUS, &msg);
+    let ix = open_ix(
+        &env.payer,
+        &quorum_pda(64, &msg).0,
+        &PREVIOUS,
+        &env.latest,
+        &msg,
+    );
     let r = env.run(&ix);
     assert_err(&r, Error::WrongEpoch);
 }
@@ -482,7 +513,13 @@ fn open_rejects_table_not_owned_by_epoch_stakes() {
     let mut env = Env::new(&small_stakes(), 0);
     env.accounts.get_mut(&CURRENT).unwrap().owner = PROGRAM;
     let msg = message(64, 1);
-    let ix = open_ix(&env.payer, &quorum_pda(64, &msg).0, &CURRENT, &msg);
+    let ix = open_ix(
+        &env.payer,
+        &quorum_pda(64, &msg).0,
+        &CURRENT,
+        &env.latest,
+        &msg,
+    );
     let r = env.run(&ix);
     assert_err(&r, Error::WrongTable);
 }
@@ -494,7 +531,13 @@ fn open_rejects_stakes_not_at_current_or_previous() {
     let fake = Pubkey::new_unique();
     env.set_stakes(fake, 0);
     let msg = message(64, 1);
-    let ix = open_ix(&env.payer, &quorum_pda(64, &msg).0, &fake, &msg);
+    let ix = open_ix(
+        &env.payer,
+        &quorum_pda(64, &msg).0,
+        &fake,
+        &env.latest,
+        &msg,
+    );
     let r = env.run(&ix);
     assert_err(&r, Error::WrongTable);
 }
@@ -506,7 +549,13 @@ fn open_rejects_truncated_stakes() {
     let acc = env.accounts.get_mut(&CURRENT).unwrap();
     acc.data.truncate(24 + 40 * 8 - 1);
     let msg = message(64, 1);
-    let ix = open_ix(&env.payer, &quorum_pda(64, &msg).0, &CURRENT, &msg);
+    let ix = open_ix(
+        &env.payer,
+        &quorum_pda(64, &msg).0,
+        &CURRENT,
+        &env.latest,
+        &msg,
+    );
     let r = env.run(&ix);
     assert_err(&r, Error::WrongTable);
 }
@@ -610,10 +659,10 @@ fn open_uses_epoch_schedule() {
     let msg = message(1_000_000, 1);
     let q = quorum_pda(1_000_000, &msg).0;
     assert_err(
-        &env.run(&open_ix(&env.payer, &q, &PREVIOUS, &msg)),
+        &env.run(&open_ix(&env.payer, &q, &PREVIOUS, &env.latest, &msg)),
         Error::WrongEpoch,
     );
-    env.ok(&open_ix(&env.payer, &q, &CURRENT, &msg));
+    env.ok(&open_ix(&env.payer, &q, &CURRENT, &env.latest, &msg));
     assert_eq!(env.quorum(&q, |q| q.epoch()), 2);
 
     // With warmup (mainnet's schedule shape): epoch 0 is slots 0..32,
@@ -629,10 +678,10 @@ fn open_uses_epoch_schedule() {
         let msg = message(slot, 2);
         let q = quorum_pda(slot, &msg).0;
         assert_err(
-            &env.run(&open_ix(&env.payer, &q, &PREVIOUS, &msg)),
+            &env.run(&open_ix(&env.payer, &q, &PREVIOUS, &env.latest, &msg)),
             Error::WrongEpoch,
         );
-        env.ok(&open_ix(&env.payer, &q, &CURRENT, &msg));
+        env.ok(&open_ix(&env.payer, &q, &CURRENT, &env.latest, &msg));
         assert_eq!(env.quorum(&q, |q| q.epoch()), epoch, "slot {slot}");
     }
 }
@@ -880,13 +929,123 @@ fn latest_advances_on_finalize() {
         assert_eq!(l.quorum(), &q128.to_bytes());
         assert_eq!(l.message_hash(), &sha256(&m128));
     });
-    // An older slot finalizing later does not move Latest back.
-    let m64b = message(64, 2);
-    env.finalize(&m64b);
+}
+
+/// Latest at 128: no quorum can be opened at 128 or below.
+#[test]
+fn open_at_or_below_latest_fails_superseded() {
+    let mut env = Env::new(&small_stakes(), 2);
+    env.finalize(&message(128, 1));
+    for msg in [message(128, 2), message(64, 1)] {
+        let slot = u64::from_le_bytes(msg[54..62].try_into().unwrap());
+        let q = quorum_pda(slot, &msg).0;
+        let ix = open_ix(&env.payer, &q, &env.table, &env.latest, &msg);
+        assert_err(&env.run(&ix), Error::Superseded);
+    }
+    // Newer slots still open.
+    env.open(&message(129, 1));
+}
+
+#[test]
+fn open_rejects_fake_latest() {
+    let mut env = Env::new(&small_stakes(), 0);
+    let msg = message(64, 1);
+    let fake = Pubkey::new_unique();
+    let latest = env.accounts[&env.latest].clone();
+    env.accounts.insert(fake, latest);
+    let ix = open_ix(&env.payer, &quorum_pda(64, &msg).0, &env.table, &fake, &msg);
+    assert_err(&env.run(&ix), Error::WrongPda);
+}
+
+/// A quorum opened before Latest moved past its slot can no longer collect
+/// signatures, final or not: it fails before any signature is checked.
+#[test]
+fn verify_nonfinal_quorum_below_latest_fails_superseded() {
+    let mut env = Env::new(&small_stakes(), 2);
+    let m64 = message(64, 1);
+    let q64 = env.open(&m64);
+    env.finalize(&message(128, 1));
+    assert_err(
+        &env.run(&env.verify_ix(&q64, &m64, &[0, 1])),
+        Error::Superseded,
+    );
+    // Even with a bad signature: the slot check comes first.
+    let items = vec![(0u16, env.sign(0, &message(64, 9)))];
+    let ix = verify_ix_raw(&q64, &env.table, &env.latest, &items, &[env.key(0)]);
+    assert_err(&env.run(&ix), Error::Superseded);
+    env.quorum(&q64, |q| {
+        assert!(!q.is_final());
+        assert_eq!(q.signers(), 0);
+        assert_eq!(q.signed_stake(), 0);
+    });
+    assert_eq!(env.latest(|l| l.slot()), 128);
+}
+
+/// Opens A and B at 128 (different bank hashes) and finalizes A.
+fn two_bank_hashes_at_128(env: &mut Env) -> (Pubkey, Pubkey) {
+    let (ma, mb) = (message(128, 1), message(128, 2));
+    let a = env.open(&ma);
+    let b = env.open(&mb);
+    env.ok(&env.verify_ix(&a, &ma, &[0, 1]));
+    assert!(env.quorum(&a, |q| q.is_final()));
+    (a, b)
+}
+
+#[test]
+fn second_bank_hash_at_finalized_slot_never_finalizes() {
+    let mut env = Env::new(&small_stakes(), 8);
+    let (a, b) = two_bank_hashes_at_128(&mut env);
+    let mb = message(128, 2);
     env.latest(|l| {
         assert_eq!(l.slot(), 128);
-        assert_eq!(l.quorum(), &q128.to_bytes());
+        assert_eq!(l.quorum(), &a.to_bytes());
+        assert_eq!(l.bank_hash()[..], [1u8; 32]);
     });
+    // 100% of stake signs B: refused in every batch.
+    for ranks in [&[0usize, 1, 2, 3, 4][..], &[5, 6, 7]] {
+        assert_err(&env.run(&env.verify_ix(&b, &mb, ranks)), Error::Superseded);
+    }
+    env.quorum(&b, |q| {
+        assert!(!q.is_final());
+        assert_eq!(q.signed_stake(), 0);
+    });
+    env.latest(|l| {
+        assert_eq!(l.slot(), 128);
+        assert_eq!(l.quorum(), &a.to_bytes());
+    });
+}
+
+#[test]
+fn close_noncanonical_quorum_at_latest_slot() {
+    let mut env = Env::new(&small_stakes(), 2);
+    let (a, b) = two_bank_hashes_at_128(&mut env);
+    let payer = env.payer;
+    env.ok(&close_ix(&b, &payer, &env.latest));
+    assert_eq!(env.accounts[&b].lamports, 0);
+    assert_err(
+        &env.run(&close_ix(&a, &payer, &env.latest)),
+        Error::TooEarly,
+    );
+    env.finalize(&message(200, 1));
+    env.ok(&close_ix(&a, &payer, &env.latest));
+    assert_eq!(env.accounts[&a].lamports, 0);
+}
+
+#[test]
+fn verify_after_finalization_still_adds_signers() {
+    let mut env = Env::new(&small_stakes(), 4);
+    let (a, _) = two_bank_hashes_at_128(&mut env);
+    let ma = message(128, 1);
+    let before = env.quorum(&a, |q| q.signed_stake());
+    env.ok(&env.verify_ix(&a, &ma, &[2]));
+    let want = before + env.stake_sum([2]);
+    env.quorum(&a, |q| {
+        assert!(q.is_final());
+        assert_eq!(q.signers(), 3);
+        assert_eq!(q.signed_stake(), want);
+        assert!(q.has_signed(2));
+    });
+    assert_eq!(env.latest(|l| *l.quorum()), a.to_bytes());
 }
 
 #[test]
@@ -904,9 +1063,9 @@ fn latest_moves_only_on_the_finalizing_batch() {
 fn close_superseded_returns_rent() {
     let mut env = Env::new(&small_stakes(), 2);
     let final64 = env.finalize(&message(64, 1));
-    let open64 = env.open(&message(64, 2)); // never final
+    let open100 = env.open(&message(100, 1)); // never final
     env.finalize(&message(128, 1));
-    for q in [final64, open64] {
+    for q in [final64, open100] {
         let rent = env.accounts[&q].lamports;
         let before = env.accounts[&env.payer].lamports;
         let r = env.ok(&close_ix(&q, &env.payer.clone(), &env.latest));

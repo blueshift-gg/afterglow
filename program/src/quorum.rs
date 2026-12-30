@@ -108,6 +108,12 @@ fn le_u32(d: &[u8], off: usize) -> u32 {
 
 /// Checks `latest` is the program's `["latest"]` PDA and returns its slot.
 fn latest_slot(program_id: &Address, latest: &AccountView) -> Result<u64, Error> {
+    latest_state(program_id, latest).map(|(slot, _)| slot)
+}
+
+/// Checks `latest` is the program's `["latest"]` PDA and returns its slot
+/// and quorum.
+fn latest_state(program_id: &Address, latest: &AccountView) -> Result<(u64, [u8; 32]), Error> {
     if !latest.owned_by(program_id) {
         return Err(Error::WrongPda);
     }
@@ -120,7 +126,10 @@ fn latest_slot(program_id: &Address, latest: &AccountView) -> Result<u64, Error>
     if latest.address() != &expected {
         return Err(Error::WrongPda);
     }
-    Ok(le_u64(&d, L_SLOT))
+    Ok((
+        le_u64(&d, L_SLOT),
+        d[L_QUORUM..L_QUORUM + 32].try_into().unwrap(),
+    ))
 }
 
 /// Accounts: payer (signer, writable), latest PDA (writable), system program.
@@ -170,12 +179,12 @@ pub fn init_latest(
 }
 
 /// Accounts: payer (signer, writable), quorum PDA (writable), epoch-stakes
-/// `current` or `previous` (whichever holds the slot's epoch), system
-/// program. Data: the message, which must start with
+/// `current` or `previous` (whichever holds the slot's epoch), latest,
+/// system program. Data: the message, which must start with
 /// `MESSAGE_HEADER`. The account's address is recorded in the quorum's
-/// `table` field.
+/// `table` field. Fails `Superseded` if the slot is not newer than Latest's.
 pub fn open(program_id: &Address, accounts: &mut [AccountView], data: &[u8]) -> ProgramResult {
-    let [payer, quorum, table, _system, ..] = accounts else {
+    let [payer, quorum, table, latest, _system, ..] = accounts else {
         return Err(ProgramError::NotEnoughAccountKeys);
     };
     if data.len() != MESSAGE_LEN || data[..MESSAGE_HEADER.len()] != MESSAGE_HEADER {
@@ -186,6 +195,9 @@ pub fn open(program_id: &Address, accounts: &mut [AccountView], data: &[u8]) -> 
     }
     let slot_le: [u8; 8] = data[MESSAGE_SLOT..MESSAGE_SLOT + 8].try_into().unwrap();
     let slot = u64::from_le_bytes(slot_le);
+    if slot <= latest_slot(program_id, latest)? {
+        return Err(Error::Superseded.into());
+    }
     let hash = bls::sha256(&[data]);
     let (expected, bump) =
         Address::find_program_address(&[QUORUM_SEED, &slot_le, &hash], program_id);
@@ -246,9 +258,11 @@ fn verify_falcon(msg: &[u8], prepared: &[u8; PREPARED_LEN], sig: &[u8]) -> Resul
 ///
 /// Ranks already signed are skipped; for the others, a bad signature or a key
 /// registered after the quorum's slot fails the transaction.
-/// Verifying after the quorum is final is allowed and adds signers. When a
-/// batch makes the quorum final and its slot is newer than Latest's, Latest
-/// records it.
+/// Verifying after the quorum is final is allowed and adds signers. A quorum
+/// that is not final and whose slot is not newer than Latest's fails
+/// `Superseded` before any signature is checked, so the batch that makes a
+/// quorum final always moves Latest to it: one canonical finalization per
+/// slot, and Latest only moves forward.
 pub fn verify(program_id: &Address, accounts: &mut [AccountView], data: &[u8]) -> ProgramResult {
     let [quorum, table, latest, keys @ ..] = accounts else {
         return Err(ProgramError::NotEnoughAccountKeys);
@@ -271,6 +285,9 @@ pub fn verify(program_id: &Address, accounts: &mut [AccountView], data: &[u8]) -
         let q = Quorum::parse(quorum_owner.as_array(), &qd).map_err(|_| Error::NotOwned)?;
         (q.slot(), q.epoch(), q.bitmap_len())
     };
+    if qd[Q_STATUS] == 0 && slot <= latest_slot {
+        return Err(Error::Superseded.into());
+    }
     let msg: [u8; MESSAGE_LEN] = qd[Q_MESSAGE..Q_MESSAGE + MESSAGE_LEN].try_into().unwrap();
     let td = table.try_borrow()?;
     let t = stake_set(table, &td, epoch)?;
@@ -312,20 +329,21 @@ pub fn verify(program_id: &Address, accounts: &mut [AccountView], data: &[u8]) -
     let total = le_u64(&qd, Q_TOTAL);
     let meets = signed as u128 * 10_000 >= total as u128 * THRESHOLD_BPS as u128;
     if qd[Q_STATUS] == 0 && meets {
+        // `slot > latest_slot`: a non-final quorum at or below it failed above.
         qd[Q_STATUS] = 1;
-        if slot > latest_slot {
-            let mut ld = latest.try_borrow_mut()?;
-            ld[L_SLOT..L_SLOT + 8].copy_from_slice(&slot.to_le_bytes());
-            ld[L_QUORUM..L_QUORUM + 32].copy_from_slice(quorum_key.as_ref());
-            ld[L_MESSAGE_HASH..L_MESSAGE_HASH + 32].copy_from_slice(&bls::sha256(&[&msg]));
-            ld[L_MESSAGE..L_MESSAGE + MESSAGE_LEN].copy_from_slice(&msg);
-        }
+        let mut ld = latest.try_borrow_mut()?;
+        ld[L_SLOT..L_SLOT + 8].copy_from_slice(&slot.to_le_bytes());
+        ld[L_QUORUM..L_QUORUM + 32].copy_from_slice(quorum_key.as_ref());
+        ld[L_MESSAGE_HASH..L_MESSAGE_HASH + 32].copy_from_slice(&bls::sha256(&[&msg]));
+        ld[L_MESSAGE..L_MESSAGE + MESSAGE_LEN].copy_from_slice(&msg);
     }
     Ok(())
 }
 
 /// Accounts: quorum (writable), opener (writable), latest. Closes a quorum
-/// (final or not) once Latest is at a newer slot; rent goes to the opener.
+/// (final or not) once Latest is at a newer slot, or at once if Latest is at
+/// its slot but records another quorum (which can never finalize); rent goes
+/// to the opener.
 pub fn close(program_id: &Address, accounts: &mut [AccountView], data: &[u8]) -> ProgramResult {
     let [quorum, opener, latest, ..] = accounts else {
         return Err(ProgramError::NotEnoughAccountKeys);
@@ -333,13 +351,14 @@ pub fn close(program_id: &Address, accounts: &mut [AccountView], data: &[u8]) ->
     if !data.is_empty() {
         return Err(Error::BadInstruction.into());
     }
-    let latest_slot = latest_slot(program_id, latest)?;
+    let (latest_slot, latest_quorum) = latest_state(program_id, latest)?;
     let (slot, quorum_opener) = {
         let d = quorum.try_borrow()?;
         let q = Quorum::parse(quorum.owner().as_array(), &d).map_err(|_| Error::NotOwned)?;
         (q.slot(), *q.opener())
     };
-    if latest_slot <= slot {
+    if latest_slot < slot || (latest_slot == slot && quorum.address().as_array() == &latest_quorum)
+    {
         return Err(Error::TooEarly.into());
     }
     if opener.address().as_array() != &quorum_opener {
