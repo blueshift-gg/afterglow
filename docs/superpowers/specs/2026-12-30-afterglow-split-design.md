@@ -143,9 +143,17 @@ Changes:
 5. **Health.** `/health` returns 503 when the coordinator has not seen a new slot from its RPC for
    60 s or its fee payer is below its low-balance threshold; the body says which.
 
-One coordinator per network, each with its own fee payer, RPC and config. State stays in memory: a
-restart loses at most the last 640 slots of unfinalized signatures, which sidecars resend for any
-window still open.
+One coordinator per network, each with its own fee payer, RPC and config. State stays in memory
+(my call). Sidecars never re-sign, so to survive a coordinator restart:
+
+6. **Boot id.** Every coordinator response carries `boot_id` (random per process start). When a
+   sidecar sees it change, it re-posts the signatures it already made for windows less than 640
+   slots old (it keeps them next to its slot record). Re-posting an existing signature is not
+   re-signing: the double-sign guard is unchanged. A restart therefore costs nothing for any
+   checkpoint still open.
+
+The program rejects a whole `verify` batch if one key registered after the quorum's slot, so the
+coordinator drops such signers before batching (already on Leo's branch; keep it).
 
 ## 5. afterglow-api
 
@@ -160,8 +168,11 @@ never holds a key.
   history is rebuilt from the `open` and `verify` instructions, not from accounts.
 - **Coordinator stream.** `GET /v1/stream` from the network's coordinator, for checkpoints that are
   still collecting or final offchain only.
-- **Postgres** (one database per network, created in `blueshift-gg/infrastructure` like the
-  quantum audit database) stores indexed history so restarts don't re-scan the chain.
+- **Postgres** (one database per network) stores indexed history so restarts don't re-scan the
+  chain. The databases are added to `infrastructure/postgres/init-configmap.yaml` for new clusters;
+  on the running cluster init scripts don't re-run, so the same SQL is applied once by hand with
+  `kubectl exec` into the Postgres pod, written up as a runbook step in that repo's README.
+- **Backfill depth.** History starts at the v2 program upgrade on each network, not earlier.
 
 ### 5.2 Endpoints
 
@@ -202,8 +213,10 @@ against a local cluster with an equivocating leader; if it is not enough, the si
 design is updated before anything ships.
 
 - **Agave:** needs `--rpc-port` (bind it to localhost).
-- **Firedancer:** needs the `[rpc]` tile enabled. Firedancer's RPC serves `getAccountInfo` at
-  `finalized` commitment with object-form config, which is what the sidecar sends. An end-to-end
+- **Firedancer:** needs the `[rpc]` tile enabled. Firedancer's RPC serves every method the sidecar
+  calls: `getAccountInfo` at `finalized` commitment with object-form config, `getBlocks` and
+  `getGenesisHash` (`src/discof/rpc/fd_rpc_tile.c:2912-2926`). Its `finalized` bank is already its
+  root, so the rooted check is redundant there but harmless; the sidecar runs it on both clients. An end-to-end
   run against a Firedancer node is a release gate (Part 10).
 
 ### 6.2 What it keeps
@@ -214,6 +227,8 @@ slot twice across restarts (slot record written before the post), and exits if t
 ### 6.3 Changes
 
 - Replace catch-up with the baseline rule in 2.4 (snapshot boot).
+- Keep each signature made for the last 640 slots and re-post them when the coordinator's
+  `boot_id` changes (Part 4, item 6).
 - The rooted check in 6.1.
 - Log the lock hint (2.3).
 - `afterglow-sidecar status` prints the key's onchain state: registered slot, `bls_recovery`,
@@ -227,7 +242,8 @@ slot twice across restarts (slot record written before the post), and exits if t
 A new crate `service/` in `blueshift-gg/epoch-stakes-program`, next to the Rust crank, built on the
 same `epoch_stakes_sdk::client::EpochStakesClient`. No new repo and no published SDK. Its k8s
 manifests and deploy workflow live in that repo too, in the `is-solana-quantum-yet` layout
-(`k8s/base` + per-network overlays, image on ghcr, applied with the `KUBE_CONFIG` secret).
+(`k8s/base`, image on ghcr, applied with the `KUBE_CONFIG` secret; that repo has a single
+environment, so the per-network overlays are new and their layout is left to the builder).
 
 The GitHub Actions crank in `blueshift-gg/epoch-stakes-crank` stays for manual runs by anyone in
 the org: its schedule is removed and it keeps `workflow_dispatch`. Two automatic cranks would race
@@ -237,6 +253,10 @@ each other and pay for duplicate upload buffers.
 
 One process per network, `replicas: 1`, `strategy: Recreate` (two pods would race the same way).
 Each has its own crank keypair, RPC and sigmabuffer, so one network failing never touches another.
+The keys are new (my call), not the GitHub crank's: buffer seeds come from payer + epoch, so a
+manual GitHub run during a roll would otherwise share the pod's buffer. Setup deploys one
+sigmabuffer per new key (about 0.006 SOL each) and funds each key (about 1 SOL; the state accounts
+already exist on every network the GitHub crank serves). The GitHub crank keeps its own key.
 
 Loop:
 1. Read the clock epoch and `current`.
@@ -291,6 +311,10 @@ program, coordinator and sidecar in one commit. Separate repos would mean publis
 
 Migration order:
 1. Master already has Leo's review fixes (PR #1). Merge `feat/rooted-checkpoints` on top.
+   Afterglow targets Alpenglow clusters only (registration needs the vote account's BLS key). The
+   program is deployed on devnet only, with test data; message v2 goes there first, by in-place
+   upgrade or a new program id, whichever the builder finds cleaner given that `Latest` changes
+   size. Mainnet deploys happen only with Dean.
 2. Publish a real `solana-bls` version (crates.io has `0.0.0`, the README says `0.1.0`), then
    switch to it. Its latest commit removed the `std` feature: the client and server must use the
    hint API it now offers on host targets.
