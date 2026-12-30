@@ -21,6 +21,7 @@ Running the read-only API: see the [API guide](#api-guide).
 Program id: `Afterg1owgMvi2UpoXsuQUsFYPEXR7MXJQfv3T5B1xGQ`
 
 Current design: [docs/superpowers/specs/2026-12-30-afterglow-split-design.md](docs/superpowers/specs/2026-12-30-afterglow-split-design.md).
+Operating it: [runbooks](docs/ops/runbooks.md), [mainnet cost](docs/ops/cost-model.md), [upgrade authority proposal](docs/ops/upgrade-authority.md), [alert rules and dashboards](monitoring/). For auditors: [docs/audit](docs/audit/README.md).
 Original design (its message format and Geyser plugin are superseded): [docs/superpowers/specs/2026-12-27-afterglow-design.md](docs/superpowers/specs/2026-12-27-afterglow-design.md)
 
 ## What it proves and why you can trust it
@@ -653,8 +654,8 @@ Metrics (`afterglow_coordinator_*`): `attestations_accepted_total`,
 **Funding the payer.** The payer signs every transaction the coordinator sends.
 Per checkpoint: `open` plus about 12 `verify` transactions on mainnet
 (5,000 lamports each plus `priority_fee`), and the quorum's rent (about
-0.003 SOL) until `close` returns it about 640 slots later. Per registration: the `FalconKey` rent
-(1,122 bytes, about 0.0087 SOL at mainnet rent, never returned) plus the fee. Alert on
+0.0011 SOL) until `close` returns it about 640 slots later. Per registration: the `FalconKey` rent
+(1,122 bytes, about 0.0032 SOL at mainnet rent, never returned) plus the fee. Alert on
 `afterglow_coordinator_payer_balance_lamports` and on `tx_failures_total`. The
 first start also sends `init_latest` if `Latest` does not exist.
 

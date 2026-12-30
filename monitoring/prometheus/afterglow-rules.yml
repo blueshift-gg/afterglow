@@ -1,0 +1,145 @@
+# Alert rules for the coordinator, afterglow-api and epoch-stakes-service
+# (ours), and the sidecar (for validators to copy).
+#
+# Metrics are matched by name, so any job name works. `up` alerts expect the
+# jobs to be called afterglow-coordinator, afterglow-api, afterglow-sidecar and
+# epoch-stakes-service. What each alert asks for: docs/ops/runbooks.md.
+groups:
+  - name: afterglow-coordinator
+    rules:
+      - alert: AfterglowServiceDown
+        expr: up{job=~"afterglow-coordinator|afterglow-api|epoch-stakes-service"} == 0
+        for: 2m
+        labels: {severity: critical}
+        annotations:
+          summary: "{{ $labels.job }} ({{ $labels.instance }}) cannot be scraped"
+      # The wait covers the gap at an epoch boundary, until epoch-stakes has
+      # the new epoch.
+      - alert: AfterglowNotFinalizing
+        expr: increase(afterglow_coordinator_finalized_total[10m]) == 0
+        for: 10m
+        labels: {severity: critical}
+        annotations:
+          summary: "No checkpoint finalized for 20 minutes on {{ $labels.instance }}"
+          description: "Check /health, the payer, epoch-stakes, then how much stake is signing."
+      - alert: AfterglowPayerLow
+        expr: afterglow_coordinator_payer_balance_lamports < 3e9
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "Coordinator payer has {{ $value | humanize }} lamports (under 3 SOL)"
+      - alert: AfterglowPayerCritical
+        expr: afterglow_coordinator_payer_balance_lamports < 1e9
+        for: 1m
+        labels: {severity: critical}
+        annotations:
+          summary: "Coordinator payer is under 1 SOL; /health is red and finalizing will stop"
+      - alert: AfterglowFinalizeGiveups
+        expr: increase(afterglow_coordinator_finalize_giveups_total[30m]) > 0
+        labels: {severity: warning}
+        annotations:
+          summary: "The coordinator gave up on {{ $value | humanize }} checkpoints in 30 minutes"
+      - alert: AfterglowTransactionsFailing
+        expr: increase(afterglow_coordinator_tx_failures_total[15m]) > 10
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $value | humanize }} coordinator transactions failed in 15 minutes; each one paid its fee"
+      - alert: AfterglowFinalizingSlowly
+        expr: afterglow_coordinator_finalize_latency_slots > 256
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: "Checkpoints finalize {{ $value }} slots late; at 448 they expire"
+      - alert: AfterglowEquivocation
+        expr: increase(afterglow_coordinator_equivocations_total[1h]) > 0
+        labels: {severity: warning}
+        annotations:
+          summary: "A validator signed two messages for one slot"
+          description: "Two sidecars on one key, or nodes that disagree. The coordinator log names the vote."
+
+  - name: afterglow-api
+    rules:
+      - alert: AfterglowApiStreamDown
+        expr: afterglow_api_stream_up == 0
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "afterglow-api has lost the coordinator's stream"
+      - alert: AfterglowApiIndexLag
+        expr: afterglow_api_index_lag_seconds > 300
+        for: 2m
+        labels: {severity: critical}
+        annotations:
+          summary: "afterglow-api last reached the chain's tip {{ $value | humanizeDuration }} ago"
+
+  - name: epoch-stakes
+    rules:
+      # Its own /health allows 10 minutes into an epoch.
+      - alert: EpochStakesBehind
+        expr: epoch_stakes_lag_epochs > 0
+        for: 15m
+        labels: {severity: critical}
+        annotations:
+          summary: "epoch-stakes on {{ $labels.network }} is {{ $value }} epoch(s) behind; nothing can finalize"
+      - alert: EpochStakesChecksFailing
+        expr: epoch_stakes_last_success_age_seconds > 180
+        for: 2m
+        labels: {severity: warning}
+        annotations:
+          summary: "epoch-stakes-service on {{ $labels.network }} has had no successful check for {{ $value | humanizeDuration }}"
+
+  # For validators. Send these to your own alerting.
+  - name: afterglow-sidecar
+    rules:
+      - alert: AfterglowSidecarDown
+        expr: up{job="afterglow-sidecar"} == 0
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "The Afterglow sidecar on {{ $labels.instance }} is down; the validator itself is not affected"
+      - alert: AfterglowKeyTakeover
+        expr: afterglow_sidecar_pending_reregister == 1
+        labels: {severity: critical}
+        annotations:
+          summary: "Someone asked to replace this validator's Falcon key"
+          description: "If it was not you, your BLS key is in other hands: run disable-bls-recovery now."
+      - alert: AfterglowKeyMismatch
+        expr: afterglow_sidecar_key_mismatch == 1
+        for: 5m
+        labels: {severity: critical}
+        annotations:
+          summary: "The registered Falcon key is not the one this sidecar signs with"
+      - alert: AfterglowNotSigning
+        expr: increase(afterglow_sidecar_windows_signed[10m]) == 0
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "No checkpoint signed on {{ $labels.instance }} for 15 minutes; see /health"
+      - alert: AfterglowSourceDown
+        expr: afterglow_sidecar_source_down == 1
+        for: 3m
+        labels: {severity: warning}
+        annotations:
+          summary: "The Firedancer tap is not attached on {{ $labels.instance }}"
+          description: "After a Firedancer upgrade, rerun install.sh with --fd-src."
+      - alert: AfterglowBankHashMismatch
+        expr: increase(afterglow_sidecar_fd_bank_hash_mismatches[1h]) > 0
+        labels: {severity: critical}
+        annotations:
+          summary: "Firedancer rooted a block with another bank hash than it replayed; not signed"
+      - alert: AfterglowRootedCheckWaiting
+        expr: increase(afterglow_sidecar_rooted_check_waits[5m]) > 50
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "The node does not confirm checkpoint blocks as rooted on {{ $labels.instance }}"
+      - alert: AfterglowPostsRejected
+        expr: increase(afterglow_sidecar_posts_rejected[15m]) > 0
+        labels: {severity: warning}
+        annotations:
+          summary: "The coordinator rejected signatures from {{ $labels.instance }}; the log has the reason"
+      - alert: AfterglowPostsExpiring
+        expr: increase(afterglow_sidecar_posts_expired[15m]) > 3
+        labels: {severity: warning}
+        annotations:
+          summary: "Signatures from {{ $labels.instance }} are not reaching the coordinator in time"
