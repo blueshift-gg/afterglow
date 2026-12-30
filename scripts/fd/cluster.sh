@@ -25,8 +25,8 @@
 #              taken after that block (`fdrestart` does only the restart)
 #   afterglow  epoch-stakes crank and coordinator on the test validator's
 #              RPC, Falcon keys registered for both votes, and a sidecar
-#              each: `client = "agave"` on the test validator's RPC, and
-#              `client = "firedancer"` on afterglow-fd-tap alone (no RPC)
+#              each: afterglow-agave on the test validator's RPC, and
+#              afterglow-firedancer on afterglow-fd-tap alone (no RPC)
 #   watch N    until N consecutive checkpoints are `finalized` on
 #              /v1/checkpoints/{slot} with Firedancer's vote among the
 #              signers and needed for 60%
@@ -40,8 +40,8 @@
 #
 # Environment: WORK (default /root/afterglow-fd), AGAVE_BIN (solana 4.4.1
 # bin dir), FD_DIR (Firedancer checkout at afdbf90, built: firedancer-dev
-# and afterglow-fd-tap), AFTERGLOW (this repo, release builds of the
-# sidecar, coordinator and the e2e example), STAKES (epoch-stakes-program
+# and afterglow-fd-tap), AFTERGLOW (this repo, release builds of
+# afterglow-agave, afterglow-firedancer, the coordinator and the e2e example), STAKES (epoch-stakes-program
 # @ a14dd59, built). Ports: 28xxx for the test validator, coordinator and
 # sidecars; Firedancer's are in fd-join.toml (17999-19007), all on
 # 127.0.0.1. Firedancer uses the socket provider on lo: no XDP, no ethtool.
@@ -56,9 +56,11 @@ STAKES=${STAKES:-$WORK/epoch-stakes-program}
 C=$WORK/cluster
 FD=$(ls "$FD_DIR"/build/native/*/*/bin/firedancer-dev | head -1)
 TAP_BUILT=$(ls "$FD_DIR"/build/native/*/*/bin/afterglow-fd-tap | head -1)
-# The sidecar refuses a tap others could replace (spec 6.1), so prep installs
-# a root-owned 0755 copy; on a host of your own use /usr/local/bin. Never the
-# build tree.
+# afterglow-firedancer refuses a tap that is not root-owned and read-only
+# (spec 6.1), so prep installs a root-owned 0755 copy, which the sidecar runs
+# through its hidden --tap-path flag; on a host of your own,
+# scripts/install.sh puts it at /usr/local/libexec/afterglow. Never the build
+# tree.
 TAP=$WORK/bin/afterglow-fd-tap
 BIN=$AFTERGLOW/target/release
 RPC=http://127.0.0.1:28899
@@ -241,10 +243,10 @@ EOF
   # The test validator's authorized voter is its vote account keypair.
   for v in "fd $FD_VOTE $C/keys/fd-identity.json" "tv $TV_VOTE $C/ledger/vote-account-keypair.json"; do
     set -- $v
-    [ -f "$C/$1.falcon" ] || "$BIN/afterglow-sidecar" keygen --out "$C/$1.falcon" >/dev/null
+    [ -f "$C/$1.falcon" ] || "$BIN/afterglow-agave" keygen --out "$C/$1.falcon" >/dev/null
     [ -f "$C/$1.registered" ] && continue
     deadline=$((SECONDS + 1800))
-    until "$BIN/afterglow-sidecar" register --voter "$3" --vote "$2" --falcon "$C/$1.falcon" \
+    until "$BIN/afterglow-agave" register --voter "$3" --vote "$2" --falcon "$C/$1.falcon" \
             --coordinator "$COORD" >>"$LOGS/register-$1.log" 2>&1; do
       [ "$SECONDS" -lt "$deadline" ] || { echo "registering $1 timed out" >&2; exit 1; }
       sleep 5
@@ -267,13 +269,11 @@ coordinator = "$COORD"
 vote = "$FD_VOTE"
 falcon_key = "$C/fd.falcon"
 genesis_hash = "$GENESIS"
-client = "firedancer"
-fd_tap_path = "$TAP"
 fd_config_path = "$CFG"
 metrics_bind = "127.0.0.1:28181"
 EOF
-  RUST_LOG=info start sidecar-tv "$BIN/afterglow-sidecar" run --config "$C/sidecar-tv.toml"
-  RUST_LOG=info start sidecar-fd "$BIN/afterglow-sidecar" run --config "$C/sidecar-fd.toml"
+  RUST_LOG=info start sidecar-tv "$BIN/afterglow-agave" run --config "$C/sidecar-tv.toml"
+  RUST_LOG=info start sidecar-fd "$BIN/afterglow-firedancer" run --config "$C/sidecar-fd.toml" --tap-path "$TAP"
   log "afterglow: coordinator $COORD, sidecars up"
   ;;
 watch)
@@ -284,7 +284,7 @@ restart)
   log "restarting firedancer's sidecar (signed so far: $(signed "$new" | tr '\n' ' '))"
   stop sidecar-fd
   mv "$new" "$old"
-  RUST_LOG=info start sidecar-fd "$BIN/afterglow-sidecar" run --config "$C/sidecar-fd.toml"
+  RUST_LOG=info start sidecar-fd "$BIN/afterglow-firedancer" run --config "$C/sidecar-fd.toml" --tap-path "$TAP"
   wait_for "a signature after the restart" 300 '[ -n "$(signed "$new")" ]'
   mark=$(plain "$new" | sed -n 's/.*newest slot signed before mark=Some(\([0-9]*\)).*/\1/p' | head -1)
   base=$(plain "$new" | sed -n 's/.*new session.*baseline=\([0-9]*\).*/\1/p' | head -1)

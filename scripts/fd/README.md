@@ -26,7 +26,7 @@ git checkout v26.12.2 && git submodule update --init --recursive
 /path/to/afterglow/firedancer-tap/build.sh .   # cluster.sh prep installs it root-owned
 # In this repository (and epoch-stakes-program @ a14dd59, built):
 scripts/check-sbf-frames.sh
-cargo build --release -p afterglow-sidecar -p afterglow-coordinator --bins
+cargo build --release -p afterglow-agave -p afterglow-firedancer -p afterglow-coordinator --bins
 cargo build --release -p afterglow-client --example e2e
 scripts/fd/cluster.sh all      # every step, then down; non-zero unless all checks pass
 ```
@@ -39,7 +39,8 @@ twice. The test validator (Agave 4.4.1,
 `--alpenglow`) is the bootstrap and serves the coordinator and crank;
 Firedancer joins it over gossip from its snapshot and gets 900,000 SOL of
 stake (47% once active), so every checkpoint needs both. Firedancer's
-sidecar has `client = "firedancer"` and no `rpc`. `watch` reads each
+sidecar is `afterglow-firedancer`, with no `rpc` (and the test validator's is
+`afterglow-agave`). `watch` reads each
 finalized checkpoint from `/v1/checkpoints/{slot}` and counts it only if
 Firedancer's sidecar signed it and the other stake is under 60%.
 
@@ -113,9 +114,9 @@ record was ever written. An earlier hand-run session (baseline 505, restart at
 ## Running the first try
 
 ```sh
-cargo build --release -p afterglow-sidecar
+cargo build --release -p afterglow-agave
 scripts/fd/run.sh <firedancer>/build/native/gcc/*/bin/firedancer-dev \
-  target/release/afterglow-sidecar /root/afterglow-fd
+  target/release/afterglow-agave /root/afterglow-fd
 ```
 
 [`fd.toml`](fd.toml) keeps the node off the defaults a shared host often uses:

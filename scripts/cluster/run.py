@@ -20,7 +20,7 @@ profile = os.getenv("PROFILE", "release")
 stakes = Path(os.environ["EPOCH_STAKES_DIR"]).resolve() / "target"
 crank = stakes / profile / "epoch-stakes-crank"
 coordinator = target / profile / "afterglow-coordinator"
-sidecar = target / profile / "afterglow-sidecar"
+sidecar = target / profile / "afterglow-agave"
 cluster = Path(sys.argv[1]).resolve()
 work = Path(tempfile.mkdtemp(prefix="afterglow-cluster-")).resolve()
 print("Work directory", work, flush=True)
@@ -279,7 +279,7 @@ def run():
     # Sidecars 1-3 posted after one of their signatures finalized, so the
     # coordinator told them to lock their keys (0 only if it posted again
     # before it was stopped).
-    hint = "lock it against BLS takeover: afterglow-sidecar disable-bls-recovery"
+    hint = "lock it against BLS takeover: afterglow-agave disable-bls-recovery"
     hinted = [i for i in range(4) if hint in (work / f"sidecar-{i}.log").read_text()]
     assert {1, 2, 3} <= set(hinted), hinted
     print("Lock prompt logged by sidecars", hinted, flush=True)

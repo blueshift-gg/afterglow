@@ -197,16 +197,98 @@ would close the gap.
 
 ## Operator guide
 
-`afterglow-sidecar` runs next to an unmodified validator. One binary serves
-both clients; `client` in the config picks how it learns what its node
-rooted (spec 6.1):
+The sidecar runs next to an unmodified validator. There is one binary per
+client; build and install the one your node runs. They share everything
+that keeps a signature safe (sessions, the rooted check, the slot record,
+kept posts, the key commands) and differ only in how they learn what their
+node rooted (spec 6.1):
 
-- **Agave** (`client = "agave"`, the default): the node's JSON-RPC. Start
-  the validator with `--rpc-port` and keep RPC on localhost
-  (`--rpc-bind-address 127.0.0.1`). Described below.
-- **Firedancer** (`client = "firedancer"`): `afterglow-fd-tap`, which reads
-  the replay tile's rooted blocks from Firedancer's shared memory,
-  read-only. No RPC needed. See [Firedancer](#firedancer) below.
+- **`afterglow-agave`**: the node's JSON-RPC. Start the validator with
+  `--rpc-port` and keep RPC on localhost (`--rpc-bind-address 127.0.0.1`).
+  Config `/etc/afterglow/agave.toml`. Described below.
+- **`afterglow-firedancer`**: `afterglow-fd-tap`, which reads the replay
+  tile's rooted blocks from Firedancer's shared memory, read-only. No RPC
+  needed. Config `/etc/afterglow/firedancer.toml`. See
+  [Firedancer](#firedancer) below.
+
+The Afterglow program is `Afterg1owgMvi2UpoXsuQUsFYPEXR7MXJQfv3T5B1xGQ` on
+mainnet-beta, devnet, testnet and edgenet (see [Deployments](#deployments)).
+Each cluster has its own coordinator and genesis hash:
+
+| Cluster | `genesis_hash` | Public RPC (Firedancer's optional `rpc` only) |
+|---|---|---|
+| mainnet-beta | `5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d` | `https://api.mainnet-beta.solana.com` |
+| devnet | `EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG` | `https://api.devnet.solana.com` |
+| testnet | `4uhcVJyU9pJkvQyS88uRDiswHXSCkY3zQawwpjk2NsNY` | `https://api.testnet.solana.com` |
+| edgenet | `AE5oKD8UMTERYvmqBFaUepp6YFXUHzaeZfsxm4swKqFC` | `https://edgenet.solana.com` |
+
+### Install and run (systemd)
+
+On the validator's host (Linux, systemd), from a clone of this repository,
+with a Rust toolchain for the user running `sudo`. `install.sh` builds the
+binary, creates the service user and directories, installs the example
+config (never over an existing one) and the systemd unit, runs `check`, and
+prints these same next steps. It does not start anything. `--dry-run`
+prints every action and file without changing anything.
+
+**Agave**, as a dedicated `afterglow` user:
+
+```sh
+sudo scripts/install.sh agave
+sudoedit /etc/afterglow/agave.toml            # coordinator, vote, genesis_hash, rpc (your node)
+sudo -u afterglow afterglow-agave keygen --out /var/lib/afterglow/falcon.key
+sudo afterglow-agave register --voter <authorized-voter.json> --vote <VOTE> \
+  --falcon /var/lib/afterglow/falcon.key --coordinator <COORDINATOR URL>
+sudo systemctl edit --full afterglow-agave    # After=: your validator's unit
+sudo -u afterglow afterglow-agave check       # every line "ok"
+sudo systemctl enable --now afterglow-agave
+journalctl -u afterglow-agave -f
+```
+
+**Firedancer**, as the validator's own user (the `user` in its Firedancer
+config; never root). `--fd-src` is your Firedancer checkout **at the exact
+commit the validator runs**, built (`./deps.sh` and `make`); the tap is
+built there and installed root-owned at
+`/usr/local/libexec/afterglow/afterglow-fd-tap`:
+
+```sh
+sudo scripts/install.sh firedancer --fd-src ~/firedancer --user <validator user>
+sudoedit /etc/afterglow/firedancer.toml       # coordinator, vote, genesis_hash, fd_config_path
+sudo -u <validator user> afterglow-firedancer keygen --out /var/lib/afterglow/falcon.key
+sudo afterglow-firedancer register --voter <authorized-voter.json> --vote <VOTE> \
+  --falcon /var/lib/afterglow/falcon.key --coordinator <COORDINATOR URL>
+sudo systemctl edit --full afterglow-firedancer   # After=: your validator's unit
+sudo -u <validator user> afterglow-firedancer check   # starts the tap once, then stops it
+sudo systemctl enable --now afterglow-firedancer
+journalctl -u afterglow-firedancer -f
+```
+
+Rerun `install.sh` to upgrade (and with `--fd-src` after every Firedancer
+upgrade: the tap must match the validator's commit). The units
+(`packaging/systemd/`) run `Restart=always` with `NoNewPrivileges`,
+`ProtectSystem=strict`, `ProtectHome`, `PrivateTmp` and only
+`/var/lib/afterglow` writable; they log to the journal. Example configs with
+every key explained are in `packaging/config/`. If the validator's config or
+ledger is under `/home`, the Firedancer unit needs `ProtectHome=read-only`
+(`install.sh` sets it when the config is there).
+
+**`check`** verifies everything `run` needs and signs nothing: the config
+parses, the key files are a matching Falcon-512 pair, the key's directory
+takes a new file and its slot record parses, no sidecar holds the lock,
+the source works (Agave: RPC answers and is on `genesis_hash`'s cluster;
+Firedancer: the tap and the validator's config pass the trust checks, the
+tap starts, says hello and reports `genesis_hash`, then is stopped), the
+coordinator answers `/v1/boot`, and the vote's `FalconKey` holds the local
+key (`unknown`, not a failure, with no `rpc`). It prints one line per check
+and exits non-zero if any failed. Run it as the service user: the lock
+check fails while the service itself runs.
+
+**From `afterglow-sidecar`.** That binary is gone. Its config is refused
+with a message naming the binary it belongs to: rename `server` to
+`coordinator`, drop `client` (and `fd_tap_path`: the tap's path is fixed),
+and move the file to `/etc/afterglow/agave.toml` or
+`/etc/afterglow/firedancer.toml`. The key, slot record and kept posts stay
+valid where they are; `falcon_key` points at them.
 
 The `agave` adapter calls only `getAccountInfo` (`SlotHashes`, at `finalized`),
 `getBlocks` (at `finalized`) and `getGenesisHash`, plus `getAccountInfo` on
@@ -239,8 +321,8 @@ closing block. If not, it signs nothing that poll and retries on the next.
 
 Firedancer's RPC tile answers HTTP 501 to `getBlocks` (and to most methods
 that write or scan), so the `agave` path cannot run there: its rooted check
-never passes and it signs nothing. With `client = "firedancer"` the sidecar
-runs `afterglow-fd-tap --config <validator config> tap` instead. The tap
+never passes and it signs nothing. `afterglow-firedancer` runs
+`afterglow-fd-tap --config <validator config> tap` instead. The tap
 rebuilds the validator's topology from its config like `firedancer monitor`,
 maps the replay tile's `replay_out` link read-only (the pages are mapped
 `PROT_READ`) and polls it as an unregistered consumer, so the validator
@@ -262,33 +344,39 @@ was compiled with, and refuses to attach to another commit or topology
 layout). Rebuild it whenever you upgrade Firedancer:
 
 ```sh
-# in your Firedancer checkout, after its ./deps.sh, as for the validator:
-bin=$(/path/to/afterglow/firedancer-tap/build.sh .)   # prints the binary's path
-sudo install -o root -g root -m 0755 "$bin" /usr/local/bin/afterglow-fd-tap
+# What `scripts/install.sh firedancer --fd-src <checkout>` does for the tap:
+bin=$(/path/to/afterglow/firedancer-tap/build.sh <checkout>)   # prints the binary's path
+sudo install -d -o root -g root -m 0755 /usr/local/libexec/afterglow
+sudo install -o root -g root -m 0755 "$bin" /usr/local/libexec/afterglow/afterglow-fd-tap
 ```
 
 `build.sh` copies `firedancer-tap/` to `src/app/afterglow-fd-tap/` and runs
-`make afterglow-fd-tap`; nothing else in the checkout changes. Run the
-sidecar as root or as the validator's user (the tap must read the
-validator's hugetlbfs files; it drops to the validator's user after
-mapping them). The validator needs no RPC tile for the sidecar.
+`make afterglow-fd-tap`; nothing else in the checkout changes. Run
+`afterglow-firedancer` as the validator's user (the tap must read the
+validator's hugetlbfs files). The validator needs no RPC tile for the
+sidecar.
 
-The sidecar signs whatever the tap reports, so **install the tap
-root-owned and read-only, and never point `fd_tap_path` at the build
-tree.** At startup the sidecar resolves symlinks and refuses a tap that is
-not owned by root or the sidecar's user, is writable by group or others,
-or sits under a directory (up to `/`) with either fault. The tap logs to
-stderr only (the sidecar's log); it never writes the validator's
-`[log] path`. To keep its own log file, pass `--log-path` when running it
-by hand.
+The sidecar signs whatever the tap reports, so the tap has **one fixed
+path, `/usr/local/libexec/afterglow/afterglow-fd-tap`**, which no config key
+changes, and it must be **owned by root** and read-only. At startup (and in
+`check`) the sidecar resolves symlinks and refuses a tap that is not owned
+by root (a tap the validator's user owns could be replaced by that user),
+is writable by group or others, or sits under a directory, up to `/`, with
+either fault. The validator's Firedancer config (`fd_config_path`) gets the
+same check, except that the validator's user may own it: it names the
+workspace and `genesis.bin` the tap reads, so whoever can write it could
+point the tap at a forged workspace. The tap logs to stderr only (the
+sidecar's journal); it never writes the validator's `[log] path`. To keep
+its own log file, pass `--log-path` when running it by hand. A tap that
+fails, or cannot be started, is restarted after 3 s, doubling to 60 s, and
+the wait is logged once.
 
 ```toml
-client = "firedancer"
-fd_tap_path = "/usr/local/bin/afterglow-fd-tap"   # root-owned, 0755
+# /etc/afterglow/firedancer.toml: the shared keys (below), and
 fd_config_path = "/etc/firedancer/config.toml"   # the validator's own config
-# rpc = "http://127.0.0.1:8899"   # optional: any RPC of the cluster, read only
-#                                 # for the FalconKey alarm (pending
-#                                 # re-registration, key mismatch)
+# rpc = "https://api.devnet.solana.com"   # optional: any RPC of the cluster, read only
+#                                         # for the FalconKey alarm (pending
+#                                         # re-registration, key mismatch)
 ```
 
 Tested with Firedancer v26.12.2 (`afdbf90`), full client, Alpenglow, in a
@@ -328,25 +416,26 @@ finalized slot trails the processed one the coordinator counts). A 422
 moved past it: it is logged at info level and counted in `posts_stale`. Any
 other 4xx is a permanent rejection: it is logged at error level and not retried.
 
-```sh
-cargo build --release -p afterglow-sidecar
-```
-
-Getting started:
+Both binaries have the same key commands; `afterglow-agave` is shown below,
+and `afterglow-firedancer` takes the same arguments. By hand, without
+`install.sh`:
 
 ```sh
+cargo build --release -p afterglow-agave        # or -p afterglow-firedancer
+
 # 1. A Falcon-512 key: secret at falcon.key, public at falcon.key.pub (raw PQClean bytes).
-afterglow-sidecar keygen --out /etc/afterglow/falcon.key
+afterglow-agave keygen --out /var/lib/afterglow/falcon.key
 
 # 2. Register it, authorized by the vote account's Alpenglow BLS key (derived from the
 #    authorized voter keypair). The coordinator submits and pays for the transaction.
-afterglow-sidecar register --voter voter.json --vote <VOTE> \
-  --falcon /etc/afterglow/falcon.key --coordinator <URL>
+afterglow-agave register --voter voter.json --vote <VOTE> \
+  --falcon /var/lib/afterglow/falcon.key --coordinator <URL>
 #    Or sign offline and let anyone submit the JSON to POST /v1/registrations:
-afterglow-sidecar register --voter voter.json --vote <VOTE> --falcon falcon.key --out reg.json
+afterglow-agave register --voter voter.json --vote <VOTE> --falcon falcon.key --out reg.json
 
-# 3. Run it (default command; default config /etc/afterglow/sidecar.toml).
-afterglow-sidecar run --config /etc/afterglow/sidecar.toml
+# 3. Check, then run (the default command; default config /etc/afterglow/agave.toml).
+afterglow-agave check --config /etc/afterglow/agave.toml
+afterglow-agave run --config /etc/afterglow/agave.toml
 ```
 
 The coordinator only registers votes in the current epoch's stake set (404
@@ -363,10 +452,10 @@ coordinator (they read the `FalconKey` counter over `--rpc` and refuse to sign i
 `--falcon` is not the registered key):
 
 ```sh
-afterglow-sidecar rotate --falcon falcon.key --new-falcon new.key --vote <VOTE> --coordinator <URL> --rpc <RPC>
-afterglow-sidecar disable-bls-recovery --falcon falcon.key --vote <VOTE> --coordinator <URL> --rpc <RPC>
-afterglow-sidecar enable-bls-recovery  --falcon falcon.key --vote <VOTE> --coordinator <URL> --rpc <RPC>
-afterglow-sidecar cancel-reregister    --falcon falcon.key --vote <VOTE> --coordinator <URL> --rpc <RPC>
+afterglow-agave rotate --falcon falcon.key --new-falcon new.key --vote <VOTE> --coordinator <URL> --rpc <RPC>
+afterglow-agave disable-bls-recovery --falcon falcon.key --vote <VOTE> --coordinator <URL> --rpc <RPC>
+afterglow-agave enable-bls-recovery  --falcon falcon.key --vote <VOTE> --coordinator <URL> --rpc <RPC>
+afterglow-agave cancel-reregister    --falcon falcon.key --vote <VOTE> --coordinator <URL> --rpc <RPC>
 ```
 
 A lost Falcon key (only while BLS recovery is enabled) is replaced with the
@@ -374,8 +463,8 @@ voter's BLS key, in two steps two full epochs apart (a request in epoch `E`
 finishes from `E + 3`):
 
 ```sh
-afterglow-sidecar request-reregister --voter voter.json --vote <VOTE> --new-falcon new.key --coordinator <URL> --rpc <RPC>
-afterglow-sidecar finish-reregister  --vote <VOTE> --new-falcon new.key --coordinator <URL>
+afterglow-agave request-reregister --voter voter.json --vote <VOTE> --new-falcon new.key --coordinator <URL> --rpc <RPC>
+afterglow-agave finish-reregister  --vote <VOTE> --new-falcon new.key --coordinator <URL>
 ```
 
 `--new-falcon` reads only `new.key.pub`, so the new secret key need not be
@@ -403,16 +492,17 @@ finalized quorums (`Quorum::has_signed`). Once disabled, only `rotate` (signed
 by the current Falcon key) changes the key, and a lost Falcon key is
 unrecoverable. Back up `falcon.key` before you disable it.
 
-Config (TOML):
+Config (TOML), `/etc/afterglow/agave.toml`; `firedancer.toml` has the same
+keys with `rpc` optional, plus `fd_config_path` (above). Unknown keys are
+refused.
 
 ```toml
 coordinator = "https://afterglow.example.com"
 vote = "<vote account>"
-falcon_key = "/etc/afterglow/falcon.key"       # public key at falcon.key.pub
-rpc = "http://127.0.0.1:8899"                  # your own node (agave)
+falcon_key = "/var/lib/afterglow/falcon.key"   # public key at falcon.key.pub
+rpc = "http://127.0.0.1:8899"                  # your own node (required for agave)
 genesis_hash = "<base58>"                      # startup and signing fail if the node disagrees
 metrics_bind = "127.0.0.1:9464"                # /health and /metrics (this default)
-client = "agave"                               # or "firedancer", with fd_tap_path and fd_config_path
 ```
 
 Metrics (`afterglow_sidecar_*`): `windows_signed`, `posts_ok`,
@@ -445,14 +535,14 @@ quorum while its key still has BLS recovery on), the sidecar logs at warn
 level, once per run:
 
 ```
-Falcon key proven onchain; lock it against BLS takeover: afterglow-sidecar disable-bls-recovery --key /etc/afterglow/falcon.key --vote <VOTE> --coordinator <URL> --rpc <RPC URL>
+Falcon key proven onchain; lock it against BLS takeover: afterglow-agave disable-bls-recovery --key /var/lib/afterglow/falcon.key --vote <VOTE> --coordinator <URL> --rpc <RPC URL>
 ```
 
-Locking stays a manual step: a locked key that is lost cannot be recovered
+(`afterglow-firedancer` names itself.) Locking stays a manual step: a locked key that is lost cannot be recovered
 (see the [BLS recovery advice](#operator-guide) above, and back up the key
 first).
 
-`afterglow-sidecar status --config <path>` reads the vote's `FalconKey` over
+`afterglow-agave status` (or `afterglow-firedancer status`) reads the vote's `FalconKey` over
 `rpc` and prints:
 
 ```
@@ -741,14 +831,16 @@ the remaining `ceil(bitmapLen / 8)` bytes.
 ```
 scripts/check-sbf-frames.sh        # cargo build-sbf --arch v3 in program/, fails on stack-frame overflows
 cargo test --workspace
-cargo build --release -p afterglow-coordinator -p afterglow-sidecar
+cargo build --release -p afterglow-coordinator -p afterglow-agave -p afterglow-firedancer
 ```
 
 CI (`.github/workflows/ci.yml`, on pushes to master and on pull requests) runs
 the SBF build and `cargo test --workspace` (Agave v4.4.1, platform-tools
-v1.57), clippy with `-D warnings`, rustfmt on every crate except `program/`,
+v1.57), clippy with `-D warnings` (on the workspace and on each sidecar binary
+alone), rustfmt on every crate except `program/`,
 the IDL check, a compile check of the Firedancer tap against the headers of the
-pinned Firedancer commit (no link), and shellcheck on the scripts.
+pinned Firedancer commit (no link), shellcheck on the scripts, both
+`install.sh --dry-run`s and `systemd-analyze verify` on the units.
 
 ## Deployments
 
@@ -788,7 +880,7 @@ local Alpenglow test validator, `scripts/cluster/run.py` runs it on
 ```sh
 # Prerequisites: the program, the release binaries and epoch-stakes @ a14dd59.
 scripts/check-sbf-frames.sh
-cargo build --release -p afterglow-coordinator -p afterglow-sidecar
+cargo build --release -p afterglow-coordinator -p afterglow-agave
 cargo build --release -p afterglow-client --example e2e
 git clone https://github.com/blueshift-gg/epoch-stakes-program && cd epoch-stakes-program
 git checkout a14dd59
@@ -807,9 +899,9 @@ at their real addresses; `e2e local-setup` creates 4 BLS vote accounts
 (`InitializeAccountV2`, each with its own node identity and 100 SOL) with
 75,000 SOL of stake each and waits for it to activate; the epoch-stakes crank
 runs with `--watch 3`; the coordinator runs with a fresh payer; each validator
-gets a Falcon key from `afterglow-sidecar keygen`, registers through the
-coordinator (`afterglow-sidecar register --coordinator`, retried until the crank has
-published the epoch) and runs `afterglow-sidecar run`.
+gets a Falcon key from `afterglow-agave keygen`, registers through the
+coordinator (`afterglow-agave register --coordinator`, retried until the crank has
+published the epoch) and runs `afterglow-agave run`.
 The script then polls `GET /v1/latest` and finally writes the coordinator's and
 sidecars' metrics and `e2e report` (every transaction the coordinator's payer
 sent, with instruction, size and CU).

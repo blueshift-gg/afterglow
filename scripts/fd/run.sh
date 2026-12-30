@@ -2,10 +2,10 @@
 # Firedancer RPC check for the Afterglow sidecar, on a shared x86 Linux host
 # (run as root). Starts a single-node Firedancer development cluster
 # (`firedancer-dev dev`, full client, socket networking on loopback), records
-# the answers to the RPC calls the sidecar makes, runs `afterglow-sidecar run`
+# the answers to the RPC calls the sidecar makes, runs `afterglow-agave run`
 # against it, restarts the sidecar once, then puts the host back as it was.
 #
-# Usage: scripts/fd/run.sh <firedancer-dev> <afterglow-sidecar> [work-dir]
+# Usage: scripts/fd/run.sh <firedancer-dev> <afterglow-agave> [work-dir]
 #
 #   work-dir         default /root/afterglow-fd; everything stays under it
 #   SIDECAR_SECONDS  first sidecar run, default 150 (its /health goes red
@@ -28,8 +28,8 @@
 # The other configure stages (ethtool, irq, cpuset, kworkers, hyperthreads,
 # ...) are never run, nor is XDP: fd.toml selects the socket provider on lo.
 set -euo pipefail
-FD=$(realpath "${1:?usage: run.sh <firedancer-dev> <afterglow-sidecar> [work-dir]}")
-SIDECAR=$(realpath "${2:?usage: run.sh <firedancer-dev> <afterglow-sidecar> [work-dir]}")
+FD=$(realpath "${1:?usage: run.sh <firedancer-dev> <afterglow-agave> [work-dir]}")
+SIDECAR=$(realpath "${2:?usage: run.sh <firedancer-dev> <afterglow-agave> [work-dir]}")
 WORK=${3:-/root/afterglow-fd}
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SIDECAR_SECONDS=${SIDECAR_SECONDS:-150}

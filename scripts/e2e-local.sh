@@ -40,7 +40,7 @@ STAKES_SO=$EPOCH_STAKES_DIR/target/deploy/epoch_stakes_program.so
 NAMES="val0 val1 val2 val3 bootstrap"
 mkdir -p "$KEYS" "$LOGS"
 
-for f in "$CRANK" "$STAKES_SO" "$BIN/afterglow-coordinator" "$BIN/afterglow-sidecar" "$E2E" \
+for f in "$CRANK" "$STAKES_SO" "$BIN/afterglow-coordinator" "$BIN/afterglow-agave" "$E2E" \
          "$ROOT/target/deploy/afterglow_program.so"; do
   [ -e "$f" ] || { echo "missing $f (build first, see README)" >&2; exit 1; }
 done
@@ -104,8 +104,8 @@ PIDS+=($!)
 # rest of local-votes.txt.
 i=0; reg_deadline=$((SECONDS + TIMEOUT))
 while read -r name vote voter; do
-  "$BIN/afterglow-sidecar" keygen --out "$KEYS/$name.falcon" </dev/null >/dev/null
-  until "$BIN/afterglow-sidecar" register --voter "$voter" --vote "$vote" \
+  "$BIN/afterglow-agave" keygen --out "$KEYS/$name.falcon" </dev/null >/dev/null
+  until "$BIN/afterglow-agave" register --voter "$voter" --vote "$vote" \
           --falcon "$KEYS/$name.falcon" --coordinator "$COORDINATOR" </dev/null >>"$LOGS/register-$name.log" 2>&1; do
     kill -0 "${PIDS[0]}" 2>/dev/null || { echo "validator exited:" >&2; tail -20 "$LOGS/validator.out" >&2; exit 1; }
     [ "$SECONDS" -lt "$reg_deadline" ] || { log "registering $name timed out after $TIMEOUT s"; tail -5 "$LOGS/register-$name.log" >&2; exit 1; }
@@ -120,7 +120,7 @@ rpc = "$RPC"
 genesis_hash = "$GENESIS"
 metrics_bind = "127.0.0.1:$((COORDINATOR_PORT + 1 + i))"
 EOF
-  "$BIN/afterglow-sidecar" run --config "$WORK/sidecar-$name.toml" </dev/null >"$LOGS/sidecar-$name.log" 2>&1 &
+  "$BIN/afterglow-agave" run --config "$WORK/sidecar-$name.toml" </dev/null >"$LOGS/sidecar-$name.log" 2>&1 &
   PIDS+=($!)
   i=$((i + 1))
 done <"$KEYS/local-votes.txt"

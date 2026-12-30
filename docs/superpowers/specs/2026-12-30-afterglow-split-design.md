@@ -25,7 +25,7 @@ with one job each, so each can be run, monitored and released on its own:
 | `epoch-stakes-service` | Keeps the epoch-stakes program current on each network | Blueshift k8s, one pod per network |
 | `afterglow-program` | Falcon key registry authorized by BLS; stake-weighted Falcon quorums; `Latest` | Onchain |
 | `afterglow-coordinator` | Takes signatures, finalizes offchain at 60%, then onchain; live stream | Blueshift k8s, one per network |
-| `afterglow-sidecar` | Signs its own node's finalized bank hashes; key commands | Next to each validator (Agave or Firedancer) |
+| `afterglow-agave`, `afterglow-firedancer` | Sign their own node's finalized bank hashes; key commands (the sidecar, one binary per client) | Next to each validator (Agave or Firedancer) |
 | `afterglow-api` | History and state of checkpoints, validators, keys, BLS recovery | Blueshift k8s, one per network |
 
 ## 2. The guarantee
@@ -234,7 +234,9 @@ never holds a key.
 ## 6. afterglow-sidecar
 
 One sidecar for both clients: Leo's `feat/rooted-checkpoints` sidecar, with one checkpoint source
-(adapter) per client, chosen by `client = "agave" | "firedancer"` (default `agave`).
+(adapter) per client. It ships as two binaries, `afterglow-agave` and `afterglow-firedancer`, over
+one library crate (`sidecar/`, `afterglow-sidecar`) that holds every shared rule; each binary adds
+its own config and adapter (cargo features), so it contains only its own.
 
 ### 6.1 How it gets what to sign
 
@@ -315,15 +317,19 @@ the genesis the validator booted from (its genesis tile loads it and checks
 file means no genesis in `hello`, and the sidecar never signs.
 
 `/health` is red while the tap is down, when no root advanced for 30 s, or when signing is stuck.
-A failed tap is restarted after 3 s, doubling to at most 60 s; a tap that says hello and delivers a
-root resets the delay. `rpc` is optional with `client = "firedancer"`: it is read only for the
+A failed tap, or one that cannot be started, is restarted after 3 s, doubling to at most 60 s (the
+wait is logged once); a tap that says hello and delivers a root resets the delay. `rpc` is optional
+for `afterglow-firedancer`: it is read only for the
 FalconKey alarm and `status` (which reports that part as unavailable without it).
 
-The tap is a trust boundary: the sidecar typically runs as root and signs what the tap reports. At
-startup it refuses an `fd_tap_path` that, after resolving symlinks, is not owned by root or the
-sidecar's user, is writable by group or others, or sits under a directory (up to `/`) with those
-faults; a root-owned sticky directory such as `/tmp` is allowed. Install it with `install -o root
--g root -m 0755`, not from the build tree. The tap drops to the validator's uid/gid after joining
+The tap is a trust boundary: the sidecar signs what the tap reports. It runs from the fixed path
+`/usr/local/libexec/afterglow/afterglow-fd-tap` (6.4), and at startup the sidecar refuses it if,
+after resolving symlinks, it is not owned by root (the sidecar runs as the validator's user, so a
+tap that user owns is not trusted), is writable by group or others, or sits under a directory (up
+to `/`) with those faults; a root-owned sticky directory such as `/tmp` is allowed. The validator's
+config (`fd_config_path`), which names the workspace and genesis the tap reads, gets the same check,
+owned by root or the sidecar's user. Install the tap with `install -o root -g root -m 0755` (as
+`scripts/install.sh` does), not from the build tree. The tap drops to the validator's uid/gid after joining
 the workspace, and logs to stderr only (or to its own `--log-path`); it never opens the validator's
 `[log] path`, which Firedancer's `fd_main` would (appending to the validator's log, or for `"-"`
 writing to stdout, the record stream). Strings from the tap are stripped of control characters
@@ -345,10 +351,38 @@ slot twice across restarts (slot record written before the post), and exits if t
   `boot_id` changes (Part 4, item 7).
 - The rooted check in 6.1, and the `firedancer` adapter (tap) in 6.1.
 - Log the lock hint (2.3).
-- `afterglow-sidecar status` prints the key's onchain state: registered slot, `bls_recovery`,
+- `status` prints the key's onchain state: registered slot, `bls_recovery`,
   pending re-registration, and the last checkpoint it signed that finalized.
-- The names `afterglow-agave` and `afterglow-firedancer` are not used: one binary, one config,
-  with `client` choosing the adapter.
+- One binary per client, `afterglow-agave` and `afterglow-firedancer` (2026-12-30, at the user's
+  request; this reverses the earlier "one binary, one config" line). Build the one your node runs.
+  An `afterglow-sidecar` config (`client`, `server` or `fd_tap_path`) is refused with a message
+  naming the right binary. The `afterglow-sidecar` binary is removed (nothing ran it in
+  production).
+
+### 6.4 Packaging
+
+- Configs: `/etc/afterglow/agave.toml` (`coordinator`, `vote`, `falcon_key`, `genesis_hash`, `rpc`
+  required, `metrics_bind`) and `/etc/afterglow/firedancer.toml` (the same with `rpc` optional, plus
+  `fd_config_path`). Unknown keys are refused. Examples in `packaging/config/`, listing the four
+  clusters (mainnet-beta, devnet, testnet, edgenet) the program is deployed on.
+- The tap has one fixed path, `/usr/local/libexec/afterglow/afterglow-fd-tap`. No config key moves
+  it (a hidden flag does, for tests and throwaway installs). It must be root-owned and read-only,
+  up to `/`: the Firedancer sidecar runs as the validator's user, so a tap that user owns is not
+  trusted. `fd_config_path` gets the same check but may also be owned by the validator's user. The
+  tap checks its build commit against the validator's bootinfo.
+- `check` verifies config, key files, slot-record directory, lock, the source (Agave: RPC and genesis;
+  Firedancer: tap trusted, started, hello, genesis, stopped), the coordinator's `/v1/boot`, and the
+  registration (unknown without `rpc`). Any failure exits non-zero.
+- `scripts/install.sh agave|firedancer [--fd-src DIR] [--user U] [--prefix P] [--unit-name N]
+  [--dry-run]`: idempotent; builds the binary (and for Firedancer the tap, installed
+  `root:root 0755`), creates the service user (Agave: `afterglow`; Firedancer: the validator's user,
+  never root), `/etc/afterglow` (0750) and `/var/lib/afterglow` (0700), installs the example config
+  if none exists and the systemd unit, runs `check` and prints the next steps (keygen, register,
+  `systemctl enable --now`). It never starts the service.
+- Units `packaging/systemd/afterglow-{agave,firedancer}.service`: `Restart=always`, `RestartSec=5`,
+  `NoNewPrivileges`, `ProtectSystem=strict`, `ProtectHome`, `PrivateTmp`, `ReadWritePaths=` the key
+  directory, journald, `After=` the validator's unit (a placeholder to edit). The Firedancer unit runs
+  as the validator's user and reads the hugetlbfs mounts read-only.
 
 ## 7. epoch-stakes-service
 
