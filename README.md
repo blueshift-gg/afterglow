@@ -665,6 +665,12 @@ cargo test --workspace
 cargo build --release -p afterglow-coordinator -p afterglow-sidecar
 ```
 
+CI (`.github/workflows/ci.yml`, on pushes to master and on pull requests) runs
+the SBF build and `cargo test --workspace` (Agave v4.4.1, platform-tools
+v1.57), clippy with `-D warnings`, rustfmt on every crate except `program/`,
+the IDL check, a compile check of the Firedancer tap against the headers of the
+pinned Firedancer commit (no link), and shellcheck on the scripts.
+
 ## Deployments
 
 `Afterg1owgMvi2UpoXsuQUsFYPEXR7MXJQfv3T5B1xGQ` on every cluster. It is the

@@ -150,6 +150,7 @@ prep)
     [ -f "$C/$n.pid" ] && kill -0 "$(cat "$C/$n.pid")" 2>/dev/null && { echo "$n still runs: run down first" >&2; exit 1; }
   done
   rm -rf "$C"; mkdir -p "$C"
+  # shellcheck disable=SC2174 # only the deepest directory needs the mode
   mkdir -p -m 0755 "$WORK/bin"
   install -o root -g root -m 0755 "$TAP_BUILT" "$TAP"
   [ -d "$LOGS" ] && mv "$LOGS" "$LOGS-$(date +%Y%m%d-%H%M%S)"
@@ -295,6 +296,7 @@ restart)
   ;;
 tapkill)
   new=$LOGS/sidecar-fd.log
+  # shellcheck disable=SC2034 # resets is read inside the single-quoted wait_for condition
   resets=$(sm fd_session_resets) starts=$(sm fd_tap_starts)
   p=$(pgrep -f "^$TAP --config $CFG tap" | head -1)
   [ -n "$p" ] || { echo "no tap running" >&2; exit 1; }
@@ -339,6 +341,7 @@ esac
 
 case "${1:-}" in
 all)
+  # shellcheck disable=SC2154 # rc is assigned inside the trap string
   trap 'rc=$?; trap - EXIT; log "=== down"; step down || rc=1; log "exit $rc"; exit $rc' EXIT
   for s in prep up stake afterglow "watch 3" restart tapkill "watch 3"; do
     log "=== $s"

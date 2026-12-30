@@ -1,0 +1,159 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # Host toolchain for the workspace tests and clippy. The SBF build uses the
+  # platform-tools' own Rust (1.95, see AGAVE_VERSION below).
+  RUST_VERSION: 1.100.1
+  # Agave 4.4.1's cargo-build-sbf defaults to platform-tools v1.57; the test
+  # job asserts that, so a changed default fails loudly instead of silently.
+  AGAVE_VERSION: v4.4.1
+  PLATFORM_TOOLS_VERSION: v1.57
+  NODE_VERSION: 24.14.0
+  # Firedancer commit the tap is built against (README: Tested with v26.12.2).
+  FIREDANCER_COMMIT: afdbf90cb074df301550fed6f7a5c9d543d8d76c
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          rustup default "$RUST_VERSION"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Cache Agave and platform-tools
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.local/share/solana
+            ~/.cache/solana
+          key: agave-${{ env.AGAVE_VERSION }}-tools-${{ env.PLATFORM_TOOLS_VERSION }}
+      - name: Install Agave (cargo-build-sbf and platform-tools)
+        run: |
+          if [ ! -x "$HOME/.local/share/solana/install/active_release/bin/cargo-build-sbf" ]; then
+            sh -c "$(curl -sSfL "https://release.anza.xyz/$AGAVE_VERSION/install")"
+          fi
+          echo "$HOME/.local/share/solana/install/active_release/bin" >> "$GITHUB_PATH"
+      - name: Check the pinned platform-tools
+        run: |
+          cargo build-sbf --version 2>&1 | tee /dev/stderr | grep -q "Default platform-tools: $PLATFORM_TOOLS_VERSION"
+      # Builds program/ for SBF v3 into target/deploy (SBF_OUT_DIR in
+      # .cargo/config.toml), which the program tests load, and fails on a
+      # stack frame overflow.
+      - name: Build the program (SBF v3)
+        run: scripts/check-sbf-frames.sh
+      - name: Test
+        run: cargo test --workspace
+
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal --component clippy,rustfmt
+          rustup default "$RUST_VERSION"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      # program/ is not rustfmt-clean (by decision), so it is left out.
+      - name: Rustfmt (every crate except program/)
+        run: >
+          cargo fmt --check
+          -p afterglow -p afterglow-core -p afterglow-client
+          -p afterglow-coordinator -p afterglow-sidecar -p afterglow-loadgen
+
+  idl:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: idl/package-lock.json
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          rustup default "$RUST_VERSION"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Install IDL dependencies
+        run: npm ci
+        working-directory: idl
+      # The fixtures are accounts the program test suite produces (register,
+      # init_latest, open, verify in Mollusk); the tests load the SBF .so.
+      - name: Install Agave
+        run: |
+          sh -c "$(curl -sSfL "https://release.anza.xyz/$AGAVE_VERSION/install")"
+          echo "$HOME/.local/share/solana/install/active_release/bin" >> "$GITHUB_PATH"
+      - name: Build the program (SBF v3)
+        run: cargo build-sbf --manifest-path program/Cargo.toml --arch v3
+      - name: Write the fixtures
+        run: cargo test -p afterglow-program --test idl_fixtures
+      - name: The checked-in IDL is what build.mjs writes
+        run: |
+          npm run build
+          git diff --exit-code -- afterglow.json
+        working-directory: idl
+      - name: Decode the fixtures with the IDL
+        run: node check.mjs --fixtures ../target/idl-fixtures
+        working-directory: idl
+
+  tap:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      # A full Firedancer build needs ./deps.sh (it builds the third-party
+      # libraries) and takes far too long for CI. tap.c includes the app's
+      # main.c and the replay tile's headers, so compiling it with
+      # -fsyntax-only against the headers of a sparse checkout at the pinned
+      # commit still catches struct, macro and API drift. Linking is not checked.
+      - name: Fetch the Firedancer sources (src/, config/)
+        run: |
+          git init -q "$RUNNER_TEMP/fd"
+          cd "$RUNNER_TEMP/fd"
+          git remote add origin https://github.com/firedancer-io/firedancer.git
+          git sparse-checkout init --cone
+          git sparse-checkout set src config
+          git fetch -q --depth 1 --filter=blob:none origin "$FIREDANCER_COMMIT"
+          git checkout -q FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$FIREDANCER_COMMIT"
+      - name: Compile tap.c (no link)
+        run: |
+          fd="$RUNNER_TEMP/fd"
+          mkdir "$fd/src/app/afterglow-fd-tap"
+          cp firedancer-tap/tap.c "$fd/src/app/afterglow-fd-tap/"
+          cd "$fd"
+          gcc -fsyntax-only -std=c17 -Isrc -march=haswell \
+            -DFD_HAS_HOSTED=1 -DFD_HAS_THREADS=1 -DFD_HAS_ATOMIC=1 \
+            -DFD_HAS_ALLOCA=1 -DFD_HAS_DOUBLE=1 -DFD_HAS_INT128=1 -DFD_HAS_X86=1 \
+            -D_XOPEN_SOURCE=700 -D_GNU_SOURCE -Wall -Wextra -Werror \
+            src/app/afterglow-fd-tap/tap.c
+
+  scripts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      # Warnings and errors fail the job; info-level style notes (SC2012,
+      # SC2086, SC2016) do not.
+      - name: ShellCheck
+        run: find scripts firedancer-tap -name '*.sh' -print0 | xargs -0 shellcheck --severity=warning
