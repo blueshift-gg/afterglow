@@ -96,6 +96,26 @@ pub struct CheckpointStatus {
     pub state: CheckpointState,
 }
 
+/// One `checkpoint` event of `GET /v1/stream`: a candidate's state or stake
+/// changed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckpointEvent {
+    pub slot: u64,
+    /// Hex.
+    pub message_hash: String,
+    /// The attested bank hash, hex.
+    pub bank_hash: String,
+    pub state: CheckpointState,
+    pub signed_stake: u64,
+    pub locked_stake: u64,
+    pub total_stake: u64,
+    /// Verified signatures held.
+    pub signers: u32,
+    /// Signature of the transaction that finalized it, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tx: Option<String>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -166,6 +186,24 @@ mod tests {
         let mut standalone = serde_json::to_value(&reg).unwrap();
         standalone["type"] = json!("request_reregister");
         assert_eq!(j, standalone);
+    }
+
+    #[test]
+    fn checkpoint_event_json() {
+        let mut e = CheckpointEvent {
+            slot: 127,
+            message_hash: "aa".into(),
+            bank_hash: "bb".into(),
+            state: CheckpointState::Finalized,
+            signed_stake: 6,
+            locked_stake: 3,
+            total_stake: 10,
+            signers: 2,
+            tx: None,
+        };
+        assert!(roundtrip(&e).get("tx").is_none());
+        e.tx = Some("sig".into());
+        assert_eq!(roundtrip(&e)["tx"], "sig");
     }
 
     #[test]

@@ -27,6 +27,7 @@ use afterglow_core::api::CheckpointState;
 use anyhow::{anyhow, bail, Result};
 use futures_util::future::join_all;
 use solana_pubkey::Pubkey;
+use solana_signature::Signature;
 
 use crate::chain::{Chain, OwnedStakeSet};
 use crate::state::{meets, CandidateKey, Inner, Opened, State};
@@ -42,6 +43,9 @@ pub struct Finalized {
     pub verify_txs: usize,
     /// Signers onchain.
     pub signers: u32,
+    /// The last `verify` transaction this run landed (`None` if the quorum
+    /// was already final).
+    pub tx: Option<Signature>,
 }
 
 type Item = (u16, Pubkey, [u8; FALCON_SIG_LEN]);
@@ -109,7 +113,7 @@ pub async fn tick(state: &State, chain: &impl Chain, payer: &Payer) -> Option<Fi
         Outcome::Done(f) => {
             {
                 let mut g = state.lock();
-                g.finished(&key);
+                g.finished(&key, f.tx.map(|t| t.to_string()));
                 g.finalize_failures.remove(&key);
                 if let Some(o) = g.opened.get_mut(&f.quorum) {
                     o.final_seen = true;
@@ -134,6 +138,7 @@ pub async fn tick(state: &State, chain: &impl Chain, payer: &Payer) -> Option<Fi
             if let Some(c) = g.candidates.get_mut(&key) {
                 if c.status != CheckpointState::Finalized {
                     c.status = CheckpointState::Superseded;
+                    g.publish(&key, None);
                 }
             }
             None
@@ -148,6 +153,7 @@ pub async fn tick(state: &State, chain: &impl Chain, payer: &Payer) -> Option<Fi
                 if let Some(c) = g.candidates.get_mut(&key) {
                     if c.status != CheckpointState::Finalized {
                         c.status = CheckpointState::Expired;
+                        g.publish(&key, None);
                     }
                 }
                 state.metrics.finalize_giveups.fetch_add(1, Relaxed);
@@ -194,13 +200,26 @@ impl Inner {
 
     /// Marks `key` finalized and every older candidate not finalized (and
     /// any other message at its slot) superseded.
-    fn finished(&mut self, key: &CandidateKey) {
+    fn finished(&mut self, key: &CandidateKey, tx: Option<String>) {
+        let mut changed = Vec::new();
         for (k, c) in self.candidates.range_mut(..=(key.0, [0xff; 32])) {
+            let before = c.status;
             if k == key {
                 c.status = CheckpointState::Finalized;
             } else if c.status != CheckpointState::Finalized {
                 c.status = CheckpointState::Superseded;
             }
+            if c.status != before {
+                changed.push(*k);
+            }
+        }
+        for k in changed {
+            self.publish(&k, (k == *key).then(|| tx.clone()).flatten());
+        }
+        // Already `Finalized` (seen from `Latest` first): the transaction is
+        // still news.
+        if tx.is_some() {
+            self.publish(key, tx);
         }
     }
 
@@ -247,8 +266,9 @@ async fn finalize(
     let Some(mut set) = chain.stake_set(epoch).await? else {
         return Ok(Outcome::Retry);
     };
-    let done = |signers, verify_txs| {
+    let done = |signers, verify_txs, tx| {
         Outcome::Done(Finalized {
+            tx,
             slot,
             message_hash: key.1,
             quorum,
@@ -263,7 +283,7 @@ async fn finalize(
         Some(data) => {
             let q = parse_quorum(&data)?;
             if q.is_final() {
-                return Ok(done(q.signers(), 0));
+                return Ok(done(q.signers(), 0, None));
             }
             onchain.extend(
                 (0..q.bitmap_len())
@@ -302,6 +322,7 @@ async fn finalize(
     };
     let mut excluded = HashSet::new();
     let mut verify_txs = 0;
+    let mut last_tx = None;
     loop {
         let Some(sigs) = state.lock().signatures(&key, &excluded) else {
             return Ok(Outcome::Retry); // purged
@@ -328,9 +349,10 @@ async fn finalize(
         let mut failed = Vec::new();
         for (batch, sent) in join_all(sends).await {
             match sent {
-                Ok(Sent::Ok(_)) => {
+                Ok(Sent::Ok(sig)) => {
                     onchain.extend(batch.iter().map(|b| b.0));
                     verify_txs += 1;
+                    last_tx = Some(sig);
                 }
                 Ok(Sent::Failed(_)) => failed.push(batch),
                 Ok(Sent::Unconfirmed(_)) => pending = true,
@@ -372,7 +394,7 @@ async fn finalize(
         .ok_or_else(|| anyhow!("quorum {quorum} vanished"))?;
     let q = parse_quorum(&data)?;
     Ok(if q.is_final() {
-        done(q.signers(), verify_txs)
+        done(q.signers(), verify_txs, last_tx)
     } else {
         fallback(unblamed)
     })

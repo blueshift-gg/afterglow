@@ -16,6 +16,7 @@ pub mod proxy;
 pub mod purger;
 pub mod ratelimit;
 pub mod state;
+pub mod stream;
 pub mod submit;
 #[cfg(test)]
 mod tests;

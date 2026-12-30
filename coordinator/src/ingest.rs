@@ -253,6 +253,7 @@ async fn check_and_store(
         signed_stake: c.signed_stake,
         total_stake: c.total_stake,
     };
+    g.publish(&key, None);
     let n = g.candidates.len();
     state.metrics.candidates.store(n as u64, Relaxed);
     Ok(accepted)

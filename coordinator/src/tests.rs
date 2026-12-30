@@ -6,7 +6,9 @@ use std::time::Duration;
 
 use afterglow::PREPARED_LEN;
 use afterglow_client::registration::falcon_sign;
-use afterglow_core::api::{AttestationPost, CheckpointState, CheckpointStatus, LatestResponse};
+use afterglow_core::api::{
+    AttestationPost, CheckpointEvent, CheckpointState, CheckpointStatus, LatestResponse,
+};
 use afterglow_core::Attestation;
 use axum::body::Body;
 use axum::extract::ConnectInfo;
@@ -2112,4 +2114,187 @@ async fn finalized_candidate_is_never_marked_superseded() {
         st.checkpoint(TIP).unwrap().state,
         CheckpointState::Finalized
     );
+}
+
+// ---------------------------------------------------------------- stream
+
+/// A `GET /v1/stream` response, read one `checkpoint` event at a time.
+struct Sse {
+    body: axum::body::BodyDataStream,
+    buf: String,
+}
+
+async fn open_stream(r: &axum::Router) -> Sse {
+    let mut req = Request::get("/v1/stream").body(Body::empty()).unwrap();
+    req.extensions_mut()
+        .insert(ConnectInfo("10.0.0.1:1234".parse::<SocketAddr>().unwrap()));
+    let resp = r.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.headers()["content-type"], "text/event-stream");
+    Sse {
+        body: resp.into_body().into_data_stream(),
+        buf: String::new(),
+    }
+}
+
+impl Sse {
+    /// The next event, `None` if none comes within `wait` (virtual time).
+    async fn next(&mut self, wait: Duration) -> Option<CheckpointEvent> {
+        use futures_util::StreamExt;
+        loop {
+            while let Some(end) = self.buf.find("\n\n") {
+                let frame: String = self.buf.drain(..end + 2).collect();
+                let mut name = None;
+                let mut data = String::new();
+                for line in frame.lines() {
+                    if let Some(n) = line.strip_prefix("event:") {
+                        name = Some(n.trim().to_string());
+                    } else if let Some(d) = line.strip_prefix("data:") {
+                        data.push_str(d.trim_start());
+                    }
+                }
+                if name.as_deref() == Some("checkpoint") {
+                    return Some(serde_json::from_str(&data).unwrap());
+                }
+            }
+            let chunk = tokio::time::timeout(wait, self.body.next())
+                .await
+                .ok()??
+                .unwrap();
+            self.buf.push_str(std::str::from_utf8(&chunk).unwrap());
+        }
+    }
+}
+
+fn stream_app(e: Env) -> (Arc<App<FakeChain>>, axum::Router, Vec<Val>) {
+    let Env { chain, state, vals } = e;
+    let app = Arc::new(App {
+        state,
+        chain,
+        payer: None,
+    });
+    let r = router(app.clone());
+    (app, r, vals)
+}
+
+#[tokio::test(start_paused = true)]
+async fn stream_emits_state_changes_in_order() {
+    let e = Env::new(&[10; 10]);
+    init_latest(&e);
+    let (app, r, vals) = stream_app(e);
+    let mut s = open_stream(&r).await;
+    let post_all = |range: std::ops::Range<usize>| {
+        let app = app.clone();
+        let posts: Vec<_> = vals[range].iter().map(|v| post(v, TIP, 1)).collect();
+        async move {
+            for p in posts {
+                accept(&app.state, &app.chain, p).await.unwrap();
+            }
+        }
+    };
+    post_all(0..5).await;
+    post_all(5..6).await;
+    let p = payer();
+    let f = finalizer::tick(&app.state, &app.chain, &p).await.unwrap();
+    assert_eq!(f.slot, TIP);
+
+    let mut events = Vec::new();
+    while let Some(ev) = s.next(Duration::from_secs(5)).await {
+        events.push(ev);
+    }
+    let mut states: Vec<_> = events.iter().map(|e| e.state).collect();
+    states.dedup();
+    assert_eq!(
+        states,
+        vec![
+            CheckpointState::Pending,
+            CheckpointState::FinalOffchain,
+            CheckpointState::Finalized
+        ]
+    );
+    let first = &events[0];
+    assert_eq!(first.slot, TIP);
+    assert_eq!(first.message_hash, hex::encode(r_key(&attestation(TIP, 1))));
+    assert_eq!(first.bank_hash, hex::encode([1u8; 32]));
+    assert_eq!(first.total_stake, 100);
+    assert_eq!(first.tx, None);
+    let last = events.last().unwrap();
+    assert_eq!(last.state, CheckpointState::Finalized);
+    assert_eq!((last.signed_stake, last.signers), (60, 6));
+    assert!(last.tx.is_some());
+    // The first event to say final_offchain carries the stake that made it so.
+    let off = events
+        .iter()
+        .find(|e| e.state == CheckpointState::FinalOffchain)
+        .unwrap();
+    assert_eq!(off.signed_stake, 60);
+}
+
+#[tokio::test(start_paused = true)]
+async fn stream_coalesces_stake_updates() {
+    let e = Env::new(&[1; 100]);
+    let (app, r, vals) = stream_app(e);
+    let mut s = open_stream(&r).await;
+    for v in &vals[..10] {
+        accept(&app.state, &app.chain, post(v, TIP, 1))
+            .await
+            .unwrap();
+        tokio::time::advance(Duration::from_millis(5)).await;
+    }
+    let mut events = Vec::new();
+    while let Some(ev) = s.next(Duration::from_secs(2)).await {
+        events.push(ev);
+    }
+    assert!(
+        (1..=2).contains(&events.len()),
+        "{} stake events",
+        events.len()
+    );
+    let last = events.last().unwrap();
+    assert_eq!((last.signed_stake, last.signers), (10, 10));
+    assert_eq!(last.state, CheckpointState::Pending);
+}
+
+#[tokio::test(start_paused = true)]
+async fn slow_subscriber_does_not_block_others() {
+    let e = Env::new(&[1]);
+    let (app, r, _) = stream_app(e);
+    let mut slow = open_stream(&r).await;
+    let mut fast = open_stream(&r).await;
+    let tx = app.state.lock().events_sender();
+    let ev = |slot| CheckpointEvent {
+        slot,
+        message_hash: String::new(),
+        bank_hash: String::new(),
+        state: CheckpointState::Pending,
+        signed_stake: 0,
+        locked_stake: 0,
+        total_stake: 1,
+        signers: 0,
+        tx: None,
+    };
+    // Far more than the channel holds; only `fast` reads meanwhile.
+    for batch in 0..4u64 {
+        for i in 0..500 {
+            let _ = tx.send(ev(batch * 500 + i));
+        }
+        for i in 0..500 {
+            assert_eq!(
+                fast.next(Duration::from_secs(1)).await.unwrap().slot,
+                batch * 500 + i
+            );
+        }
+    }
+    // `slow` lost the oldest, no error: it resumes with what is still held.
+    let first = slow.next(Duration::from_secs(1)).await.unwrap().slot;
+    assert!(first > 0, "the missed events are dropped");
+    let mut n = 1;
+    let mut last = first;
+    while let Some(e) = slow.next(Duration::from_secs(1)).await {
+        assert!(e.slot > last);
+        last = e.slot;
+        n += 1;
+    }
+    assert_eq!(last, 1999);
+    assert!(n <= 1024);
 }

@@ -55,3 +55,4 @@ pqcrypto-falcon = "0.4"
 pqcrypto-traits = "0.3"
 solana-message = { version = "6", features = ["wincode"] }
 tower = { version = "0.5", features = ["util"] }
+tokio = { version = "1", features = ["test-util"] }

@@ -351,6 +351,7 @@ pub fn router<C: Chain>(app: Arc<App<C>>) -> Router {
         .route("/v1/key-actions", post(post_key_action::<C>))
         .route("/v1/latest", get(get_latest::<C>))
         .route("/v1/checkpoints/{slot}", get(get_checkpoint::<C>))
+        .route("/v1/stream", get(crate::stream::stream::<C>))
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
         .with_state(app)
 }

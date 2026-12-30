@@ -18,6 +18,7 @@ use crate::chain::{Chain, LatestInfo, OwnedStakeSet};
 use crate::metrics::Metrics;
 use crate::proxy::TrustedProxies;
 use crate::ratelimit::RateLimiter;
+use crate::stream::Events;
 
 /// Attestations (and candidates) older than this many slots are dropped.
 pub const MAX_AGE: u64 = 640;
@@ -145,6 +146,8 @@ pub struct Inner {
     pub init_latest_after: Option<Instant>,
     /// Paid submissions: (vote, who authorized it) → the epoch of the latest.
     pub paid: HashMap<(Pubkey, Auth), u64>,
+    /// The live stream's channel (see [`crate::stream`]).
+    pub events: Events,
 }
 
 /// Who authorized a paid submission. Each has its own allowance, so nothing
@@ -248,7 +251,7 @@ impl Default for StateConfig {
 }
 
 pub struct State {
-    inner: Mutex<Inner>,
+    inner: Arc<Mutex<Inner>>,
     cfg: StateConfig,
     /// Gates FalconKey RPC fetches (first sight and refetch after a failed
     /// check) per vote. Accepting with a cached key is never limited, so
@@ -275,8 +278,14 @@ impl State {
     }
 
     pub fn new(cfg: StateConfig) -> Self {
+        let inner = Arc::new(Mutex::new(Inner::default()));
+        inner
+            .lock()
+            .unwrap()
+            .events
+            .set_cell(Arc::downgrade(&inner));
         Self {
-            inner: Mutex::new(Inner::default()),
+            inner,
             vote_limiter: RateLimiter::new(cfg.vote_fetch_rate.0, cfg.vote_fetch_rate.1),
             refetch_limiter: RateLimiter::new(cfg.refetch_rate.0, cfg.refetch_rate.1),
             ip_limiter: RateLimiter::new(cfg.ip_rate.0, cfg.ip_rate.1),
@@ -463,6 +472,17 @@ impl State {
         g.falcon_keys.insert(*vote, fetched);
         if old.is_some_and(|o| o.generation != fetched.generation) {
             g.drop_signers(vote, fetched.generation);
+        } else if old.is_some_and(|o| o.locked() != fetched.locked()) {
+            // Locked stake moved without the signers changing.
+            let keys: Vec<_> = g
+                .candidates
+                .iter()
+                .filter(|(_, c)| c.signers.values().any(|s| s.vote == *vote))
+                .map(|(k, _)| *k)
+                .collect();
+            for k in keys {
+                g.publish(&k, None);
+            }
         }
         Some(fetched)
     }
@@ -509,16 +529,7 @@ impl State {
                 // tip refresh applies it to the stored status.
                 let superseded =
                     latest.is_some_and(|l| l.slot >= *s) && c.status != CheckpointState::Finalized;
-                let locked_stake = c
-                    .signers
-                    .values()
-                    .filter(|sg| {
-                        g.falcon_keys
-                            .get(&sg.vote)
-                            .is_some_and(|k| k.generation == sg.generation && k.locked())
-                    })
-                    .map(|sg| sg.stake)
-                    .sum();
+                let locked_stake = g.locked_stake(c);
                 CheckpointStatus {
                     slot: *s,
                     message_hash: hex::encode(hash),
@@ -540,17 +551,38 @@ impl State {
 }
 
 impl Inner {
+    /// Stake of `c`'s signers whose cached key is locked.
+    pub fn locked_stake(&self, c: &Candidate) -> u64 {
+        c.signers
+            .values()
+            .filter(|sg| {
+                self.falcon_keys
+                    .get(&sg.vote)
+                    .is_some_and(|k| k.generation == sg.generation && k.locked())
+            })
+            .map(|sg| sg.stake)
+            .sum()
+    }
+
     /// `Latest` as last read: its candidate is finalized (and stays so once
     /// `Latest` moves on); every other one at or below its slot that is not
     /// is superseded (the program never finalizes at or below `Latest`).
     fn follow_latest(&mut self, latest: &LatestInfo) {
         let won = (latest.slot, latest.message_hash);
+        let mut changed = Vec::new();
         for (k, c) in self.candidates.range_mut(..=(latest.slot, [0xff; 32])) {
+            let before = c.status;
             if *k == won {
                 c.status = CheckpointState::Finalized;
             } else if c.status != CheckpointState::Finalized {
                 c.status = CheckpointState::Superseded;
             }
+            if c.status != before {
+                changed.push(*k);
+            }
+        }
+        for k in changed {
+            self.publish(&k, None);
         }
     }
 
@@ -576,6 +608,8 @@ impl Inner {
             .retain(|k, _| candidates.contains_key(k));
         self.vote_windows
             .retain(|(_, window), _| (window + 1) * WINDOW > oldest);
+        let candidates = &self.candidates;
+        self.events.retain(|k| candidates.contains_key(k));
     }
 
     /// Removes the signer at `rank` of candidate `key` if it still holds
@@ -600,6 +634,7 @@ impl Inner {
         };
         c.signed_stake = c.signed_stake.saturating_sub(s.stake);
         c.update_offchain();
+        self.publish(key, None);
         let w = (s.vote, key.0 / WINDOW);
         if let Some(ks) = self.vote_windows.get_mut(&w) {
             ks.retain(|k| k != key);
@@ -613,6 +648,7 @@ impl Inner {
     /// with their stake and window allowance. Finalized candidates keep
     /// theirs (the chain has them); a pending one left with no signer goes.
     fn drop_signers(&mut self, vote: &Pubkey, generation: u64) {
+        let mut changed = Vec::new();
         for (key, c) in self.candidates.iter_mut() {
             if c.status == CheckpointState::Finalized {
                 continue;
@@ -629,6 +665,7 @@ impl Inner {
             if c.signers.len() != before {
                 c.signed_stake = c.signed_stake.saturating_sub(removed);
                 c.update_offchain();
+                changed.push(*key);
                 let ks = self
                     .vote_windows
                     .entry((*vote, key.0 / WINDOW))
@@ -637,8 +674,13 @@ impl Inner {
             }
         }
         self.vote_windows.retain(|_, ks| !ks.is_empty());
+        for key in &changed {
+            self.publish(key, None);
+        }
         self.candidates
             .retain(|_, c| c.status != CheckpointState::Pending || !c.signers.is_empty());
+        let candidates = &self.candidates;
+        self.events.retain(|k| candidates.contains_key(k));
     }
 }
 
