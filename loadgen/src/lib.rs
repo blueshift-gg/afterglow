@@ -124,7 +124,7 @@ struct PostResult {
     at: Duration,
     threshold: bool,
     /// Refused only because `Latest` had already reached the window: the
-    /// server finalized before this post arrived (not an error).
+    /// coordinator finalized before this post arrived (not an error).
     late: bool,
 }
 
@@ -136,7 +136,7 @@ struct ErrorBody {
 /// Posts one window's attestations and waits for `Latest`.
 async fn window(
     http: &reqwest::Client,
-    server: &str,
+    coordinator: &str,
     p: &Params,
     vals: &Arc<Vec<Validator>>,
     w: usize,
@@ -152,7 +152,7 @@ async fn window(
     let mut tasks = Vec::with_capacity(vals.len());
     for i in 0..vals.len() {
         let (http, vals, sem) = (http.clone(), vals.clone(), sem.clone());
-        let url = format!("{server}/v1/attestations");
+        let url = format!("{coordinator}/v1/attestations");
         tasks.push(tokio::spawn(async move {
             let _permit = sem.acquire().await.expect("semaphore");
             let v = &vals[i];
@@ -219,7 +219,7 @@ async fn window(
     if !p.latest_timeout.is_zero() {
         while start.elapsed() < p.latest_timeout {
             let latest = async {
-                http.get(format!("{server}/v1/latest"))
+                http.get(format!("{coordinator}/v1/latest"))
                     .send()
                     .await
                     .ok()?
@@ -238,10 +238,10 @@ async fn window(
     (rep, results)
 }
 
-/// Runs `p.windows` windows against `server` (a base URL). `before_window`
+/// Runs `p.windows` windows against `coordinator` (a base URL). `before_window`
 /// runs first for each window, e.g. to advance a mock chain's slot.
 pub async fn run(
-    server: &str,
+    coordinator: &str,
     p: &Params,
     vals: Vec<Validator>,
     mut before_window: impl FnMut(u64),
@@ -249,7 +249,7 @@ pub async fn run(
     if vals.is_empty() || p.windows == 0 {
         bail!("need at least one validator and one window");
     }
-    let server = server.trim_end_matches('/');
+    let coordinator = coordinator.trim_end_matches('/');
     let http = reqwest::Client::builder()
         .pool_max_idle_per_host(p.concurrency)
         .timeout(Duration::from_secs(30))
@@ -261,7 +261,7 @@ pub async fn run(
     let mut by_status = std::collections::BTreeMap::<u16, u64>::new();
     for w in 0..p.windows {
         before_window(p.window_slot(w));
-        let (rep, results) = window(&http, server, p, &vals, w).await;
+        let (rep, results) = window(&http, coordinator, p, &vals, w).await;
         for r in &results {
             lat.push(r.latency.as_secs_f64() * 1e3);
             if r.status == 409 {

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Live end-to-end run on a local Alpenglow test validator: one sidecar per
 # vote account reading finalized SlotHashes over RPC, the coordinator finalizing
-# quorums onchain, the epoch-stakes crank keeping `current` up to date.
+# quorums onchain, the epoch-stakes crank keeping `current` up to date. The
+# coordinator's /v1/stream is saved to <work-dir>/stream.log.
 #
 # Usage: scripts/e2e-local.sh <work-dir>
 #
@@ -93,6 +94,9 @@ log "starting afterglow-coordinator (payer $COORDINATOR_PAYER)"
 RUST_LOG=info,afterglow_coordinator=debug "$BIN/afterglow-coordinator" --config "$WORK/coordinator.toml" >"$LOGS/coordinator.log" 2>&1 &
 PIDS+=($!)
 until curl -sf "$COORDINATOR/health" >/dev/null; do sleep 1; done
+# Every checkpoint state change, as the coordinator streams it.
+curl -sN "$COORDINATOR/v1/stream" >"$WORK/stream.log" 2>/dev/null &
+PIDS+=($!)
 
 # Register through the coordinator. 503/404 until the crank has published the
 # epoch that includes the new stake.
@@ -149,3 +153,4 @@ done
 "$E2E" report --rpc "$RPC" --payer-pubkey "$COORDINATOR_PAYER" --dir "$KEYS" >"$WORK/transactions.md"
 log "transactions: $WORK/transactions.md"
 grep -E "finalized_total|tx_failures|accepted_total" "$WORK/coordinator-metrics.txt"
+log "stream: $(grep -c '^event: checkpoint' "$WORK/stream.log") checkpoint events in $WORK/stream.log"

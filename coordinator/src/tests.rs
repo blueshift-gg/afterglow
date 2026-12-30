@@ -2091,7 +2091,7 @@ async fn purger_closes_superseded_quorum_at_once() {
     });
     finalizer::tick(&e.state, &e.chain, &p).await;
     let mine = *e.state.lock().opened.keys().next().unwrap();
-    // Another bank hash wins the slot: no MAX_AGE wait.
+    // Another bank hash wins the slot: closed at once, no CLOSE_DELAY wait.
     e.chain.with(|c| {
         c.fail_tags.clear();
         c.latest = Some(LatestInfo {

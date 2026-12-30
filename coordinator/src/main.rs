@@ -4,6 +4,7 @@
 //! configured, finalizes them onchain, closes superseded quorums and submits
 //! registrations and key actions for validators. In-memory and best effort.
 
+use std::future::IntoFuture;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -25,6 +26,10 @@ const DEFAULT_CONFIG: &str = "/etc/afterglow/coordinator.toml";
 const FINALIZE_EVERY: Duration = Duration::from_millis(400);
 /// How often the purger runs.
 const PURGE_EVERY: Duration = Duration::from_secs(10);
+/// How long requests in flight get after SIGTERM or Ctrl-C. `/v1/stream`
+/// responses never end on their own, so without a bound one subscriber
+/// would keep the process alive.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
 #[derive(Parser)]
 #[command(name = "afterglow-coordinator", version, about)]
@@ -105,18 +110,27 @@ async fn main() -> Result<()> {
 
     let listener = tokio::net::TcpListener::bind(cfg.bind).await?;
     tracing::info!(bind = %cfg.bind, "listening");
-    axum::serve(
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let server = axum::serve(
         listener,
         router(app).into_make_service_with_connect_info::<SocketAddr>(),
     )
     .with_graceful_shutdown(async {
-        // SIGTERM is what `systemctl stop` sends.
-        let mut term = signal(SignalKind::terminate()).expect("SIGTERM handler");
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {}
-            _ = term.recv() => {}
-        }
+        let _ = stopped.await;
     })
-    .await?;
+    .into_future();
+    tokio::pin!(server);
+    // SIGTERM is what `systemctl stop` sends.
+    let mut term = signal(SignalKind::terminate())?;
+    tokio::select! {
+        r = &mut server => return Ok(r?),
+        _ = tokio::signal::ctrl_c() => {}
+        _ = term.recv() => {}
+    }
+    let _ = stop.send(());
+    match tokio::time::timeout(SHUTDOWN_GRACE, server).await {
+        Ok(r) => r?,
+        Err(_) => tracing::info!("stopping with connections still open (/v1/stream)"),
+    }
     Ok(())
 }

@@ -1,4 +1,4 @@
-//! An in-process server on a [`FakeChain`] seeded with the validators, for
+//! An in-process coordinator on a [`FakeChain`] seeded with the validators, for
 //! `--mock-chain` and tests. The coordinator code is the real one; only the
 //! chain is modelled (including the program, so finalization runs).
 
@@ -52,7 +52,7 @@ pub fn validators(n: usize) -> Vec<Validator> {
     out
 }
 
-/// A running mock server.
+/// A running mock coordinator.
 pub struct Mock {
     pub app: Arc<App<FakeChain>>,
     pub addr: SocketAddr,
@@ -144,7 +144,7 @@ impl Drop for Mock {
     }
 }
 
-/// Generates validators, starts a mock server and runs `p` against it.
+/// Generates validators, starts a mock coordinator and runs `p` against it.
 pub async fn run_mock(p: &Params) -> Result<Report> {
     let vals = validators(p.validators);
     let mock = Mock::start(&vals, p.base_slot).await?;

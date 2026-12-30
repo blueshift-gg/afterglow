@@ -8,6 +8,7 @@ import struct
 import subprocess as sp
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 from urllib.request import Request, urlopen
@@ -30,6 +31,8 @@ for key in ["RAYON_NUM_THREADS", "SOLANA_RAYON_THREADS", "TOKIO_WORKER_THREADS"]
 port = int(os.getenv("COORDINATOR_PORT", "20080"))
 api = f"http://127.0.0.1:{port}"
 procs = []
+events = []  # (slot, state, signers, tx) from /v1/stream, in order
+streaming = threading.Event()
 # Quorum offsets, from crates/afterglow/src/lib.rs.
 TOTAL, STATUS, MESSAGE = 56, 76, 110
 
@@ -73,6 +76,44 @@ def account(url, key):
     return a and base64.b64decode(a["data"][0])
 
 
+def stream():
+    """Records every /v1/stream event; reconnects across coordinator restarts."""
+    with (work / "stream.log").open("a") as log:
+        while True:
+            try:
+                with urlopen(api + "/v1/stream", timeout=30) as r:
+                    streaming.set()
+                    for line in r:
+                        line = line.decode().strip()
+                        if line.startswith("data:"):
+                            log.write(line[5:].strip() + "\n")
+                            log.flush()
+                            e = json.loads(line[5:])
+                            events.append((e["slot"], e["state"], e["signers"], e.get("tx")))
+            except (OSError, ValueError):
+                pass
+            streaming.clear()
+            time.sleep(0.5)
+
+
+def reposted(i):
+    """Sidecar i's afterglow_sidecar_reposts counter."""
+    with urlopen(f"http://127.0.0.1:{port + 1 + i}/metrics", timeout=5) as r:
+        for line in r.read().decode().splitlines():
+            if line.startswith("afterglow_sidecar_reposts"):
+                return int(float(line.split()[-1]))
+    return 0
+
+
+def states(slot):
+    """The states the stream showed for `slot`, repeats dropped."""
+    seen = []
+    for s, state, _, _ in list(events):
+        if s == slot and (not seen or seen[-1] != state):
+            seen.append(state)
+    return seen
+
+
 def config(path, **entries):
     path.write_text(
         "".join(f"{key} = {json.dumps(str(value))}\n" for key, value in entries.items())
@@ -100,7 +141,14 @@ def check(at):
         hashes = account(url, "SysvarS1otHashes111111111111111111111111111")
         n = struct.unpack_from("<Q", hashes)[0]
         assert dict(struct.iter_unpack("<Q32s", hashes[8 : 8 + 40 * n]))[at] == bank_hash
-    print("Finalized", latest, "stake", signed, "/", total, flush=True)
+    wait("finalized event", lambda: "finalized" in states(at))
+    try:  # the finalizing transaction, once the coordinator knows it
+        tx = wait("finalizing tx", lambda: next((t for s, _, _, t in list(events) if s == at and t), None), 10)
+    except TimeoutError:
+        tx = None
+    print("Finalized", latest, "stake", signed, "/", total, "tx", tx, flush=True)
+    done.append((at, tx))
+    return at
 
 
 def run():
@@ -130,6 +178,8 @@ def run():
     start("crank", crank, "--url", url, "--keypair", payer, "--watch", "3")
     start("coordinator", coordinator, "--config", cfg)
     wait("Latest initialization", lambda: get("latest"))
+    threading.Thread(target=stream, daemon=True).start()
+    wait("stream connected", streaming.is_set)
     for i, (_, vote, endpoint) in enumerate(nodes):
         key = work / f"{i}.falcon"
         sp.run([sidecar, "keygen", "--out", key], check=True)
@@ -187,11 +237,61 @@ def run():
     first.wait(timeout=10)
     procs.remove(first)
     launch(3)
-    check(wait("different three signatures", lambda: newer(s)))
+    s = check(wait("different three signatures", lambda: newer(s)))
+    path = states(s)
+    assert path[-3:] == ["pending", "final_offchain", "finalized"], path
+    print("Stream", s, " -> ".join(path), flush=True)
+
+    # Restart the coordinator while a checkpoint is being collected: the
+    # sidecars that already had a 202 for it re-post it to the new process.
+    def collecting():
+        return next((sl for sl, st, _, _ in list(events) if sl > s and st == "pending"), None)
+
+    y = wait("next checkpoint collecting", collecting)
+    old = next(p for p in procs if p.args[0] == coordinator)
+    procs.remove(old)
+    old.terminate()
+    try:  # within its 5 s shutdown grace, though /v1/stream is still open
+        old.wait(timeout=20)
+    except sp.TimeoutExpired:
+        old.kill()
+        old.wait()
+        raise
+    assert "finalized" not in states(y), states(y)
+    print("Coordinator stopped with", y, "collecting", states(y), flush=True)
+    time.sleep(2)
+    start("coordinator-2", coordinator, "--config", cfg)
+    wait("restarted coordinator", lambda: get("latest"))
+    # The new process holds all three of y's signatures again: retried
+    # posts and re-posts (a sidecar learns of the restart from the answer to
+    # its next post, so the re-post races the next window's checkpoint).
+    wait("re-posted checkpoint", lambda: (y, "final_offchain", 3) in [e[:3] for e in list(events)], 300)
+    reposts = {i: reposted(i) for i in (1, 2, 3)}
+    assert any(reposts.values()), "no sidecar re-posted after the restart"
+    print("Re-posts by sidecar", reposts, flush=True)
+    # Then three consecutive checkpoints finalize: y itself, or the next
+    # window's if it won the race (y is then superseded, and Latest still
+    # commits to it through the bank hash chain).
+    first = check(wait("first checkpoint after the restart", lambda: newer(s), 300))
+    assert first == y or (first // 64 == y // 64 + 1 and wait("y superseded", lambda: "superseded" in states(y))), (first, states(y))
+    print("Stream", y, " -> ".join(states(y)), flush=True)
+    for _ in range(2):
+        nxt = check(wait("next checkpoint", lambda: newer(done[-1][0])))
+        assert nxt // 64 == done[-2][0] // 64 + 1, ("not consecutive", done)
+    # Sidecars 1-3 posted after one of their signatures finalized, so the
+    # coordinator told them to lock their keys (0 only if it posted again
+    # before it was stopped).
+    hint = "lock it against BLS takeover: afterglow-sidecar disable-bls-recovery"
+    hinted = [i for i in range(4) if hint in (work / f"sidecar-{i}.log").read_text()]
+    assert {1, 2, 3} <= set(hinted), hinted
+    print("Lock prompt logged by sidecars", hinted, flush=True)
     with urlopen(api + "/metrics", timeout=5) as r:
         (work / "metrics.txt").write_bytes(r.read())
+    for slot, tx in done:
+        print("Checkpoint", slot, "finalized by", tx, flush=True)
 
 
+done = []  # finalized checkpoints: (slot, finalizing transaction)
 validators = start(
     "validator",
     cluster,

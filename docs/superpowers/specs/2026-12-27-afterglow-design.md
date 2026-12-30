@@ -1,5 +1,7 @@
 # Afterglow (v2) design: program, sidecar, server
 
+> **Superseded in part, 2026-12-30:** the sidecar, plugin and server parts are replaced by [the split design](2026-12-30-afterglow-split-design.md).
+
 > **Amendment, 2026-12-27.** (1) Footer frames are 89 bytes and carry
 > `parent_slot` (`slot ‖ parent_slot ‖ bank_hash ‖ has_cert ‖ cert_slot ‖
 > cert_block_id`), not 72 bytes: ruled during Task 3 so the checkpoint

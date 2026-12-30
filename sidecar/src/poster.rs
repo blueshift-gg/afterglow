@@ -1,4 +1,4 @@
-//! Delivery of signed attestations to the Afterglow server.
+//! Delivery of signed attestations to the Afterglow coordinator.
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::path::PathBuf;
@@ -42,7 +42,7 @@ pub fn expired(slot: u64, tip: u64) -> bool {
     tip >= slot.saturating_add(CANDIDATE_LIFETIME)
 }
 
-/// POSTs attestations to `<server>/v1/attestations`, one background task per
+/// POSTs attestations to `<coordinator>/v1/attestations`, one background task per
 /// checkpoint. 2xx and 409 (already stored) are success; other 4xx except
 /// 408/425/429 are permanent rejections and are not retried. Transport
 /// errors and [`retryable`] statuses are retried with exponential backoff
@@ -146,7 +146,7 @@ impl Drop for InFlight {
 }
 
 impl Poster {
-    pub fn new(server: &str, tip: watch::Receiver<u64>, metrics: Arc<Metrics>) -> Self {
+    pub fn new(coordinator: &str, tip: watch::Receiver<u64>, metrics: Arc<Metrics>) -> Self {
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(10))
             .build()
@@ -154,7 +154,7 @@ impl Poster {
         Poster {
             ctx: Ctx {
                 client,
-                url: format!("{}/v1/attestations", server.trim_end_matches('/')),
+                url: format!("{}/v1/attestations", coordinator.trim_end_matches('/')),
                 tip,
                 metrics,
                 min_backoff: Duration::from_millis(250),

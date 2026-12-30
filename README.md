@@ -19,6 +19,7 @@ Running the coordinator: see the [coordinator guide](#coordinator-guide).
 
 Program id: `9N2YhE1G6m2ZVUj7VTeG1NTEsnQZdgq1zp2pa72xggRc`
 
+Current design: [docs/superpowers/specs/2026-12-30-afterglow-split-design.md](docs/superpowers/specs/2026-12-30-afterglow-split-design.md).
 Original design (its message format and Geyser plugin are superseded): [docs/superpowers/specs/2026-12-27-afterglow-design.md](docs/superpowers/specs/2026-12-27-afterglow-design.md)
 
 ## What it proves and why you can trust it
@@ -49,6 +50,55 @@ Nothing is trusted. Every write is checked against onchain state:
 
 A BLS signature alone (breakable by a future quantum attacker) can never
 replace a registered Falcon key immediately. See below.
+
+### The guarantee
+
+A finalized checkpoint for `(slot, bank_hash)` means: validators holding at
+least 60% of the epoch's stake each replayed the chain up to `slot`, computed
+`bank_hash` themselves, saw their own node finalize (and root) it, and signed
+it with a Falcon key registered for their vote account. The bank hash comes
+from the `SlotHashes` sysvar of the node's own finalized bank, read over its
+own JSON-RPC: nothing comes from a certificate, a leader or a third party.
+It is a canary for the ledger, not a second consensus: Alpenglow never waits
+for Afterglow.
+
+If BLS is broken and an attacker forges certificates for a block that cannot
+be replayed, or whose bank hash is wrong, honest nodes never root it, their
+sidecars stop signing, and Afterglow stops finalizing. Different blocks shown
+to different nodes split the signatures, and the program finalizes only the
+first bank hash at a slot. A devnet checkpoint cannot be opened on mainnet
+(the `SlotHashes` check at `open`). **Not stopped:** a forged certificate for
+a *valid* block that honest validators did not vote for, shown to every node
+first. Every node replays and roots it, so the ledger is still valid, but the
+attacker chose between valid histories.
+
+**Locked stake.** Falcon keys are registered with BLS, and by default BLS can
+also replace a key after a two-epoch delay. So a checkpoint's post-quantum
+strength is the stake of its signers whose keys are **locked**: BLS recovery
+off (`set_bls_recovery(false)`) and no re-registration pending. The
+coordinator reports `signed_stake` and `locked_stake` for every checkpoint; a
+checkpoint is **PQ-final** when `locked_stake` alone reaches 60%. This is
+reported, not enforced: the program finalizes at 60% of signed stake. Once one
+of a key's signatures is in a finalized quorum, the sidecar logs the command
+that locks it ([lock prompt](#lock-prompt)).
+
+**Known limits.**
+
+- **Registration is BLS-only.** Nothing protects a vote account that has not
+  registered before BLS breaks. The defence is registering early.
+- **The program's upgrade authority** can rewrite every rule. Until it is a
+  post-quantum key or removed (program made immutable), the guarantee rests
+  on whoever holds it.
+- **Snapshot boot.** A node started from a snapshot holds up to 512
+  `SlotHashes` entries it did not compute, and nothing over RPC says where
+  they end. The sidecar signs only windows that closed after its session
+  started (see [sessions](#operator-guide)), so a restart costs a few
+  checkpoints, never a signature over a hash the node did not compute.
+- **Root only after replay.** Both clients root (and report at `finalized`)
+  only blocks they replayed themselves; this was checked in their code (split
+  design, Appendix A) and is re-checked on each new major client version.
+- **Agave's `finalized` is not its root**: it moves on a finalization
+  certificate alone. The sidecar's rooted check (`getBlocks`) closes this.
 
 ## Registry
 
@@ -124,10 +174,11 @@ program does not enforce the 64-slot cadence.
 Several quorums can exist for one slot (different messages). With a 60%
 threshold two can both finalize only if more than 20% of stake equivocated.
 
-Cost: a verify transaction carries 5 signatures, about 878k-918k CU and 3,787 B
-(TXv1, no lookup tables); one signature is about 175k-185k CU and 983 B. On
+Cost: a verify transaction carries 5 signatures, about 840k-918k CU and 3,821 B
+(TXv1, no lookup tables); one signature is about 167k-185k CU and 1,017 B. On
 mainnet (690 validators) 58 signers reach 60%, so a quorum is about 12 verify
-transactions (plus `open`, 377 B, 3.5k CU), about 10.7M CU, plus about 0.003
+transactions (plus `open`, 410 B: 5,302 CU in Mollusk, 5.8k-6.9k CU live, the
+rest being the `SlotHashes` search), about 10.7M CU, plus about 0.003
 SOL rent until the coordinator closes it, 640 slots after a newer quorum is
 `Latest` (about ten quorums, 0.03 SOL, held at a time). At one
 checkpoint per 64 slots that is about 170k CU per block on average.
@@ -144,7 +195,17 @@ would close the gap.
 ## Operator guide
 
 `afterglow-sidecar` runs next to an unmodified validator and needs only its
-JSON-RPC. Every 3 seconds it reads the `SlotHashes` sysvar with
+JSON-RPC. One binary and one config serve both clients:
+
+- **Agave:** start the validator with `--rpc-port` and keep RPC on
+  localhost (`--rpc-bind-address 127.0.0.1`).
+- **Firedancer:** enable the `[rpc]` tile. Its `finalized` bank is already
+  its root, so the rooted check below is redundant there but harmless. (An
+  end-to-end run against a Firedancer node is still a release gate.)
+
+The sidecar calls only `getAccountInfo` (`SlotHashes`, at `finalized`),
+`getBlocks` (at `finalized`) and `getGenesisHash`, plus `getAccountInfo` on
+its own `FalconKey`. Every 3 seconds it reads the `SlotHashes` sysvar with
 `getAccountInfo` at `finalized` commitment. The entries are the finalized
 bank's ancestors' `(slot, bank hash)`, newest first, so each entry is the
 parent of the one before it.
@@ -294,14 +355,35 @@ The sidecar keeps every attestation it posted for 448 slots, also in
 (an unreadable file is ignored with a warning). When the coordinator answers
 with a `boot_id` it has not seen before (it restarted and lost its in-memory
 candidates), it posts them again, skipping any still being delivered; this
-re-sends existing signatures and never signs anything twice. Once the coordinator answers `lock_recommended: true`,
-the sidecar logs, at warn level and once per run, the `disable-bls-recovery`
-command that locks the key (see the advice below).
+re-sends existing signatures and never signs anything twice.
 
-`afterglow-sidecar status --config <path>` prints the vote, the sha256 of the
-loaded Falcon key (prepared form), the registered slot, whether BLS recovery
-is on, any pending re-registration's epoch, and whether the onchain key
-matches the loaded one.
+<a id="lock-prompt"></a>**Lock prompt.** Once the coordinator answers
+`lock_recommended: true` (one of this vote's signatures is in a finalized
+quorum while its key still has BLS recovery on), the sidecar logs at warn
+level, once per run:
+
+```
+Falcon key proven onchain; lock it against BLS takeover: afterglow-sidecar disable-bls-recovery --key /etc/afterglow/falcon.key --vote <VOTE> --coordinator <URL> --rpc <RPC URL>
+```
+
+Locking stays a manual step: a locked key that is lost cannot be recovered
+(see the [BLS recovery advice](#operator-guide) above, and back up the key
+first).
+
+`afterglow-sidecar status --config <path>` reads the vote's `FalconKey` over
+`rpc` and prints:
+
+```
+vote: <VOTE>
+falcon key: <sha256 of the loaded key, prepared form>
+registered slot: <slot>
+bls recovery: on | off
+pending re-registration: none | epoch <E>
+onchain key: matches the loaded key | DIFFERS from the loaded key (onchain <sha256>)
+```
+
+`bls recovery: off` with no pending re-registration means the key counts
+toward `locked_stake`.
 
 ## Coordinator guide
 
@@ -315,15 +397,31 @@ closes the quorums it opened (rent back to the payer): one that lost its slot
 (not final, `Latest` reached the slot) at once, a final one once `Latest` is
 640 slots past it (until then it stays readable), and
 submits registrations and key actions for validators after checking
-everything the program would check. State is in memory: a restart loses
-pending candidates (a sidecar stops retrying an attestation once it got a
-202, so those windows are lost), and quorums the payer opened are found
-again onchain.
+everything the program would check. State is in memory. Every answer to
+`POST /v1/attestations` carries a `boot_id`, random per process, and a
+sidecar that sees a new one re-posts the signatures it holds for the last 448
+slots, so a restart loses no signature still useful. The checkpoint being
+collected at the restart can still be skipped: a sidecar hears of the new
+`boot_id` only from its next post, a window later, and by then the next
+checkpoint competes with the re-posted one (see [Live runs](#runs-for-the-split-design-2026-12-30)).
+Quorums the payer opened are found again onchain.
+
+Each candidate moves `pending` → `final_offchain` (verified signatures hold
+60% of the epoch's stake, before any transaction lands) → `finalized`
+(`Latest` is or was its quorum). It ends `superseded` when `Latest` reaches
+its slot with another bank hash or passes it (the program finalizes only
+forward, one bank hash per slot), or `expired` when finalizing keeps failing
+or its quorum can no longer be opened (more than 448 slots behind the tip, or
+`open` failed `UnknownSlotHash`). Quorums are opened only for slots newer
+than `Latest`.
 
 ```sh
 cargo build --release -p afterglow-coordinator
 afterglow-coordinator --config /etc/afterglow/coordinator.toml   # this default path
 ```
+
+On SIGTERM or Ctrl-C it stops taking connections and exits once the requests
+in flight finish, or after 5 s (open `/v1/stream` responses never finish).
 
 Config (TOML):
 
@@ -361,7 +459,8 @@ Endpoints (errors are `{"code": "<Code>", "message": "..."}`):
 | `POST /v1/registrations` (`SignedRegistration`, from `register --out`) | 202 `{signature, confirmed}`; 400 malformed; 404 not in the current stake set; 409 already registered; 422 the program would reject it (bad signature or hints, bad key, no BLS key) or did; 429 rate limited or already one with this authorization this epoch; 503 RPC down, no stake set, or no payer |
 | `POST /v1/key-actions` `{vote, action}` (rotate, set/clear BLS recovery, request/cancel/finish re-registration) | as registrations; 404 also for an unregistered vote; 422 also for recovery disabled, nothing pending, wrong pending key, or too early |
 | `GET /v1/latest` | 200 `{slot, quorum, message_hash}` (the onchain `Latest`; slot 0 before the first quorum); 404 `Latest` not initialized; 503 RPC down |
-| `GET /v1/checkpoints/{slot}` | 200 `{slot, message_hash, bank_hash, signed_stake, locked_stake, signers, total_stake, state}`; `state` is `pending` (below 60%), `final_offchain` (verified signatures hold 60%), `finalized` (`Latest` is or was its quorum), `superseded` (`Latest` reached the slot with another bank hash, or passed it) or `expired` (given up after repeated failed finalizations); `locked_stake` counts signers whose key has BLS recovery off and no re-registration pending; 404 no candidate |
+| `GET /v1/checkpoints/{slot}` | 200 `{slot, message_hash, bank_hash, signed_stake, locked_stake, signers, total_stake, state}`; `state` is `pending` (below 60%), `final_offchain` (verified signatures hold 60%), `finalized` (`Latest` is or was its quorum), `superseded` (`Latest` reached the slot with another bank hash, or passed it) or `expired` (given up after repeated failed finalizations, or its quorum can no longer be opened: more than 448 slots old, or `open` failed `UnknownSlotHash`); `locked_stake` counts signers whose key has BLS recovery off and no re-registration pending; 404 no candidate |
+| `GET /v1/stream` | Server-Sent Events: one `checkpoint` event at once per state change, and per stake change at most every 200 ms per candidate (the last value is always sent); `data` is `{slot, message_hash, bank_hash, state, signed_stake, locked_stake, total_stake, signers, tx?}`, `tx` being the finalizing transaction once known. Keep-alive every 15 s; a subscriber more than 1,024 events behind skips the ones it missed |
 | `GET /health`, `GET /metrics` | `ok`, or 503 with the reason when RPC showed no new slot for 60 s or the payer is below `low_balance_lamports`; Prometheus text |
 
 Metrics (`afterglow_coordinator_*`): `attestations_accepted_total`,
@@ -520,9 +619,15 @@ staked account shares one, so each gets its own identity.
 `LocalCluster`, each with its own ledger, RPC and an equal stake, and one
 sidecar per validator. Two signers must leave a checkpoint `pending` and
 `Latest` at 0; three must finalize it; then a different three must finalize
-the next one. For each, every node's `SlotHashes` must hold the bank hash in
-the quorum's message. `NONVOTING=1` turns ordinary voting off on the fourth
-validator, whose endorsement must still count.
+the next one, and `/v1/stream` must show it go `pending` → `final_offchain` →
+`finalized`. Then the coordinator is stopped while the next checkpoint is
+still collecting and started again: that checkpoint must still finalize
+(the sidecars re-post on the new `boot_id`, counted in
+`afterglow_sidecar_reposts`), followed by the next two windows' checkpoints.
+For each finalized checkpoint, every node's `SlotHashes` must hold the bank
+hash in the quorum's message. `NONVOTING=1` turns ordinary voting off on the
+fourth validator, whose endorsement must still count. The stream is saved to
+`stream.log` in the work directory.
 
 ```sh
 agave=$(mktemp -d)
@@ -538,6 +643,64 @@ EPOCH_STAKES_DIR=../epoch-stakes-program python3 scripts/cluster/run.py \
 `PROFILE` picks the coordinator, sidecar and crank builds (default `release`);
 `COORDINATOR_PORT` defaults to 20080, and the four ports above it serve sidecar
 metrics. Logs and throwaway keys stay in the printed work directory.
+
+### Runs for the split design, 2026-12-30
+
+Agave 4.5.0-rc.1 `LocalCluster` (debug build), release coordinator and
+sidecars, epoch-stakes @ a14dd59. Every program call is a TXv1 transaction.
+
+**Four validators** (`scripts/cluster/run.py`, all four voting): slot 127
+stayed `pending` with two signers (50%) and `Latest` at 0, then five
+consecutive checkpoints finalized with three signers (75%) each, every node's
+`SlotHashes` holding the quorum's bank hash. The coordinator was stopped
+while 319 was `pending` with one signature, and started again 2 s later; the
+sidecars re-posted 3, 2 and 2 signatures on the new `boot_id`, and 319 still
+finalized. `/v1/stream` showed every one `pending` → `final_offchain` →
+`finalized`. Sidecars 1-3 each logged the lock prompt.
+
+| Slot | Signers | Finalizing transaction |
+|---|---|---|
+| 191 | 0, 1, 2 | `4ozN74F9F296mEdw5nux6KjTuGviUNWuMVwduGHzyi9SwMAPuU1Lp8EUpScbdPWmARMoMoiPd8qHAj343UhMCUx8` |
+| 255 | 1, 2, 3 | `5PyEHqcEVEGduSdNmcNpmkacW8DHxzdEnFZAdW6Sx4F2tStr7cE7NmuM6Q9soZsEFEZNCFzLomY51TTjMzcxRJFp` |
+| 319 (across the restart) | 1, 2, 3 | `2eyL4YUVEnWA8p6bhDeuLFiJcADFNmHzw2JzHhX5Q9b73PTFkCDFutsuxhUkjjsFEi5us2CBLYFYzf14HQnjpZMj` |
+| 383 | 1, 2, 3 | `2muWab6RtaDqZSnDehkzRXt4gYSX35ZJDLg1hJiikQaNWAoEE65QzKA3Ux2a2eJzqmChz2mccjsRepaRXinn9MkD` |
+| 447 | 1, 2, 3 | `395B5XcrFP6PLnK6pWagpxoghtksWpwsKT83gDPGru9FsimtmES6vtycFEy2fBHNJ2MG8KnoxazWsTh27eEVCQTN` |
+
+The other two restart runs lost that race: an earlier all-voting run (319
+`superseded` by 383) and one with `NONVOTING=1` (the fourth validator not
+voting, its endorsement still counted). In the latter, 63 stayed `pending`,
+127 and 191 finalized, the coordinator was stopped while 255 was `pending`,
+and 255 ended `superseded`: 319, 383 and 447 finalized after the restart
+(`5Xx8KiFcVFdYwGcYmk4jRbs862Ahhz3QHvpWJXeg7pkNM2azKyscr1z7p9mwSzq5WKCKvNd2RXXyQrpcZUptEAo7`,
+`3vuq4TUbF9kAjE1GLyAnmkLZK4yeaSvNpyEKemptYhZDcznn5NTrNg7KqNN9ECHXQ2peTGWsXQcyKqDHq3UtMWrm`,
+`3rifu9rMJ8KTmLGS2nXKdPnPS9dKFAZPb3ikudeoZ2vH5S6UT5137brFLPZgwQf7FqdD5Cy2cdLy9tR5sHtwsAfQ`).
+A sidecar that had its 202 before the restart learns of the new `boot_id`
+only from the answer to its next post, one window later. Its re-post brings
+the old candidate back to three signatures, but the next window's candidate
+reaches three at about the same moment, and the coordinator finalizes the
+newest. `Latest` still commits to the skipped slot through the bank hash
+chain, but that slot never gets a quorum of its own. So today a restart
+loses no signature, but can lose the checkpoint that was being collected.
+
+**`e2e-local.sh`** (solana-cli 4.4.1 test validator, `--alpenglow`):
+`Latest` advanced to 703, 767 and 831 in 29 s with no failed transaction, and
+the stream showed each go `pending` → `final_offchain` → `finalized`.
+
+| Transaction | Size (B) | CU | Signature |
+|---|---|---|---|
+| init_latest | 250 | 4,467 | `5t6LGo5VUyQw4iQZdK7DDyWn9rn3wWtmRsDoLnbedcrydZerm94b7YQ9JqNtTk59Ku96SCG8EVTmzX8VZxEAz2Vt` |
+| register val0 | 1,852 | 237,360 | `2Q5cQkQYHKRaa2j1BFfGLLvdVM69y6W4RcYWyPqDhsuhaGbCxc99N8iGUwSTnrEfsur8YwvK6K3QyscMhkvhVuc4` |
+| open (slot 703) | 410 | 5,945 | `2DHGJA76bhoh6dwtbgDR8DGBv1GgarW9FFa747w9DVncNdpZT8sYQkwkEXsLGuwb2inrwXThHd83y8hFccRVNq13` |
+| verify, 1 signature | 1,017 | 176,806 | `4SrcdYpiLFPz25D9s8FK1X8bUwMsQaV9EWcrowC3gzeotk7oKkP2HKiopzAoxPUhgVtM1zGWAhgZxXwKFg77UHp9` |
+| open (slot 767) | 410 | 5,778 | `eQXXhC9tFhBLSi5ZukKnp3RZf4hf56BgM98PfrsPLsrBqTDUJEW89fHGCKKfwBTNrFtXgDj6uh9EwLedgdSazmQ` |
+| verify, 1 signature | 1,017 | 176,727 | `2oGS3fBERaJcdqGw5BBfV9dZKL3jBHzbhErmHENMtz4oHF6ccPaBVb6VjudoYxkuSeUVbSjZnNcBEPBsNE3egGVn` |
+| open (slot 831) | 410 | 6,938 | `647kTLCv5AKynPgQsSeppeRqcN76vw4k6SsndY9y39fbEiPigeqzw2kxGLFqbc78m6CEmABavkfFz5LuuXxiTa4u` |
+| verify, 1 signature | 1,017 | 166,822 | `2Kn1CjXAg88wUzzrrrJpymuJnu5ReSqK4BczeVJA6heyfFuYXPaZWNoEZHZgckXaq7FbF5gMBDTydhXVo2E7X64u` |
+
+(The other four registrations were 228,506 to 238,072 CU.) `open` now reads
+`SlotHashes` and `verify` carries the event authority and the program for the
+self-CPI event, so both are larger than in the runs below. The bootstrap
+validator holds most of the stake, so one signature finalizes.
 
 ### Runs with message version 2, 2026-12-29
 
