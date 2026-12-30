@@ -505,6 +505,8 @@ impl State {
                 (*finalized, done, c.signed_stake)
             })
             .map(|(finalized, (s, hash), c)| {
+                // Same rule as `follow_latest`, for the window before the next
+                // tip refresh applies it to the stored status.
                 let superseded =
                     latest.is_some_and(|l| l.slot >= *s) && c.status != CheckpointState::Finalized;
                 let locked_stake = c

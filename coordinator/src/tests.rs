@@ -2079,3 +2079,37 @@ async fn open_superseded_marks_candidate_superseded() {
     assert_eq!(finalizer::tick(&e.state, &e.chain, &p).await, None);
     assert_eq!(e.sent().len(), 1);
 }
+
+#[tokio::test]
+async fn finalized_candidate_is_never_marked_superseded() {
+    let e = Env::new(&[10; 10]);
+    init_latest(&e);
+    let st = Arc::new(State::new(test_config()));
+    for v in &e.vals {
+        accept(&st, &e.chain, post(v, TIP, 1)).await.unwrap();
+    }
+    let key = (TIP, r_key(&attestation(TIP, 1)));
+    // Mid-attempt: a tip refresh sees another coordinator finalize this
+    // candidate, then `Latest` moves on to a newer slot.
+    let seen = st.clone();
+    e.chain.with(|c| {
+        c.on_next_send = Some(Box::new(move || {
+            seen.lock().candidates.get_mut(&key).unwrap().status = CheckpointState::Finalized;
+        }));
+        c.latest_before_next_send = Some(LatestInfo {
+            slot: TIP + 64,
+            quorum: Pubkey::new_unique(),
+            message_hash: [9; 32],
+        });
+    });
+    assert_eq!(finalizer::tick(&st, &e.chain, &payer()).await, None);
+    assert_eq!(tags(&e.sent()), vec![vec![OPEN]]);
+    assert_eq!(
+        st.lock().candidates[&key].status,
+        CheckpointState::Finalized
+    );
+    assert_eq!(
+        st.checkpoint(TIP).unwrap().state,
+        CheckpointState::Finalized
+    );
+}

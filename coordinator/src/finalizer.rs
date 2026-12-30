@@ -129,8 +129,12 @@ pub async fn tick(state: &State, chain: &impl Chain, payer: &Payer) -> Option<Fi
         Outcome::Superseded => {
             let mut g = state.lock();
             g.finalize_failures.remove(&key);
+            // A tip refresh may have seen it finalized (by another
+            // coordinator) mid-attempt, before `Latest` moved on: keep that.
             if let Some(c) = g.candidates.get_mut(&key) {
-                c.status = CheckpointState::Superseded;
+                if c.status != CheckpointState::Finalized {
+                    c.status = CheckpointState::Superseded;
+                }
             }
             None
         }
@@ -142,7 +146,9 @@ pub async fn tick(state: &State, chain: &impl Chain, payer: &Payer) -> Option<Fi
             g.finalize_failures.insert(key, f);
             if give_up {
                 if let Some(c) = g.candidates.get_mut(&key) {
-                    c.status = CheckpointState::Expired;
+                    if c.status != CheckpointState::Finalized {
+                        c.status = CheckpointState::Expired;
+                    }
                 }
                 state.metrics.finalize_giveups.fetch_add(1, Relaxed);
                 tracing::warn!(slot = key.0, failures = f.count, "giving up on candidate");

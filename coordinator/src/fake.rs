@@ -111,6 +111,8 @@ pub struct FakeState {
     /// Becomes `latest` just before the next `send_v1` is processed (another
     /// quorum finalizing in between).
     pub latest_before_next_send: Option<LatestInfo>,
+    /// Runs (outside the fake's lock) at the start of the next `send_v1`.
+    pub on_next_send: Option<Box<dyn FnOnce() + Send>>,
     /// Every transaction processed (repeats of one are not).
     pub sent: Vec<SentTx>,
     /// Number of `send_v1` calls, repeats included.
@@ -155,6 +157,7 @@ impl FakeChain {
                 bls_keys: HashMap::new(),
                 latest: None,
                 latest_before_next_send: None,
+                on_next_send: None,
                 sent: Vec::new(),
                 sends: 0,
                 drop_sends: 0,
@@ -593,6 +596,9 @@ impl Chain for FakeChain {
 
     async fn send_v1(&self, tx: Vec<u8>) -> Result<Signature> {
         let (mut sent, sig) = decode(&tx);
+        if let Some(f) = self.with(|s| s.on_next_send.take()) {
+            f();
+        }
         self.with(|s| {
             s.sends += 1;
             if let Some(l) = s.latest_before_next_send.take() {
