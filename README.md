@@ -360,7 +360,9 @@ advanced in 30 s, or if checkpoints have waited on the rooted check for
 
 The sidecar keeps every attestation it posted for 416 slots (finalized tip), also in
 `<vote>.posts.json` beside the slot record, so they survive its own restart
-(an unreadable file is ignored with a warning). When the coordinator answers
+(an unreadable file is ignored with a warning). At start it sends every
+kept post once more, so a signature still retrying when the sidecar stopped
+is not lost. When the coordinator answers
 with a `boot_id` it has not seen before (it restarted and lost its in-memory
 candidates), it posts them again, skipping any still being delivered; this
 re-sends existing signatures and never signs anything twice. The answer to a

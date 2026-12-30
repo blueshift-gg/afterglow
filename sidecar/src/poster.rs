@@ -312,6 +312,41 @@ impl Poster {
         });
     }
 
+    /// Deliver every unexpired kept post once, as `post` would. Call once at
+    /// startup, after [`Poster::with_store`]: a post loaded from disk may
+    /// still have been retrying when the previous run ended, and a
+    /// coordinator that kept its boot id would never be sent it otherwise.
+    /// Re-sends stored bytes; signs nothing and never touches the high-water
+    /// record.
+    pub fn redeliver_kept(&mut self) {
+        let tip = *self.ctx.tip.borrow();
+        let again: Vec<(AttestationPost, InFlight)> = {
+            let mut g = self.ctx.shared.lock().unwrap();
+            g.kept.retain(|&s, _| !expired(s, tip));
+            g.save();
+            let posts: Vec<AttestationPost> = g.kept.values().cloned().collect();
+            posts
+                .into_iter()
+                .filter(|p| g.in_flight.insert(p.slot))
+                .map(|p| {
+                    let guard = InFlight(self.ctx.shared.clone(), p.slot);
+                    (p, guard)
+                })
+                .collect()
+        };
+        if !again.is_empty() {
+            tracing::info!(
+                posts = again.len(),
+                "delivering the posts kept from the last run"
+            );
+        }
+        for (p, guard) in again {
+            let slot = p.slot;
+            let task = spawn_delivery(self.ctx.clone(), p, guard);
+            self.tasks.insert(slot, task);
+        }
+    }
+
     /// Start delivering `p`. Returns `None` (and does nothing) if `p.slot`
     /// already has a task. The handle resolves when delivery ends.
     pub fn post(&mut self, p: AttestationPost) -> Option<&JoinHandle<PostOutcome>> {
@@ -944,6 +979,36 @@ mod tests {
         let (p, _m) = poster(&url, tip);
         let p = p.with_store(store.clone());
         assert!(p.ctx.shared.lock().unwrap().kept.is_empty());
+    }
+
+    #[tokio::test]
+    async fn kept_posts_redelivered_once_at_startup() {
+        // The coordinator keeps its boot id across the sidecar's restart, so
+        // only the start-up re-delivery can send what was still retrying.
+        let (url, _boot, slots) = booting_server("a").await;
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("v.posts.json");
+        let saved = Saved {
+            boot_id: Some("a".into()),
+            posts: [1, 63, 127].map(sample).to_vec(),
+        };
+        std::fs::write(&store, serde_json::to_vec(&saved).unwrap()).unwrap();
+        // Slot 1 is expired at this tip.
+        let (_tip_tx, tip) = watch::channel(1 + SIDECAR_EXPIRY_SLOTS);
+        let (p, m) = poster(&url, tip);
+        let mut p = p.with_store(store);
+        p.redeliver_kept();
+        wait_until("delivery", || async {
+            count(&slots, 63) == 1 && count(&slots, 127) == 1
+        })
+        .await;
+        // Deliveries share the normal path: no second task for a slot.
+        assert!(p.post(sample(63)).is_none());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(count(&slots, 63), 1);
+        assert_eq!(count(&slots, 127), 1);
+        assert_eq!(count(&slots, 1), 0, "expired: not sent");
+        assert_eq!(m.posts_ok.load(Relaxed), 2);
     }
 
     #[tokio::test]

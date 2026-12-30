@@ -270,6 +270,9 @@ async fn run(cfg: Config) -> Result<()> {
     let mut poster = Poster::new(&cfg.coordinator, tip_rx, metrics.clone())
         .with_lock_command(lock_command)
         .with_store(store);
+    // What was still retrying when the last run ended goes out again now,
+    // whether or not the coordinator restarted.
+    poster.redeliver_kept();
     tracing::info!(%vote, coordinator = %cfg.coordinator, "afterglow-sidecar running");
 
     // SIGTERM is what `systemctl stop` sends.
