@@ -111,9 +111,12 @@ git tag api-v0.1.0 && git push origin api-v0.1.0
 gh workflow run api.yml -f network=devnet -f version=0.1.0
 ```
 
-After each image's first build, make its package public (organization →
-Packages → the package → Package settings). The cluster pulls without a
-credential, and the source is public already.
+The packages stay private. `namespace.sh` copies the cluster's
+`default/ghcr-secret` into each namespace and gives it to the namespace's
+`default` service account, which the pods run as, so every release, rollbacks
+included, pulls with it. If that token expires or is replaced, copy the new
+one again (rerun `namespace.sh` for each namespace with a fresh kubeconfig
+path). An `ImagePullBackOff` means this secret is missing or stale.
 
 A deploy finishes only when the pod's own `/health` is green, and otherwise
 prints why. To roll back, run the workflow with the older version: it uses

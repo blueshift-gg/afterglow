@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Creates the namespace afterglow-<service>-<network> and writes a kubeconfig
+# Creates the namespace afterglow-<service>-<network>, copies default/ghcr-secret
+# into it so its pods can pull the private images, and writes a kubeconfig
 # that can deploy there and nowhere else. Run once per service and network by
 # a cluster admin; running it again changes nothing.
 #
@@ -19,6 +20,16 @@ dir=$(cd "$(dirname "$0")" && pwd)
 export NAMESPACE="afterglow-$service-$network"
 # shellcheck disable=SC2016
 envsubst '${NAMESPACE}' <"$dir/namespace.yaml" | kubectl apply -f -
+
+# The images are private: copy the cluster's GHCR pull secret, the one the
+# other services use.
+kubectl -n default get secret ghcr-secret -o json |
+  NAMESPACE=$NAMESPACE python3 -c '
+import json, os, sys
+s = json.load(sys.stdin)
+print(json.dumps({"apiVersion": "v1", "kind": "Secret", "type": s["type"], "data": s["data"],
+                  "metadata": {"name": "ghcr-secret", "namespace": os.environ["NAMESPACE"]}}))' |
+  kubectl apply -f -
 
 token='' ca=''
 for _ in $(seq 20); do
