@@ -167,8 +167,8 @@ fn summary() {}
 ///
 /// One entry per `FalconKey` account in the last `getProgramAccounts`
 /// snapshot (refreshed every 60 s), sorted by stake, largest first.
-/// `falcon_key_hash` is sha256 of the stored (prepared) key, as
-/// `afterglow-sidecar status` prints it. `registered_slot`, `bls_recovery`,
+/// `falcon_key_hash` is sha256 of the stored (prepared) key, as the sidecar's
+/// `status` command prints it. `registered_slot`, `bls_recovery`,
 /// `counter` and the pending re-registration are the account's fields;
 /// `pending_reregister_epoch` is the first epoch the re-registration can be
 /// finished in (requested epoch + 3, the program's `reregister_ready`).

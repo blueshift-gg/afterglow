@@ -308,7 +308,7 @@ pub fn trusted_tap(path: &Path) -> Result<PathBuf> {
 fn trusted_tap_as(path: &Path, uid: u32) -> Result<PathBuf> {
     trusted_file(
         path,
-        "fd_tap_path",
+        "afterglow-fd-tap",
         "run the tap",
         uid,
         &format!(

@@ -84,7 +84,7 @@ impl Health {
 /// One `FalconKey` account as last read.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KeyAccount {
-    /// `sha256` of the stored (prepared) Falcon key, as `afterglow-sidecar
+    /// `sha256` of the stored (prepared) Falcon key, as `afterglow-agave
     /// status` prints it.
     pub key_hash: [u8; 32],
     pub state: KeyState,

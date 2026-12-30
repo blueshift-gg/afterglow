@@ -27,9 +27,9 @@ RestartSec=5
 ReadWritePaths=/var/lib/afterglow
 NoNewPrivileges=yes
 ProtectSystem=strict
-# If the validator's config or ledger (genesis.bin) is under /home, use
-# ProtectHome=read-only (install.sh does when it finds them there).
-ProtectHome=yes
+# Not `yes`: Firedancer keeps its ledger under /home/<user>/.firedancer by
+# default, and without the genesis.bin there the sidecar signs nothing.
+ProtectHome=read-only
 PrivateTmp=yes
 StandardOutput=journal
 StandardError=journal

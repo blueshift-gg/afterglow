@@ -49,7 +49,7 @@ rpc() { curl -s -m 10 "$RPC" -H 'Content-Type: application/json' \
 result() { python3 -c 'import json,sys; print(json.load(sys.stdin)["result"])'; }
 
 for port in 18001 18003 18004 18005 18010 18701 18702 17999 18899 18902 18990 18991 19001 19007; do
-  if ss -Htuln "sport = :$port" | grep -q .; then echo "port $port is in use" >&2; exit 1; fi
+  if ss -Htuln "sport = :$port" | grep . >/dev/null; then echo "port $port is in use" >&2; exit 1; fi
 done
 
 PARENTS=()
@@ -95,7 +95,7 @@ cleanup() {
   done <"$WORK/before/sysctls.txt"
   for p in "${PARENTS[@]}"; do setfacl -b "$p"; done
   [ -s "$WORK/before/acl.txt" ] && setfacl --restore="$WORK/before/acl.txt"
-  rm -rf "$WORK/run"
+  rm -rf "${WORK:?}/run"
   mv /tmp/fd-*_nobody_* "$WORK/logs/fd/" 2>/dev/null
   snapshot "$WORK/after"
   log "host before/after:"
@@ -108,7 +108,7 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 for p in "${PARENTS[@]}"; do setfacl -m u:nobody:x "$p"; done
-rm -rf "$WORK/run"
+rm -rf "${WORK:?}/run"
 log "configure init hugetlbfs sysctl keys genesis snapshots"
 "$FD" --config "$CFG" configure init hugetlbfs sysctl keys >"$WORK/logs/configure-init.log" 2>&1
 "$FD" --config "$CFG" keys new "$WORK/run/vote-account.json" >>"$WORK/logs/configure-init.log" 2>&1

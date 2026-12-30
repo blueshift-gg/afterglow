@@ -147,7 +147,7 @@ step() {
 case "$1" in
 prep)
   [ "$(id -u)" = 0 ] || { echo "run as root" >&2; exit 1; }
-  if mount | grep -q " $C/"; then echo "$C has mounts: run down first" >&2; exit 1; fi
+  if mount | grep " $C/" >/dev/null; then echo "$C has mounts: run down first" >&2; exit 1; fi
   for n in sidecar-fd sidecar-tv stream coordinator crank fd tv; do
     [ -f "$C/$n.pid" ] && kill -0 "$(cat "$C/$n.pid")" 2>/dev/null && { echo "$n still runs: run down first" >&2; exit 1; }
   done
@@ -158,12 +158,12 @@ prep)
   [ -d "$LOGS" ] && mv "$LOGS" "$LOGS-$(date +%Y%m%d-%H%M%S)"
   mkdir -p "$LOGS/fd"
   for port in 28001 28180 28181 28182 28899 28900 17999 18001 18003 18004 18005 18010 18701 18702 18899 18902 19001 19007; do
-    ss -Htuln "sport = :$port" | grep -q . && { echo "port $port is in use" >&2; exit 1; }
+    ss -Htuln "sport = :$port" | grep . >/dev/null && { echo "port $port is in use" >&2; exit 1; }
   done
   record "$WORK/before"
   render_cfg 11111111111111111111111111111111
   # Remember whether `nobody` already had an entry: down removes only ours.
-  if getfacl -p /root 2>/dev/null | grep -q '^user:nobody:'; then touch "$C/acl-preexisting"
+  if getfacl -p /root 2>/dev/null | grep '^user:nobody:' >/dev/null; then touch "$C/acl-preexisting"
   else setfacl -m u:nobody:x /root; fi
   "$FD" --config "$CFG" configure init hugetlbfs sysctl >"$LOGS/configure.log" 2>&1
   log "hugepages: $(grep HugePages_Total /proc/meminfo)"
@@ -194,7 +194,7 @@ up)
     for _ in $(seq 60); do
       sleep 2
       root=$(fdm replay_root_slot || true)
-      if sol gossip 2>/dev/null | grep -qF "$FD_ID" \
+      if sol gossip 2>/dev/null | grep -F "$FD_ID" >/dev/null \
          && [ -n "$root" ] && [ $(( $(sol slot --commitment finalized) - root )) -lt 20 ]; then ok=1; break; fi
     done
     [ -n "$ok" ] && break
@@ -311,7 +311,7 @@ tapkill)
   dup=$(signed "$new" | sort | uniq -d | tr '\n' ' ')
   log "tapkill: $(echo "$after" | grep -o 'tap session ended ([A-Za-z]*)' | head -1), taps started $starts -> $(sm fd_tap_starts)," \
       "new baseline $base, first new signature $first, signed twice: ${dup:-none}"
-  echo "$after" | grep -q "TapExited" && [ "$(sm fd_tap_starts)" -gt "$starts" ] && [ -n "$base" ] \
+  echo "$after" | grep "TapExited" >/dev/null && [ "$(sm fd_tap_starts)" -gt "$starts" ] && [ -n "$base" ] \
     && [ "$first" -gt "$base" ] && [ -z "$dup" ] || { echo "tapkill check failed" >&2; exit 1; }
   ;;
 down)
@@ -323,7 +323,7 @@ down)
     setfacl -x u:nobody /root 2>/dev/null || true
     # -x leaves the mask entry it created; with no named entries left it
     # means nothing, so drop it too and /root's ACL is as before.
-    getfacl -p /root 2>/dev/null | grep -qE '^(user|group):[^:]+:' || setfacl -x m:: /root 2>/dev/null || true
+    getfacl -p /root 2>/dev/null | grep -E '^(user|group):[^:]+:' >/dev/null || setfacl -x m:: /root 2>/dev/null || true
   fi
   mv /tmp/fd-*_nobody_* /tmp/fd-*_root_* "$LOGS/fd/" 2>/dev/null || true
   rm -rf "$C/fd-run" "$C/ledger"

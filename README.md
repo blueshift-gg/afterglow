@@ -264,13 +264,15 @@ journalctl -u afterglow-firedancer -f
 ```
 
 Rerun `install.sh` to upgrade (and with `--fd-src` after every Firedancer
-upgrade: the tap must match the validator's commit). The units
+upgrade: the tap must match the validator's commit), then
+`systemctl restart` the service. A rerun keeps your config and your unit,
+edits included; delete the unit first to get the packaged one. The units
 (`packaging/systemd/`) run `Restart=always` with `NoNewPrivileges`,
 `ProtectSystem=strict`, `ProtectHome`, `PrivateTmp` and only
 `/var/lib/afterglow` writable; they log to the journal. Example configs with
-every key explained are in `packaging/config/`. If the validator's config or
-ledger is under `/home`, the Firedancer unit needs `ProtectHome=read-only`
-(`install.sh` sets it when the config is there).
+every key explained are in `packaging/config/`. The Firedancer unit has
+`ProtectHome=read-only`, not `yes`, because Firedancer keeps its ledger, with
+the `genesis.bin` the tap reads, under `/home` by default.
 
 **`check`** verifies everything `run` needs and signs nothing: the config
 parses, the key files are a matching Falcon-512 pair, the key's directory

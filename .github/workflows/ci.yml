@@ -164,4 +164,8 @@ jobs:
           for u in packaging/systemd/*.service; do
             sed 's|^ExecStart=[^ ]*|ExecStart=/bin/true|' "$u" >"$RUNNER_TEMP/$(basename "$u")"
           done
-          systemd-analyze verify "$RUNNER_TEMP"/afterglow-*.service
+          # It exits 0 on warnings such as an unknown directive, so any
+          # output about our units fails the job.
+          out=$(systemd-analyze verify "$RUNNER_TEMP"/afterglow-*.service 2>&1) || { echo "$out"; exit 1; }
+          echo "$out"
+          if grep -q 'afterglow-' <<<"$out"; then exit 1; fi

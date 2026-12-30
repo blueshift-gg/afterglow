@@ -15,12 +15,8 @@ use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
 
-#[cfg(feature = "agave")]
-use crate::commands::fetch_genesis_hash;
-use crate::commands::{fetch_falcon_key, redact_url};
-#[cfg(test)]
-use crate::config::parse_hash;
-use crate::config::Config;
+use crate::commands::{fetch_falcon_key, fetch_genesis_hash, redact_url};
+use crate::config::{parse_hash, Config};
 use crate::signer::{FalconKeypair, HighWater};
 
 /// What one check found.
@@ -114,7 +110,12 @@ pub async fn check(
         (None, _, _) => Err("no rpc configured, so the FalconKey cannot be read"),
         (_, Err(_), _) => Err("the key files did not load"),
         (_, _, Err(_)) => Err("the vote did not parse"),
-        (Some(rpc), Ok(key), Ok(vote)) => Ok(registered(rpc, vote, key, binary).await),
+        // The `rpc` source check has compared the genesis hash already.
+        (Some(rpc), Ok(key), Ok(vote)) => Ok(match source.0 {
+            "rpc" => Ok(()),
+            _ => same_cluster(rpc, &cfg.genesis_hash).await,
+        }
+        .and(registered(rpc, vote, key, binary).await)),
     };
     match registration {
         Ok(found) => r.push("registration", found),
@@ -164,8 +165,36 @@ fn slot_dir(cfg: &Config) -> Result<String> {
     }
 }
 
+/// `run` refuses an `rpc` on another cluster, so `check` must too.
+async fn same_cluster(rpc: &str, genesis_hash: &str) -> Result<()> {
+    let got = fetch_genesis_hash(rpc).await?;
+    if got != parse_hash(genesis_hash)? {
+        bail!(
+            "`rpc` {} is on another cluster (genesis {}) than genesis_hash {genesis_hash}",
+            redact_url(rpc),
+            bs58::encode(got).into_string()
+        );
+    }
+    Ok(())
+}
+
 /// No sidecar holds the key's or the vote's lock.
 fn lock(key: &Path, vote: &solana_pubkey::Pubkey, binary: &str) -> Result<String> {
+    use std::os::unix::fs::MetadataExt;
+    // Taking the lock creates `<vote>.slot.lock`: made by another user (root,
+    // say), the service could not open it afterwards.
+    let (owner, me) = (std::fs::metadata(key).map(|m| m.uid()), unsafe {
+        libc::geteuid()
+    });
+    if let Ok(owner) = owner {
+        if owner != me {
+            bail!(
+                "{} belongs to uid {owner}, not to this user (uid {me}): run `check` as the \
+                 service's user",
+                key.display()
+            );
+        }
+    }
     match HighWater::load(key, vote) {
         Ok(_) => Ok("free (no sidecar running on this key or vote)".into()),
         Err(e) if format!("{e:#}").contains("in use") => Err(anyhow!(
@@ -487,6 +516,18 @@ mod tests {
             matches!(r.outcome("registration"), Some(Outcome::Unknown(m)) if m.contains("no rpc")),
             "\n{r}"
         );
+
+        // `rpc` on another cluster, with a source that does not use it: `run`
+        // would refuse to start.
+        let mut w = world().await;
+        w.cfg.rpc = Some(rpc([1; 32], w.vote, Some(w.pk.clone())).await);
+        let r = check(
+            &w.cfg,
+            "afterglow-firedancer",
+            ("tap", async { Ok("fake".into()) }),
+        )
+        .await;
+        fails(&r, "registration", "another cluster");
 
         // Tap: a fake tap's hello, matching or not; a tap that exits first;
         // one that never says hello; one the trust check refuses.

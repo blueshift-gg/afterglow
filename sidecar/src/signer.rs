@@ -56,7 +56,7 @@ impl HighWater {
         let locked =
             std::fs::File::open(key).with_context(|| format!("opening {}", key.display()))?;
         if locked.try_lock().is_err() {
-            bail!("{} is in use by another afterglow-sidecar", key.display());
+            bail!("{} is in use by another Afterglow sidecar", key.display());
         }
         let path = key.with_file_name(format!("{vote}.slot"));
         // Taken before anything is written beside the key. Creating it also
@@ -70,7 +70,7 @@ impl HighWater {
             )
         })?;
         if vote_lock.try_lock().is_err() {
-            bail!("{vote} is in use by another afterglow-sidecar");
+            bail!("{vote} is in use by another Afterglow sidecar");
         }
         let slot = match std::fs::read_to_string(&path) {
             Ok(s) => Some(
