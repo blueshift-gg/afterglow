@@ -239,3 +239,26 @@ The user asked for all production gaps to be closed (2026-12-30). This task cove
 - [ ] **Step 1:** Write each file from the code, not from memory. Every metric name, command and file:line must exist at HEAD.
 - [ ] **Step 2:** Run `promtool check rules` and validate the dashboard JSON (`jq`). Spot-check the cost model's numbers with one re-measurement.
 - [ ] **Step 3:** Commit: `git commit -am "ops: runbooks, cost model, upgrade authority proposal, monitoring, audit package"`
+
+### Task 7: Program id → `Afterg1owgMvi2UpoXsuQUsFYPEXR7MXJQfv3T5B1xGQ` (runs right after the final-review fix pass, before Task 5)
+
+The user (2026-12-30): "I will be deploying on all clusters to this address Afterg1owgMvi2UpoXsuQUsFYPEXR7MXJQfv3T5B1xGQ". On 2026-12-30 that address had no account on mainnet, devnet or testnet. Deploys are fresh, not upgrades of the old devnet program at `9N2YhE1G6m2ZVUj7VTeG1NTEsnQZdgq1zp2pa72xggRc`. The user holds the keypair. Never generate or request it.
+
+**Files:**
+- `crates/afterglow/src/lib.rs` (`ID` bytes and doc comment)
+- `idl/build.mjs`, `idl/afterglow.json` (regenerate)
+- `scripts/cluster/afterglow-cluster.rs`, `scripts/e2e-local.sh`, `scripts/fd/cluster.sh`
+- `README.md`
+- `docs/superpowers/plans/2026-12-30-afterglow-deploy.md`: deploy steps become fresh deploys at this address on each cluster. The user runs them with their keypair, and validators register again.
+- Leave the 2026-12-27 historical docs alone, or add a one-line note. Don't rewrite history.
+- Any test fixture or constant derived from the id (PDAs such as `latest` and `event_authority`, IDL fixtures): regenerate. Never hand-edit derived bytes.
+
+**Requirements:**
+- Local runs (test validator, cluster scripts, Mollusk) load the program at the new address without its keypair: use `--bpf-program <addr> <so>`, or `--upgradeable-program <addr> <so> <local authority>`, or the genesis fixture.
+- A test pins the id: `program_id_is_afterglow_vanity`, asserting the base58 of `afterglow::ID` equals the address.
+- `grep -r 9N2YhE1G` over code, scripts and IDL returns nothing outside the historical docs.
+
+- [ ] **Step 1:** Write the failing test.
+- [ ] **Step 2:** Change the id, regenerate the IDL and fixtures, and update the scripts and docs.
+- [ ] **Step 3:** Run the full test command, `node idl/check.mjs`, and `scripts/e2e-local.sh` (local test validator on free ports, stopped by PID).
+- [ ] **Step 4:** Commit: `git commit -am "Program id: Afterg1owgMvi2UpoXsuQUsFYPEXR7MXJQfv3T5B1xGQ"`
