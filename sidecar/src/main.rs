@@ -44,6 +44,11 @@ enum Cmd {
         #[arg(long, default_value = DEFAULT_CONFIG)]
         config: PathBuf,
     },
+    /// Print the vote's onchain Falcon key state against the configured key.
+    Status {
+        #[arg(long, default_value = DEFAULT_CONFIG)]
+        config: PathBuf,
+    },
     /// Generate a Falcon-512 keypair: secret at <out>, public at <out>.pub.
     Keygen {
         #[arg(long)]
@@ -127,7 +132,7 @@ enum Cmd {
 #[derive(Args)]
 struct KeyCmd {
     /// Current (registered) Falcon secret key file.
-    #[arg(long)]
+    #[arg(long, alias = "key")]
     falcon: PathBuf,
     #[arg(long)]
     vote: Pubkey,
@@ -161,6 +166,10 @@ async fn main() -> Result<()> {
     });
     match cmd {
         Cmd::Run { config } => run(Config::load(&config)?).await,
+        Cmd::Status { config } => {
+            print!("{}", commands::status(&Config::load(&config)?).await?);
+            Ok(())
+        }
         Cmd::Keygen { out } => commands::keygen(&out),
         Cmd::Register {
             voter,
@@ -250,7 +259,13 @@ async fn run(cfg: Config) -> Result<()> {
         });
     }
     let (tip_tx, tip_rx) = watch::channel(0u64);
-    let mut poster = Poster::new(&cfg.coordinator, tip_rx, metrics.clone());
+    let lock_command = format!(
+        "afterglow-sidecar disable-bls-recovery --key {} --vote {vote} --coordinator {} --rpc <RPC URL>",
+        cfg.falcon_key.display(),
+        cfg.coordinator
+    );
+    let mut poster =
+        Poster::new(&cfg.coordinator, tip_rx, metrics.clone()).with_lock_command(lock_command);
     tracing::info!(%vote, coordinator = %cfg.coordinator, "afterglow-sidecar running");
 
     // SIGTERM is what `systemctl stop` sends.
@@ -285,5 +300,29 @@ mod tests {
         assert!(with(&["--coordinator", "http://s"]).is_ok());
         assert!(with(&["--server", "http://s"]).is_ok(), "deprecated alias");
         assert!(with(&[]).is_err());
+    }
+
+    #[test]
+    fn status_and_key_alias_parse() {
+        let c = Cli::try_parse_from(["afterglow-sidecar", "status", "--config", "s.toml"]).unwrap();
+        assert!(matches!(c.cmd, Some(Cmd::Status { .. })));
+        // The lock hint's `--key` names the Falcon key file.
+        let c = Cli::try_parse_from([
+            "afterglow-sidecar",
+            "disable-bls-recovery",
+            "--key",
+            "f.key",
+            "--vote",
+            "Vote111111111111111111111111111111111111111",
+            "--coordinator",
+            "http://c",
+            "--rpc",
+            "http://r",
+        ])
+        .unwrap();
+        match c.cmd {
+            Some(Cmd::DisableBlsRecovery { key }) => assert_eq!(key.falcon, PathBuf::from("f.key")),
+            _ => panic!("parsed another command"),
+        }
     }
 }

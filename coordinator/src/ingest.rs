@@ -97,6 +97,8 @@ pub struct Accepted {
     pub duplicate: bool,
     pub signed_stake: u64,
     pub total_stake: u64,
+    /// The vote's key is proven and BLS recovery is on (design 2.3).
+    pub lock_recommended: bool,
 }
 
 /// Checks `post` and adds it to its `(slot, sha256(message))` candidate.
@@ -248,10 +250,12 @@ async fn check_and_store(
     );
     c.signed_stake = c.signed_stake.saturating_add(stake);
     c.update_offchain();
+    let (signed_stake, total_stake) = (c.signed_stake, c.total_stake);
     let accepted = Accepted {
         duplicate: false,
-        signed_stake: c.signed_stake,
-        total_stake: c.total_stake,
+        signed_stake,
+        total_stake,
+        lock_recommended: g.lock_recommended(&vote),
     };
     g.publish(&key, None);
     let n = g.candidates.len();
@@ -316,6 +320,7 @@ impl Inner {
                     duplicate: true,
                     signed_stake: c.signed_stake,
                     total_stake: c.total_stake,
+                    lock_recommended: self.lock_recommended(&vote),
                 }));
             }
         }

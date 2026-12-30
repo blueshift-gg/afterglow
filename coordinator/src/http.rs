@@ -1,6 +1,8 @@
 //! HTTP routes.
 //!
-//! `POST /v1/attestations` answers 202 (stored), 409 (already stored), 400
+//! `POST /v1/attestations` answers 202 (stored) and 409 (already stored),
+//! both with an `AttestationAccepted` body carrying the process's `boot_id`
+//! and the lock hint, or 400
 //! (malformed), 422 (invalid), 404 (vote not staked / not registered), 503
 //! (no stake set for the epoch yet, or RPC down: retry), 429 (rate limited).
 //! Errors are `{"code": "<Reject>", "message": "..."}`.
@@ -13,13 +15,19 @@
 //! early; or it did reject the transaction), 429 (rate
 //! limited, or this vote already had a submission this epoch), 503 (RPC
 //! down, no stake set yet, or no payer configured).
+//!
+//! `GET /health` answers 200, or 503 with a plain-text reason when RPC showed
+//! no new slot for `slot_stale_after` (60 s) or the payer's balance is under
+//! `low_balance_lamports`.
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::Arc;
 use std::time::Instant;
 
-use afterglow_core::api::{AttestationPost, KeyActionPost, LatestResponse, SignedRegistration};
+use afterglow_core::api::{
+    AttestationAccepted, AttestationPost, KeyActionPost, LatestResponse, SignedRegistration,
+};
 use axum::body::Bytes;
 use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRequestParts, Path, State as AxState};
 use axum::http::request::Parts;
@@ -141,12 +149,6 @@ impl<C: Send + Sync> FromRequestParts<Arc<App<C>>> for ClientIp {
     }
 }
 
-#[derive(Serialize)]
-struct AcceptedBody {
-    signed_stake: u64,
-    total_stake: u64,
-}
-
 async fn post_attestation<C: Chain>(
     AxState(app): AxState<Arc<App<C>>>,
     ClientIp(ip): ClientIp,
@@ -163,19 +165,22 @@ async fn post_attestation<C: Chain>(
         return Reject::BadEncoding.into_response();
     };
     match ingest::accept(&app.state, &app.chain, post).await {
-        Ok(a) if a.duplicate => error(
-            StatusCode::CONFLICT,
-            "Duplicate",
-            "this vote already signed this checkpoint",
-        ),
-        Ok(a) => (
-            StatusCode::ACCEPTED,
-            Json(AcceptedBody {
+        Ok(a) => {
+            // 409 carries the same body, so a re-posting sidecar still learns
+            // the boot id and the lock hint.
+            let status = if a.duplicate {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::ACCEPTED
+            };
+            let body = AttestationAccepted {
                 signed_stake: a.signed_stake,
                 total_stake: a.total_stake,
-            }),
-        )
-            .into_response(),
+                boot_id: app.state.boot_id().to_owned(),
+                lock_recommended: a.lock_recommended,
+            };
+            (status, Json(body)).into_response()
+        }
         Err(r) => r.into_response(),
     }
 }
@@ -332,6 +337,39 @@ async fn get_checkpoint<C: Chain>(
     }
 }
 
+/// 503 when RPC showed no new slot for `slot_stale_after`, or the payer is
+/// under `low_balance_lamports`; the body says which.
+async fn health<C: Chain>(AxState(app): AxState<Arc<App<C>>>) -> Response {
+    let unhealthy =
+        |reason: String| (StatusCode::SERVICE_UNAVAILABLE, reason + "\n").into_response();
+    if let Err(e) = app.state.tip(&app.chain).await {
+        tracing::warn!("health: rpc: {e:#}");
+    }
+    let stale_after = app.state.cfg().slot_stale_after;
+    match app.state.slot_age() {
+        None => return unhealthy("no slot from RPC yet".into()),
+        Some(age) if age >= stale_after => {
+            return unhealthy(format!("no new slot from RPC for {}s", age.as_secs()))
+        }
+        Some(_) => {}
+    }
+    if let Some(payer) = &app.payer {
+        // A failed read is left to the slot check: RPC that stays down goes
+        // red there.
+        match app.chain.balance(&payer.pubkey()).await {
+            Ok(b) => {
+                app.state.metrics.payer_balance.store(b, Relaxed);
+                let low = app.state.cfg().low_balance_lamports;
+                if b < low {
+                    return unhealthy(format!("payer balance {b} lamports is below {low}"));
+                }
+            }
+            Err(e) => tracing::warn!("health: payer balance: {e:#}"),
+        }
+    }
+    "ok\n".into_response()
+}
+
 async fn metrics<C: Chain>(AxState(app): AxState<Arc<App<C>>>) -> Response {
     let n = app.state.lock().candidates.len() as u64;
     app.state.metrics.candidates.store(n, Relaxed);
@@ -344,7 +382,7 @@ async fn metrics<C: Chain>(AxState(app): AxState<Arc<App<C>>>) -> Response {
 
 pub fn router<C: Chain>(app: Arc<App<C>>) -> Router {
     Router::new()
-        .route("/health", get(|| async { "ok" }))
+        .route("/health", get(health::<C>))
         .route("/metrics", get(metrics::<C>))
         .route("/v1/attestations", post(post_attestation::<C>))
         .route("/v1/registrations", post(post_registration::<C>))

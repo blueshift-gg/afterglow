@@ -73,6 +73,10 @@ pub struct FalconKeyState {
     pub bls_recovery: bool,
     /// Hash of the key a pending re-registration will install.
     pub pending_key_hash: Option<[u8; 32]>,
+    /// Epoch the pending re-registration was requested in.
+    pub pending_epoch: u64,
+    /// The key cannot sign checkpoints from before this slot.
+    pub registered_slot: u64,
 }
 
 /// Fetch and parse `vote`'s `FalconKey` account.
@@ -102,7 +106,42 @@ pub async fn fetch_falcon_key(rpc: &str, vote: &Pubkey) -> Result<FalconKeyState
         prepared_key: *fk.prepared_key(),
         bls_recovery: fk.bls_recovery(),
         pending_key_hash: fk.pending_key_hash().copied(),
+        pending_epoch: fk.pending_epoch(),
+        registered_slot: fk.registered_slot(),
     })
+}
+
+/// `status --config <path>`: the vote's onchain Falcon key state, against
+/// the key `falcon_key` names (only its public half is read).
+pub async fn status(cfg: &crate::config::Config) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    let vote = cfg.vote_pubkey()?;
+    let loaded = crate::signer::prepared_key(&load_public(&cfg.falcon_key)?)?;
+    let st = fetch_falcon_key(&cfg.rpc, &vote).await?;
+    let hash = |k: &[u8]| hex::encode(Sha256::digest(k));
+    let pending = match st.pending_key_hash {
+        Some(_) => format!("epoch {}", st.pending_epoch),
+        None => "none".into(),
+    };
+    let onchain = if st.prepared_key == loaded {
+        "matches the loaded key".to_string()
+    } else {
+        format!(
+            "DIFFERS from the loaded key (onchain {})",
+            hash(&st.prepared_key)
+        )
+    };
+    Ok(format!(
+        "vote: {vote}\n\
+         falcon key: {}\n\
+         registered slot: {}\n\
+         bls recovery: {}\n\
+         pending re-registration: {pending}\n\
+         onchain key: {onchain}\n",
+        hash(&loaded),
+        st.registered_slot,
+        if st.bls_recovery { "on" } else { "off" },
+    ))
 }
 
 /// Read the counter and check `--falcon` is the registered key.
@@ -418,8 +457,12 @@ mod tests {
         data[afterglow::FK_COUNTER..afterglow::FK_COUNTER + 8]
             .copy_from_slice(&counter.to_le_bytes());
         data[afterglow::FK_BLS_RECOVERY] = 1;
+        data[afterglow::FK_REGISTERED_SLOT..afterglow::FK_REGISTERED_SLOT + 8]
+            .copy_from_slice(&1234u64.to_le_bytes());
         if let Some(h) = pending {
             data[afterglow::FK_PENDING_HASH..afterglow::FK_PENDING_HASH + 32].copy_from_slice(&h);
+            data[afterglow::FK_PENDING_EPOCH..afterglow::FK_PENDING_EPOCH + 8]
+                .copy_from_slice(&9u64.to_le_bytes());
         }
         data[afterglow::FK_PREPARED..afterglow::FK_PREPARED + afterglow::PREPARED_LEN]
             .copy_from_slice(&prepared_key(falcon_pk).unwrap());
@@ -628,6 +671,61 @@ mod tests {
                 assert!(falcon_verifies(signature, &msg, &cur_pk));
             }
             a => panic!("{a:?}"),
+        }
+    }
+
+    #[test]
+    fn status_prints_key_state() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let (cur, other) = (dir.path().join("cur.key"), dir.path().join("other.key"));
+        keygen(&cur).unwrap();
+        keygen(&other).unwrap();
+        let cur_pk = FalconKeypair::load(&cur).unwrap().public;
+        let other_pk = FalconKeypair::load(&other).unwrap().public;
+        let hash = |pk: &[u8]| hex::encode(sha2::Sha256::digest(prepared_key(pk).unwrap()));
+        let vote = Pubkey::new_unique();
+        let config = |rpc: &str, key: &Path| {
+            let path = dir.path().join("sidecar.toml");
+            std::fs::write(
+                &path,
+                format!(
+                    "coordinator = \"http://c\"\nvote = \"{vote}\"\nfalcon_key = \"{}\"\n\
+                     genesis_hash = \"11111111111111111111111111111111\"\nrpc = \"{rpc}\"\n",
+                    key.display()
+                ),
+            )
+            .unwrap();
+            crate::config::Config::load(&path).unwrap()
+        };
+
+        let (rpc, _, _) = rt.block_on(fake_cluster(vote, &cur_pk, 7, None));
+        let out = rt.block_on(status(&config(&rpc, &cur))).unwrap();
+        for line in [
+            format!("vote: {vote}"),
+            format!("falcon key: {}", hash(&cur_pk)),
+            "registered slot: 1234".into(),
+            "bls recovery: on".into(),
+            "pending re-registration: none".into(),
+            "onchain key: matches the loaded key".into(),
+        ] {
+            assert!(out.lines().any(|l| l == line), "{line:?} in\n{out}");
+        }
+
+        // A pending re-registration, and another key loaded than the one
+        // registered (only the public half is needed).
+        let (rpc, _, _) = rt.block_on(fake_cluster(vote, &cur_pk, 8, Some([3; 32])));
+        std::fs::remove_file(&other).unwrap();
+        let out = rt.block_on(status(&config(&rpc, &other))).unwrap();
+        for line in [
+            format!("falcon key: {}", hash(&other_pk)),
+            "pending re-registration: epoch 9".into(),
+            format!(
+                "onchain key: DIFFERS from the loaded key (onchain {})",
+                hash(&cur_pk)
+            ),
+        ] {
+            assert!(out.lines().any(|l| l == line), "{line:?} in\n{out}");
         }
     }
 

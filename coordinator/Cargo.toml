@@ -43,6 +43,7 @@ solana-message = { version = "6", features = ["wincode"], optional = true }
 solana-pubkey = "4.1"
 solana-signature = "3"
 solana-signer = "4"
+getrandom = "0.3"
 futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal"] }
 toml = "1"

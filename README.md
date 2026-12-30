@@ -279,8 +279,22 @@ metrics_bind = "127.0.0.1:9464"                # /health and /metrics (this defa
 
 Metrics (`afterglow_sidecar_*`): `windows_signed`, `posts_ok`,
 `posts_failed` (each failed attempt), `posts_rejected`, `posts_expired`,
-`last_root_slot`, `pending_reregister`, `key_mismatch`. `/health` returns 503
-if the finalized tip has not advanced in 30 s.
+`last_root_slot`, `pending_reregister`, `key_mismatch`, `reposts`,
+`rooted_check_waits`. `/health` returns 503 if the finalized tip has not
+advanced in 30 s, or if checkpoints have waited on the rooted check for
+120 s without one passing (`rooted check failing for <n>s`).
+
+The sidecar keeps every attestation it posted for 640 slots. When the
+coordinator's `boot_id` changes (it restarted and lost its in-memory
+candidates), it posts them again; this re-sends existing signatures and never
+signs anything twice. Once the coordinator answers `lock_recommended: true`,
+the sidecar logs, at warn level and once per run, the `disable-bls-recovery`
+command that locks the key (see the advice below).
+
+`afterglow-sidecar status --config <path>` prints the vote, the sha256 of the
+loaded Falcon key (prepared form), the registered slot, whether BLS recovery
+is on, any pending re-registration's epoch, and whether the onchain key
+matches the loaded one.
 
 ## Coordinator guide
 
@@ -318,6 +332,7 @@ refetch_rate = [100, 200]                # FalconKey fetches in total
 paid_ip_rate = [1, 5]                    # registrations / key actions per client IP
 paid_rate = [1, 10]                      # registrations / key actions in total
 trusted_proxies = []                     # e.g. ["10.0.0.0/8", "fd00::/8"]; see below
+low_balance_lamports = 1000000000        # /health is 503 below this payer balance (this default)
 ```
 
 **Behind a reverse proxy.** The per-IP limits (`ip_rate`, `paid_ip_rate`)
@@ -335,12 +350,12 @@ Endpoints (errors are `{"code": "<Code>", "message": "..."}`):
 
 | Endpoint | Answers |
 |---|---|
-| `POST /v1/attestations` `{vote, slot, message, signature}` (hex) | 202 `{signed_stake, total_stake}` stored; 409 already stored; 400 malformed or slot mismatch; 422 wrong cluster, more than 640 slots behind the tip, not newer than `Latest`, bad signature, or a third candidate in one window; 425 more than 64 slots ahead of the tip the coordinator sees (retry); 404 vote not in the epoch's stake set, or no Falcon key registered by the message's slot; 503 no stake set for the epoch yet, RPC down or key changed mid-check (retry); 429 rate limited |
+| `POST /v1/attestations` `{vote, slot, message, signature}` (hex) | 202 `{signed_stake, total_stake, boot_id, lock_recommended}` stored; 409 already stored (same body); `boot_id` is random per process, so sidecars re-post their signatures when it changes; `lock_recommended` is true once one of the vote's signatures is in a finalized candidate while its key still has BLS recovery on; 400 malformed or slot mismatch; 422 wrong cluster, more than 640 slots behind the tip, not newer than `Latest`, bad signature, or a third candidate in one window; 425 more than 64 slots ahead of the tip the coordinator sees (retry); 404 vote not in the epoch's stake set, or no Falcon key registered by the message's slot; 503 no stake set for the epoch yet, RPC down or key changed mid-check (retry); 429 rate limited |
 | `POST /v1/registrations` (`SignedRegistration`, from `register --out`) | 202 `{signature, confirmed}`; 400 malformed; 404 not in the current stake set; 409 already registered; 422 the program would reject it (bad signature or hints, bad key, no BLS key) or did; 429 rate limited or already one with this authorization this epoch; 503 RPC down, no stake set, or no payer |
 | `POST /v1/key-actions` `{vote, action}` (rotate, set/clear BLS recovery, request/cancel/finish re-registration) | as registrations; 404 also for an unregistered vote; 422 also for recovery disabled, nothing pending, wrong pending key, or too early |
 | `GET /v1/latest` | 200 `{slot, quorum, message_hash}` (the onchain `Latest`; slot 0 before the first quorum); 404 `Latest` not initialized; 503 RPC down |
 | `GET /v1/checkpoints/{slot}` | 200 `{slot, message_hash, bank_hash, signed_stake, locked_stake, signers, total_stake, state}`; `state` is `pending` (below 60%), `final_offchain` (verified signatures hold 60%), `finalized` (`Latest` is or was its quorum), `superseded` (`Latest` reached the slot with another bank hash, or passed it) or `expired` (given up after repeated failed finalizations); `locked_stake` counts signers whose key has BLS recovery off and no re-registration pending; 404 no candidate |
-| `GET /health`, `GET /metrics` | `ok`; Prometheus text |
+| `GET /health`, `GET /metrics` | `ok`, or 503 with the reason when RPC showed no new slot for 60 s or the payer is below `low_balance_lamports`; Prometheus text |
 
 Metrics (`afterglow_coordinator_*`): `attestations_accepted_total`,
 `attestations_rejected_total{code}`, `falcon_key_refetches_total`,

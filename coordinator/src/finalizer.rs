@@ -200,7 +200,8 @@ impl Inner {
 
     /// Marks `key` finalized and every older candidate not finalized (and
     /// any other message at its slot) superseded.
-    fn finished(&mut self, key: &CandidateKey, tx: Option<String>) {
+    pub(crate) fn finished(&mut self, key: &CandidateKey, tx: Option<String>) {
+        self.prove_signers(key);
         let mut changed = Vec::new();
         for (k, c) in self.candidates.range_mut(..=(key.0, [0xff; 32])) {
             let before = c.status;

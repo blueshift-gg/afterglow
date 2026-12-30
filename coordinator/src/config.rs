@@ -12,6 +12,7 @@
 //! paid_ip_rate = [1, 5]        # registrations / key actions per client IP (optional)
 //! paid_rate = [1, 10]          # registrations / key actions in total (optional)
 //! trusted_proxies = ["10.0.0.0/8"]  # believe X-Forwarded-For from these peers (optional)
+//! low_balance_lamports = 1000000000  # /health is red below this payer balance (optional, this default)
 //! ```
 
 use std::net::SocketAddr;
@@ -54,6 +55,13 @@ pub struct Config {
     /// the client IP for rate limiting; empty: the header is ignored.
     #[serde(default)]
     pub trusted_proxies: TrustedProxies,
+    /// `/health` answers 503 while the payer holds fewer lamports.
+    #[serde(default = "default_low_balance")]
+    pub low_balance_lamports: u64,
+}
+
+fn default_low_balance() -> u64 {
+    1_000_000_000
 }
 
 fn default_bind() -> SocketAddr {
@@ -84,6 +92,7 @@ impl Config {
             paid_ip_rate: self.paid_ip_rate.unwrap_or(d.paid_ip_rate),
             paid_rate: self.paid_rate.unwrap_or(d.paid_rate),
             trusted_proxies: self.trusted_proxies.clone(),
+            low_balance_lamports: self.low_balance_lamports,
             ..d
         }
     }
@@ -118,6 +127,7 @@ mod tests {
         assert_eq!(c.bind, default_bind());
         assert_eq!(c.state_config().ip_rate, StateConfig::default().ip_rate);
         assert_eq!((c.payer.as_ref(), c.priority_fee), (None, 0));
+        assert_eq!(c.state_config().low_balance_lamports, 1_000_000_000);
 
         let c = Config::parse(
             r#"
@@ -129,6 +139,7 @@ refetch_rate = [7, 8]
 payer = "/k.json"
 priority_fee = 5000
 paid_rate = [2, 3]
+low_balance_lamports = 5
 "#,
         )
         .unwrap();
@@ -138,6 +149,7 @@ paid_rate = [2, 3]
         assert_eq!(c.payer, Some(PathBuf::from("/k.json")));
         assert_eq!(c.priority_fee, 5000);
         assert_eq!(c.state_config().paid_rate, (2, 3));
+        assert_eq!(c.state_config().low_balance_lamports, 5);
         assert_eq!(c.state_config().paid_ip_rate, (1, 5));
         assert!(Config::parse("rpc = \"x\"\ngenesis_hash = \"nope\"").is_err());
         assert!(Config::parse("rpc = \"x\"\nunknown = 1").is_err());

@@ -148,6 +148,11 @@ pub struct Inner {
     pub paid: HashMap<(Pubkey, Auth), u64>,
     /// The live stream's channel (see [`crate::stream`]).
     pub events: Events,
+    /// Vote → the key generation that has a signature in a candidate that
+    /// reached `Finalized` (the key is proven; see [`Inner::lock_recommended`]).
+    proven: HashMap<Pubkey, u64>,
+    /// When the tip's slot last moved forward.
+    slot_advanced_at: Option<Instant>,
 }
 
 /// Who authorized a paid submission. Each has its own allowance, so nothing
@@ -227,6 +232,10 @@ pub struct StateConfig {
     /// Reverse proxies whose `X-Forwarded-For` is believed (see
     /// [`crate::proxy`]); empty: the TCP peer is the client.
     pub trusted_proxies: TrustedProxies,
+    /// `/health` is red when RPC showed no new slot for this long.
+    pub slot_stale_after: Duration,
+    /// `/health` is red while the payer holds fewer lamports than this.
+    pub low_balance_lamports: u64,
 }
 
 impl Default for StateConfig {
@@ -246,6 +255,8 @@ impl Default for StateConfig {
             retry_backoff: (Duration::from_secs(2), Duration::from_secs(60)),
             finalize_max_failures: 5,
             trusted_proxies: TrustedProxies::default(),
+            slot_stale_after: Duration::from_secs(60),
+            low_balance_lamports: 1_000_000_000,
         }
     }
 }
@@ -267,6 +278,9 @@ pub struct State {
     /// Held by the tip or stake-set fetch in flight.
     fetching: tokio::sync::Mutex<()>,
     pub metrics: Metrics,
+    /// Random per process (16 bytes, hex), in every attestation answer so
+    /// sidecars notice a restart and re-post what this process lost.
+    boot_id: String,
     /// Test hook run just before an accepted post is stored.
     #[cfg(test)]
     before_store: Mutex<Option<BeforeStore>>,
@@ -295,6 +309,7 @@ impl State {
             fetching: tokio::sync::Mutex::new(()),
             cfg,
             metrics: Metrics::default(),
+            boot_id: new_boot_id(),
             #[cfg(test)]
             before_store: Mutex::new(None),
         }
@@ -306,6 +321,16 @@ impl State {
 
     pub fn cfg(&self) -> &StateConfig {
         &self.cfg
+    }
+
+    pub fn boot_id(&self) -> &str {
+        &self.boot_id
+    }
+
+    /// How long ago the tip's slot last moved forward; `None` before the
+    /// first slot was read.
+    pub fn slot_age(&self) -> Option<Duration> {
+        self.lock().slot_advanced_at.map(|t| t.elapsed())
     }
 
     /// Records one more failure: the next try waits `start · 2^(count-1)`,
@@ -341,6 +366,9 @@ impl State {
         let slot = chain.slot().await?;
         let latest = chain.latest().await?;
         let mut g = self.lock();
+        if g.tip.is_none_or(|t| slot > t.slot) {
+            g.slot_advanced_at = Some(Instant::now());
+        }
         // Never move the slot backwards (load-balanced RPC may lag).
         let slot = g.tip.map_or(slot, |t| t.slot.max(slot));
         let latest = match (g.tip.and_then(|t| t.latest), latest) {
@@ -550,7 +578,32 @@ impl State {
     }
 }
 
+fn new_boot_id() -> String {
+    let mut b = [0u8; 16];
+    getrandom::fill(&mut b).expect("OS randomness");
+    hex::encode(b)
+}
+
 impl Inner {
+    /// Records `key`'s signers' keys as proven: the candidate reached
+    /// `Finalized`, so a quorum holding their signatures is (or was) `Latest`.
+    pub fn prove_signers(&mut self, key: &CandidateKey) {
+        let Some(c) = self.candidates.get(key) else {
+            return;
+        };
+        for s in c.signers.values() {
+            self.proven.insert(s.vote, s.generation);
+        }
+    }
+
+    /// The vote's current key is proven (see [`Inner::prove_signers`]) and
+    /// still has BLS recovery on: its operator should lock it (design 2.3).
+    pub fn lock_recommended(&self, vote: &Pubkey) -> bool {
+        self.falcon_keys
+            .get(vote)
+            .is_some_and(|k| k.bls_recovery && self.proven.get(vote) == Some(&k.generation))
+    }
+
     /// Stake of `c`'s signers whose cached key is locked.
     pub fn locked_stake(&self, c: &Candidate) -> u64 {
         c.signers
@@ -570,16 +623,21 @@ impl Inner {
     fn follow_latest(&mut self, latest: &LatestInfo) {
         let won = (latest.slot, latest.message_hash);
         let mut changed = Vec::new();
+        let mut proven = Vec::new();
         for (k, c) in self.candidates.range_mut(..=(latest.slot, [0xff; 32])) {
             let before = c.status;
             if *k == won {
                 c.status = CheckpointState::Finalized;
+                proven.push(*k);
             } else if c.status != CheckpointState::Finalized {
                 c.status = CheckpointState::Superseded;
             }
             if c.status != before {
                 changed.push(*k);
             }
+        }
+        for k in proven {
+            self.prove_signers(&k);
         }
         for k in changed {
             self.publish(&k, None);

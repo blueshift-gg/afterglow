@@ -7,7 +7,8 @@ use std::time::Duration;
 use afterglow::PREPARED_LEN;
 use afterglow_client::registration::falcon_sign;
 use afterglow_core::api::{
-    AttestationPost, CheckpointEvent, CheckpointState, CheckpointStatus, LatestResponse,
+    AttestationAccepted, AttestationPost, CheckpointEvent, CheckpointState, CheckpointStatus,
+    LatestResponse,
 };
 use afterglow_core::Attestation;
 use axum::body::Body;
@@ -20,7 +21,7 @@ use solana_pubkey::Pubkey;
 use tower::ServiceExt;
 
 use crate::chain::LatestInfo;
-use crate::fake::{stake_set_data, FakeChain};
+use crate::fake::{stake_set_data, FakeChain, KeyMeta};
 use crate::http::{router, App};
 use crate::ingest::{accept, Accepted, Reject};
 use crate::state::{Auth, KeyEntry, State, StateConfig, MAX_AGE};
@@ -121,7 +122,8 @@ async fn accepts_valid_attestation_and_accumulates_stake() {
         Accepted {
             duplicate: false,
             signed_stake: 50,
-            total_stake: 100
+            total_stake: 100,
+            lock_recommended: false,
         }
     );
     let a = e.accept(post(&e.vals[2], slot, 1)).await.unwrap();
@@ -616,7 +618,8 @@ async fn duplicate_post_is_idempotent() {
         Accepted {
             duplicate: true,
             signed_stake: 3,
-            total_stake: 4
+            total_stake: 4,
+            lock_recommended: false,
         }
     );
     // A restarted sidecar re-signs the same message (Falcon is randomized).
@@ -748,7 +751,7 @@ async fn http_returns_codes() {
     assert_eq!(s, StatusCode::ACCEPTED, "{body}");
     let (s, body) = call(&r, json_req(&ok)).await;
     assert_eq!(s, StatusCode::CONFLICT, "{body}");
-    assert_eq!(body["code"], "Duplicate");
+    assert_eq!(body["signed_stake"], 3);
 
     let (s, body) = call(&r, post_req("{not json")).await;
     assert_eq!(
@@ -2297,4 +2300,156 @@ async fn slow_subscriber_does_not_block_others() {
     }
     assert_eq!(last, 1999);
     assert!(n <= 1024);
+}
+
+// ------------------------------------------- boot id, lock hint, health
+
+#[tokio::test]
+async fn accepted_body_has_stable_boot_id() {
+    let Env { chain, state, vals } = Env::new(&[3, 1]);
+    let app = Arc::new(App {
+        state,
+        chain,
+        payer: None,
+    });
+    let r = router(app.clone());
+    let (s, a) = call(&r, json_req(&post(&vals[0], TIP, 1))).await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{a}");
+    let (s, b) = call(&r, json_req(&post(&vals[1], TIP, 1))).await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{b}");
+    let (s, dup) = call(&r, json_req(&post(&vals[0], TIP, 1))).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{dup}");
+
+    let a: AttestationAccepted = serde_json::from_value(a).unwrap();
+    let b: AttestationAccepted = serde_json::from_value(b).unwrap();
+    let dup: AttestationAccepted = serde_json::from_value(dup).unwrap();
+    assert_eq!(a.boot_id.len(), 32);
+    assert!(hex::decode(&a.boot_id).is_ok());
+    assert_eq!(a.boot_id, app.state.boot_id());
+    assert_eq!(
+        (b.boot_id.as_str(), dup.boot_id.as_str()),
+        (a.boot_id.as_str(), a.boot_id.as_str())
+    );
+    assert_eq!(
+        (
+            a.signed_stake,
+            b.signed_stake,
+            dup.signed_stake,
+            dup.total_stake
+        ),
+        (3, 4, 4, 4)
+    );
+    assert!(!a.lock_recommended && !dup.lock_recommended);
+    // Another process, another boot id.
+    assert_ne!(State::new(test_config()).boot_id(), a.boot_id);
+}
+
+#[tokio::test]
+async fn lock_recommended_after_signature_finalizes() {
+    let e = Env::new(&[3, 1]);
+    let (v, w) = (&e.vals[0], &e.vals[1]);
+    let first = TIP - 64;
+    assert!(!e.accept(post(v, first, 1)).await.unwrap().lock_recommended);
+    assert!(!e.accept(post(v, TIP, 1)).await.unwrap().lock_recommended);
+
+    // `Latest` reaches the candidate `v` signed (and `w` did not).
+    e.chain.with(|c| {
+        c.latest = Some(LatestInfo {
+            slot: first,
+            quorum: Pubkey::new_unique(),
+            message_hash: r_key(&attestation(first, 1)),
+        })
+    });
+    e.state.tip(&e.chain).await.unwrap();
+    // Its next answers recommend locking, a repeat (409) included.
+    let a = e.accept(post(v, TIP, 1)).await.unwrap();
+    assert!(a.duplicate && a.lock_recommended);
+    assert!(
+        e.accept(post(v, TIP + 64, 1))
+            .await
+            .unwrap()
+            .lock_recommended
+    );
+    assert!(!e.accept(post(w, TIP, 1)).await.unwrap().lock_recommended);
+
+    // Locked onchain (`set_bls_recovery(false)` bumps the counter only).
+    e.chain.with(|c| {
+        c.falcon_keys.insert(v.vote, (v.prepared, 1));
+        c.key_meta.insert(
+            v.vote,
+            KeyMeta {
+                bls_recovery: false,
+                ..KeyMeta::default()
+            },
+        );
+    });
+    e.state.fetch_falcon_key(&e.chain, &v.vote).await.unwrap();
+    let a = e.accept(post(v, TIP + 64, 1)).await.unwrap();
+    assert!(a.duplicate && !a.lock_recommended);
+}
+
+#[tokio::test]
+async fn lock_recommended_follows_finalizer() {
+    // The finalizer's own `finished` also proves the signers' keys.
+    let e = Env::new(&[3, 1]);
+    let v = &e.vals[0];
+    e.accept(post(v, TIP, 1)).await.unwrap();
+    let key = (TIP, r_key(&attestation(TIP, 1)));
+    e.state.lock().finished(&key, None);
+    assert!(
+        e.accept(post(v, TIP + 64, 1))
+            .await
+            .unwrap()
+            .lock_recommended
+    );
+}
+
+#[tokio::test]
+async fn health_red_on_stale_slot_and_low_balance() {
+    let Env { chain, .. } = Env::new(&[1]);
+    let state = State::new(StateConfig {
+        slot_stale_after: Duration::from_millis(300),
+        low_balance_lamports: 100,
+        ..test_config()
+    });
+    let app = Arc::new(App {
+        state,
+        chain,
+        payer: None,
+    });
+    let r = router(app.clone());
+    let (s, body) = call(&r, get("/health")).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let (s, body) = call(&r, get("/health")).await;
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert!(
+        body.as_str().unwrap().contains("no new slot from RPC for"),
+        "{body}"
+    );
+    app.chain.with(|c| c.slot += 1);
+    let (s, body) = call(&r, get("/health")).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+
+    // With a payer: red while its balance is under the threshold.
+    let Env { chain, .. } = Env::new(&[1]);
+    chain.with(|c| c.balance = 99);
+    let app = Arc::new(App {
+        state: State::new(StateConfig {
+            low_balance_lamports: 100,
+            ..test_config()
+        }),
+        chain,
+        payer: Some(payer()),
+    });
+    let r = router(app.clone());
+    let (s, body) = call(&r, get("/health")).await;
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert!(
+        body.as_str().unwrap().contains("payer balance 99"),
+        "{body}"
+    );
+    app.chain.with(|c| c.balance = 100);
+    let (s, body) = call(&r, get("/health")).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
 }

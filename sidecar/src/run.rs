@@ -23,6 +23,9 @@ const POLL_EVERY: Duration = if cfg!(test) {
 };
 /// `/health` reports unhealthy if no root arrived for this long.
 pub const HEALTH_MAX_ROOT_AGE: Duration = Duration::from_secs(30);
+/// `/health` reports unhealthy if checkpoints have waited this long on the
+/// rooted check without one passing, while roots keep arriving.
+pub const HEALTH_MAX_ROOTED_WAIT: Duration = Duration::from_secs(120);
 
 #[derive(Debug, Default)]
 pub struct Metrics {
@@ -41,6 +44,13 @@ pub struct Metrics {
     pub pending_reregister: AtomicU64,
     /// 1 while the vote's FalconKey holds another key than the one loaded.
     pub key_mismatch: AtomicU64,
+    /// Attestations sent again after the coordinator restarted.
+    pub reposts: AtomicU64,
+    /// Polls whose checkpoints were held back by the rooted check.
+    pub rooted_check_waits: AtomicU64,
+    /// Unix ms since checkpoints have been waiting on the rooted check
+    /// without one passing; 0 = none waiting.
+    pub rooted_waiting_since_ms: AtomicU64,
 }
 
 impl Metrics {
@@ -79,6 +89,18 @@ impl Metrics {
                 &self.posts_expired,
             ),
             (
+                "reposts",
+                "counter",
+                "Attestations re-posted after the coordinator restarted.",
+                &self.reposts,
+            ),
+            (
+                "rooted_check_waits",
+                "counter",
+                "Polls whose checkpoints waited on the rooted check.",
+                &self.rooted_check_waits,
+            ),
+            (
                 "last_root_slot",
                 "gauge",
                 "Slot of the newest root.",
@@ -104,6 +126,21 @@ impl Metrics {
             );
         }
         out
+    }
+
+    /// Checkpoints are waiting on the rooted check.
+    fn rooted_wait(&self) {
+        self.rooted_check_waits.fetch_add(1, Relaxed);
+        let _ = self
+            .rooted_waiting_since_ms
+            .compare_exchange(0, now_ms().max(1), Relaxed, Relaxed);
+    }
+
+    /// How long checkpoints have waited on the rooted check without one
+    /// passing; `None` while none is waiting.
+    fn rooted_wait_age(&self) -> Option<Duration> {
+        let ms = self.rooted_waiting_since_ms.load(Relaxed);
+        (ms != 0).then(|| Duration::from_millis(now_ms().saturating_sub(ms)))
     }
 
     fn root_age(&self) -> Option<Duration> {
@@ -221,12 +258,14 @@ pub async fn run_loop(
             .flat_map(|c| [c.attestation.slot, c.child])
             .collect();
         match rooted(rpc, &slots).await {
-            Ok(true) => {}
+            Ok(true) => metrics.rooted_waiting_since_ms.store(0, Relaxed),
             Ok(false) => {
+                metrics.rooted_wait();
                 tracing::info!(?slots, "checkpoints not rooted by the node yet; waiting");
                 continue;
             }
             Err(e) => {
+                metrics.rooted_wait();
                 tracing::warn!("checking the checkpoints are rooted: {e:#}");
                 continue;
             }
@@ -280,10 +319,17 @@ pub async fn check_key(
 async fn health(State(m): State<Arc<Metrics>>) -> (StatusCode, String) {
     let slot = m.last_root_slot.load(Relaxed);
     match m.root_age() {
-        Some(age) if age <= HEALTH_MAX_ROOT_AGE => (
-            StatusCode::OK,
-            format!("ok: last root slot {slot}, {}s ago\n", age.as_secs()),
-        ),
+        // Roots arrive, but nothing gets past the rooted check: signing is stuck.
+        Some(age) if age <= HEALTH_MAX_ROOT_AGE => match m.rooted_wait_age() {
+            Some(wait) if wait >= HEALTH_MAX_ROOTED_WAIT => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                format!("rooted check failing for {}s\n", wait.as_secs()),
+            ),
+            _ => (
+                StatusCode::OK,
+                format!("ok: last root slot {slot}, {}s ago\n", age.as_secs()),
+            ),
+        },
         Some(age) => (
             StatusCode::SERVICE_UNAVAILABLE,
             format!("stale: last root slot {slot}, {}s ago\n", age.as_secs()),
@@ -638,6 +684,58 @@ mod tests {
         .await;
         assert_eq!(r.signed(), 2);
         assert_eq!(r.posted().await, [(127, 127), (191, 191)]);
+    }
+
+    #[tokio::test]
+    async fn health_red_when_rooted_check_stuck() {
+        let mut r = rig().await;
+        let m = r.metrics.clone();
+        let url = serve(http_router(m.clone())).await;
+        let health = || {
+            let url = url.clone();
+            async move {
+                let r = reqwest::get(format!("{url}/health")).await.unwrap();
+                (r.status().as_u16(), r.text().await.unwrap())
+            }
+        };
+        let node = Node::new(GENESIS, 100, same);
+        let rpc = node.serve().await;
+        r.drive(&rpc, async {
+            node.polls_after(1).await;
+            // New finalized slots keep arriving, but 192 is never rooted.
+            node.rooted.store(191, Relaxed);
+            node.tip.store(200, Relaxed);
+            node.polls_after(3).await;
+            assert!(m.rooted_check_waits.load(Relaxed) >= 2);
+            assert_ne!(m.rooted_waiting_since_ms.load(Relaxed), 0);
+            // Waiting, but not for long yet.
+            assert_eq!(health().await.0, 200);
+            // Two minutes in.
+            m.rooted_waiting_since_ms.store(
+                now_ms() - HEALTH_MAX_ROOTED_WAIT.as_millis() as u64 - 1_000,
+                Relaxed,
+            );
+            node.polls_after(1).await;
+            let (code, body) = health().await;
+            assert_eq!(code, 503, "{body}");
+            assert!(body.contains("rooted check failing for 121s"), "{body}");
+            let metrics = reqwest::get(format!("{url}/metrics"))
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap();
+            assert!(
+                metrics.contains("afterglow_sidecar_rooted_check_waits "),
+                "{metrics}"
+            );
+            // A pass clears it.
+            node.rooted.store(u64::MAX, Relaxed);
+            reaches(&m, 2).await;
+            assert_eq!(m.rooted_waiting_since_ms.load(Relaxed), 0);
+            assert_eq!(health().await.0, 200);
+        })
+        .await;
     }
 
     #[tokio::test]

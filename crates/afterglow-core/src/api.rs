@@ -20,6 +20,22 @@ pub struct AttestationPost {
     pub signature: String,
 }
 
+/// Response of `POST /v1/attestations`: 202 when stored, and the same body
+/// with 409 when this vote had already signed the checkpoint.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttestationAccepted {
+    /// Stake of the verified signatures the candidate holds.
+    pub signed_stake: u64,
+    pub total_stake: u64,
+    /// Random per coordinator process (16 bytes, hex). When it changes, the
+    /// coordinator restarted and lost what it held: re-post every signature
+    /// still within 640 slots (re-posting is not re-signing).
+    pub boot_id: String,
+    /// The vote's Falcon key has a signature in a quorum that finalized, and
+    /// BLS recovery is still on: time to lock the key against BLS takeover.
+    pub lock_recommended: bool,
+}
+
 /// Body of `POST /v1/key-actions`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KeyActionPost {
@@ -140,6 +156,20 @@ mod tests {
         assert_eq!(
             roundtrip(&p),
             json!({"vote": p.vote, "slot": 63, "message": "00", "signature": "ff"})
+        );
+    }
+
+    #[test]
+    fn attestation_accepted_json() {
+        let a = AttestationAccepted {
+            signed_stake: 6,
+            total_stake: 10,
+            boot_id: "ab".into(),
+            lock_recommended: true,
+        };
+        assert_eq!(
+            roundtrip(&a),
+            json!({"signed_stake": 6, "total_stake": 10, "boot_id": "ab", "lock_recommended": true})
         );
     }
 
