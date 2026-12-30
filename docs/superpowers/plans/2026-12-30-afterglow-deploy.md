@@ -60,7 +60,7 @@
 - Modify (infrastructure repo, its own branch and PR): `infrastructure/postgres/init-configmap.yaml` (databases `afterglow_devnet`, `afterglow_testnet`, users `afterglow_devnet_user`, `afterglow_testnet_user`), workflow env for the new passwords, README runbook section "Adding a database to the running cluster" with the exact `kubectl exec … psql` commands.
 
 - [ ] **Step 1**: Prepare the infrastructure PR; **ask the user** before pushing it and before running the runbook SQL on the live cluster.
-- [ ] **Step 2**: Devnet program: **ask the user**, then upgrade `9N2YhE1G6m2ZVUj7VTeG1NTEsnQZdgq1zp2pa72xggRc` in place with the Plan 1 build. `Latest` changes size (v2 message): run `init_latest`, which grows a short `Latest` in place (existing code path), and verify with `idl/check.mjs --url devnet`. Existing v1 quorums are left to the purger, which must skip accounts it cannot parse (add a test in the coordinator if it does not).
+- [ ] **Step 2**: Program: **ask the user**, then deploy the Plan 1 build fresh at `Afterg1owgMvi2UpoXsuQUsFYPEXR7MXJQfv3T5B1xGQ` on devnet, testnet and mainnet (not an upgrade of the old devnet test program). The user runs `solana program deploy` with the address keypair, which only they hold. Then `init_latest` creates `Latest` (v2 message), validators register their Falcon keys again, and verify with `idl/check.mjs --url <cluster>`. The old devnet program and its quorums are abandoned.
 - [ ] **Step 3**: Record the deploy signature, ProgramData hash and slot in the README live-runs table. Commit.
 
 ### Task 4: Devnet rollout and release gates

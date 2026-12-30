@@ -63,7 +63,7 @@ log "starting solana-test-validator (--alpenglow, $SPE slots per epoch)"
 solana-test-validator --alpenglow --reset --quiet --ledger "$LEDGER" --slots-per-epoch "$SPE" \
   --rpc-port "$RPC_PORT" --faucet-port $((RPC_PORT + 2)) --gossip-port $((RPC_PORT + 3)) \
   --dynamic-port-range $((RPC_PORT + 10))-$((RPC_PORT + 60)) \
-  --bpf-program 9N2YhE1G6m2ZVUj7VTeG1NTEsnQZdgq1zp2pa72xggRc "$ROOT/target/deploy/afterglow_program.so" \
+  --bpf-program Afterg1owgMvi2UpoXsuQUsFYPEXR7MXJQfv3T5B1xGQ "$ROOT/target/deploy/afterglow_program.so" \
   --bpf-program Stakes3chUwJJn6hX3Ts5oBP9nJCjd6HRRLyFa1mzYH "$STAKES_SO" >"$LOGS/validator.out" 2>&1 &
 PIDS+=($!)
 until solana -u "$RPC" slot >/dev/null 2>&1; do

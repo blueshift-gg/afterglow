@@ -374,3 +374,11 @@ fn signed_event_roundtrip() {
     );
     assert_eq!(SignedEvent::parse(&d[..10]).err(), Some(Error::BadLength));
 }
+
+#[test]
+fn program_id_is_afterglow_vanity() {
+    assert_eq!(
+        bs58::encode(ID).into_string(),
+        "Afterg1owgMvi2UpoXsuQUsFYPEXR7MXJQfv3T5B1xGQ"
+    );
+}

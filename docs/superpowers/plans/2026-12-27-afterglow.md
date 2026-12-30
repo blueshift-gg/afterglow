@@ -1,5 +1,7 @@
 # Afterglow (v2) Implementation Plan
 
+> **Note, 2026-12-30:** the program id in this document is superseded by `Afterg1owgMvi2UpoXsuQUsFYPEXR7MXJQfv3T5B1xGQ`, deployed fresh on every cluster.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** One repo `blueshift-gg/afterglow` with the renamed program, a tiny geyser plugin, a validator sidecar that signs 64-slot Falcon checkpoints, and an in-memory server that finalizes them onchain with the fewest signers.

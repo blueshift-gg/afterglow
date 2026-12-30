@@ -170,7 +170,7 @@ up)
   start tv "$AGAVE_BIN/solana-test-validator" --alpenglow --reset --quiet --ledger "$C/ledger" \
     --slots-per-epoch "${SLOTS_PER_EPOCH:-512}" --rpc-port 28899 --faucet-port 28900 --gossip-port 28001 \
     --dynamic-port-range 28010-28100 --bind-address 127.0.0.1 \
-    --bpf-program 9N2YhE1G6m2ZVUj7VTeG1NTEsnQZdgq1zp2pa72xggRc "$AFTERGLOW/target/deploy/afterglow_program.so" \
+    --bpf-program Afterg1owgMvi2UpoXsuQUsFYPEXR7MXJQfv3T5B1xGQ "$AFTERGLOW/target/deploy/afterglow_program.so" \
     --bpf-program Stakes3chUwJJn6hX3Ts5oBP9nJCjd6HRRLyFa1mzYH "$STAKES/target/deploy/epoch_stakes_program.so"
   until sol slot >/dev/null 2>&1; do sleep 1; done
   # Firedancer boots from the test validator's full snapshot (every 100

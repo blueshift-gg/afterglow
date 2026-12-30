@@ -38,7 +38,7 @@ import {
   variablePdaSeedNode,
 } from 'codama';
 
-const PROGRAM_ID = '9N2YhE1G6m2ZVUj7VTeG1NTEsnQZdgq1zp2pa72xggRc';
+const PROGRAM_ID = 'Afterg1owgMvi2UpoXsuQUsFYPEXR7MXJQfv3T5B1xGQ';
 const SYSTEM_PROGRAM = '11111111111111111111111111111111';
 // Live epoch-stakes program (Stakes3chUwJJn6hX3Ts5oBP9nJCjd6HRRLyFa1mzYH): ["stake", "current"] / ["stake", "previous"].
 const STAKES_CURRENT = '9rWmn3hLqDRk1o336UPsqCi7hsBys2mAdRcDtMPWDQVa';

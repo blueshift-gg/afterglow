@@ -5,7 +5,7 @@
   "program": {
     "kind": "programNode",
     "name": "afterglow",
-    "publicKey": "9N2YhE1G6m2ZVUj7VTeG1NTEsnQZdgq1zp2pa72xggRc",
+    "publicKey": "Afterg1owgMvi2UpoXsuQUsFYPEXR7MXJQfv3T5B1xGQ",
     "version": "0.1.0",
     "docs": [
       "Falcon-512 keys bound to Solana vote accounts, and stake-weighted Falcon quorums over Afterglow checkpoints."
@@ -1101,7 +1101,7 @@
             ],
             "defaultValue": {
               "kind": "publicKeyValueNode",
-              "publicKey": "9N2YhE1G6m2ZVUj7VTeG1NTEsnQZdgq1zp2pa72xggRc",
+              "publicKey": "Afterg1owgMvi2UpoXsuQUsFYPEXR7MXJQfv3T5B1xGQ",
               "identifier": "afterglow"
             }
           }

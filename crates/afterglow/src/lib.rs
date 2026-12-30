@@ -9,10 +9,10 @@
 #[cfg(test)]
 extern crate std;
 
-/// Program id of `afterglow`: `9N2YhE1G6m2ZVUj7VTeG1NTEsnQZdgq1zp2pa72xggRc`.
+/// Program id of `afterglow`: `Afterg1owgMvi2UpoXsuQUsFYPEXR7MXJQfv3T5B1xGQ`.
 pub const ID: [u8; 32] = [
-    124, 64, 112, 227, 49, 129, 218, 168, 224, 55, 81, 36, 143, 171, 18, 142, 241, 246, 55, 129,
-    173, 203, 220, 49, 33, 254, 129, 20, 102, 162, 51, 55,
+    143, 175, 168, 47, 92, 218, 0, 21, 3, 7, 13, 192, 136, 152, 53, 121, 55, 106, 40, 210, 187, 84,
+    170, 228, 41, 175, 17, 55, 7, 176, 91, 217,
 ];
 
 pub const FALCON_SEED: &[u8] = b"falcon";
@@ -20,12 +20,12 @@ pub const QUORUM_SEED: &[u8] = b"quorum";
 pub const LATEST_SEED: &[u8] = b"latest";
 pub const EVENT_AUTHORITY_SEED: &[u8] = b"event_authority";
 
-/// The `["event_authority"]` PDA, `BRg5Y71osEczaTY7m9vfQi3KUH8ESZtGduhGYRTnYHpM`:
+/// The `["event_authority"]` PDA, `HmMBhyVaqibEb64CVtcUfRHbiJERxwQBTnfVjgMrKw2r`:
 /// the only signer `EMIT` accepts, so an event inner instruction can only come
 /// from the program itself.
 pub const EVENT_AUTHORITY: [u8; 32] = [
-    154, 230, 254, 155, 56, 225, 187, 191, 131, 196, 108, 93, 70, 208, 183, 169, 204, 36, 55, 61,
-    58, 180, 169, 16, 48, 108, 222, 83, 65, 11, 0, 98,
+    249, 23, 94, 132, 208, 43, 85, 173, 83, 141, 129, 155, 90, 140, 110, 252, 61, 115, 179, 212,
+    45, 205, 44, 19, 98, 165, 224, 115, 89, 228, 22, 35,
 ];
 pub const EVENT_AUTHORITY_BUMP: u8 = 254;
 

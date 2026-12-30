@@ -17,7 +17,7 @@ validators.
 Validators: see the [operator guide](#operator-guide).
 Running the coordinator: see the [coordinator guide](#coordinator-guide).
 
-Program id: `9N2YhE1G6m2ZVUj7VTeG1NTEsnQZdgq1zp2pa72xggRc`
+Program id: `Afterg1owgMvi2UpoXsuQUsFYPEXR7MXJQfv3T5B1xGQ`
 
 Current design: [docs/superpowers/specs/2026-12-30-afterglow-split-design.md](docs/superpowers/specs/2026-12-30-afterglow-split-design.md).
 Original design (its message format and Geyser plugin are superseded): [docs/superpowers/specs/2026-12-27-afterglow-design.md](docs/superpowers/specs/2026-12-27-afterglow-design.md)
@@ -120,7 +120,7 @@ The `pq-quorum-` prefix is kept from the project's earlier name for compatibilit
 with existing registrations.
 
 **Cross-cluster caveat.** `program` does not separate clusters: devnet and
-mainnet use the same program id (`9N2YhE1G6m2ZVUj7VTeG1NTEsnQZdgq1zp2pa72xggRc`).
+mainnet use the same program id (`Afterg1owgMvi2UpoXsuQUsFYPEXR7MXJQfv3T5B1xGQ`).
 An operator who reuses the same authorized voter or Falcon keys on two clusters
 produces registration and rotation signatures that are valid on both. The
 impact is limited to installing that operator's own chosen keys. Use distinct
@@ -1025,7 +1025,7 @@ vote account is created with `InitializeAccount` + `Authorize(VoterWithBLS)`
 
 | Item | Value |
 |---|---|
-| Program | `9N2YhE1G6m2ZVUj7VTeG1NTEsnQZdgq1zp2pa72xggRc` (ProgramData `5q5ayoDbVgVV32rDjxGY1VGfDGLQbwMCRhyDDoqThmgT`), deploy `3tzx4nj64yV4NQRMYqDmNZtX6d7gF4Mgr7CQL8er3TmTFmBMCT1p9G9ER1KM4ZH7Nw2Lr79JUgvYkwiVSdK4Dofa` |
+| Program (earlier test deployment `9N2Yh...xggRc`, superseded: `Afterg1owgMvi2UpoXsuQUsFYPEXR7MXJQfv3T5B1xGQ` is deployed fresh) | (ProgramData `5q5ayoDbVgVV32rDjxGY1VGfDGLQbwMCRhyDDoqThmgT`), deploy `3tzx4nj64yV4NQRMYqDmNZtX6d7gF4Mgr7CQL8er3TmTFmBMCT1p9G9ER1KM4ZH7Nw2Lr79JUgvYkwiVSdK4Dofa` |
 | Vote account | `AGUHkUT8cSnRfvF63K3krbuovmhL5kE5fXLHbW9hwQFg` (voter `JCp2fmoE7zDE375Fb3st5ujw24yEy9wfBy6anK8ihE7b`) |
 | create vote | 920 B, 38,850 CU, `429RD1PQtfF8hF3GFrgS4Ta2SNHKTRnNvkYYCSqkg3braPbN7zJeZHati1Zkj7aTkdR6W8JKnnxY8U3FhporHiUK` |
 | register | 1,852 B, 1,005,358 CU, `3N4ewoXzif8jdWq9j1KUQ9a8G86ozFqMPDcLQi3TgR4gmiRGcLxnN2b8S3U3KeeDLJHiaFghv42bpHVjpTexxeS2` |
