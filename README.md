@@ -665,6 +665,32 @@ cargo test --workspace
 cargo build --release -p afterglow-coordinator -p afterglow-sidecar
 ```
 
+## Deployments
+
+`Afterg1owgMvi2UpoXsuQUsFYPEXR7MXJQfv3T5B1xGQ` on every cluster. It is the
+`createWithSeed` address of `b1ueHzJnyya1EKZmCD33cSw3L5KZLNp177hJEmUS4oc` (also
+the upgrade authority) under the upgradeable loader. Build `90613d9`, 306,288
+bytes, sha256 `1bcae5507774a4da17b99cf489cb91e04e8c2a2e4136b8888b15e1b4a897a8d0`.
+Each deployment was checked by dumping the program (bytes equal the build) and
+simulating an empty instruction (the program answers `BadInstruction`, 42 CU).
+`Latest` is created by the coordinator's first `init_latest`.
+
+| Cluster | Slot | Deploy transaction |
+|---|---|---|
+| mainnet-beta | 487,722,936 | `3K1t8vksYG2fD6RvAn3fE14ptzSxgpBKuHRS3hLbYkDN5EmsoCJykAepxKVr9Acs9gLkYd6tJSQS2qtL9vBRUhAc` |
+| devnet | 538,682,665 | `3aFpJwGJDddZD2f2McLFW4VHjedt5qVRc56azXqt7KP4AM4wzZonpLo3ASGk656WpH3b5ptRMstJxrJ5CQGYyybY` |
+| testnet | 482,524,899 | address claimed in `jAVpnAbcyJtjwCGammw2dBMN7HWy8GDzhaLW3GFhWCXn66uRZ2E87f9c3qiECLZBeRCeJWcKgk4g9412vR5p5YP`, then upgraded |
+| edgenet | 3,037,762 | address claimed in `5FBUVUSCShWJH2vktYtek52PbchokxhrdMe64UnWnCJkZb8buWNTVPb8eDnvaZHMWmeWW3anqHr9LXgNnekRtEYR`, then upgraded |
+
+On mainnet, create the program account and deploy in **one** transaction:
+write the program to a buffer first (`solana program write-buffer`), then send
+`createAccountWithSeed` and `DeployWithMaxDataLen` together. Loader v3 lets
+anyone close an *uninitialized* program account, and a bot closed it one slot
+after a create-then-write-then-deploy attempt.
+
+epoch-stakes (`Stakes3chUwJJn6hX3Ts5oBP9nJCjd6HRRLyFa1mzYH`) runs on all four
+clusters; on edgenet it was deployed on 2026-12-30 from the mainnet bytes.
+
 ## Live runs
 
 Three drivers, every program call in a TXv1 transaction:
