@@ -1,7 +1,7 @@
 /* afterglow-fd-tap: streams a running Firedancer validator's replayed and
    rooted blocks to the Afterglow sidecar.
 
-     afterglow-fd-tap --config <the validator's config.toml> tap
+     afterglow-fd-tap --config <the validator's config.toml> [--log-path <file>] tap
 
    It rebuilds the validator's topology from its config (as `firedancer
    monitor` does), refuses to attach unless the running validator is this
@@ -17,6 +17,13 @@
    them, and gap when it was overrun (the records in between are lost; the
    sidecar starts over).  Logs go to stderr.  It exits non-zero if it
    cannot attach, if the layout is wrong, or if stdout closes.
+
+   It never uses the validator's `[log] path`: Firedancer's fd_main would
+   open that path (appending to the validator's log file; for "-" writing
+   the permanent log to stdout, which here is the record stream; for ""
+   creating a new /tmp file on every start).  The tap boots its log with
+   its own path instead: --log-path, or /dev/null by default, so it logs
+   to stderr only.
 
    Built inside a Firedancer checkout by build.sh, which compiles this
    file in place of the `firedancer` binary's main: it includes that main
@@ -271,7 +278,7 @@ tap_cmd_fn( args_t *   args,
 static action_t tap_action = {
   .name           = "tap",
   .description    = "Stream replay_out's slot_completed and root_advanced to stdout for the Afterglow sidecar",
-  .usage          = "tap",
+  .usage          = "tap [--log-path <file>]",
   .require_config = 1,
   .fn             = tap_cmd_fn,
 };
@@ -283,6 +290,13 @@ action_t * ACTIONS[] = {
   NULL,
 };
 
+#include "../shared/boot/fd_boot.h"
+
+static config_t tap_config;
+
+/* Not fd_main: that boots the log with the validator's [log] path (see
+   the comment at the top).  This does what fd_main does for one action,
+   with the tap's own log path. */
 int
 main( int     argc,
       char ** argv ) {
@@ -291,5 +305,24 @@ main( int     argc,
   fd_config_file_t devnet   = fd_config_file_devnet();
   fd_config_file_t mainnet  = fd_config_file_mainnet();
   fd_config_file_t * configs[] = { &_default, &testnet, &devnet, &mainnet, NULL };
-  return fd_main( argc, argv, configs, fd_topo_initialize );
+
+  fd_version_private_boot( &argc, &argv );
+  argc--; argv++;
+  char const * config_path = fd_env_strip_cmdline_cstr( &argc, &argv, "--config",   NULL, NULL );
+  char const * log_path    = fd_env_strip_cmdline_cstr( &argc, &argv, "--log-path", NULL, "/dev/null" );
+  if( argc==1 && !strcmp( argv[ 0 ], "version" ) ) { fd_action_version.fn( NULL, NULL ); return 0; }
+  if( !config_path ) { fprintf( stderr, "usage: afterglow-fd-tap --config <config.toml> [--log-path <file>] tap\n" ); return 1; }
+  /* "" would become a new /tmp file, "-" the record stream (stdout). */
+  if( !log_path[ 0 ] || !strcmp( log_path, "-" ) ) {
+    fprintf( stderr, "--log-path must name a file (default /dev/null: log to stderr only)\n" );
+    return 1;
+  }
+
+  fd_main_init( &argc, &argv, &tap_config, config_path, 0, 0, log_path, configs, 0 );
+  fd_cstr_ncpy( tap_config.action, tap_action.name, sizeof( tap_config.action ) );
+  fd_topo_initialize( &tap_config );
+
+  if( argc!=1 || strcmp( argv[ 0 ], "tap" ) ) FD_LOG_ERR(( "usage: afterglow-fd-tap --config <config.toml> [--log-path <file>] tap" ));
+  tap_cmd_fn( NULL, &tap_config );
+  return 0;
 }
