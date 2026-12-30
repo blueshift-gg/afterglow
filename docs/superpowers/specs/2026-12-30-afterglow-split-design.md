@@ -48,7 +48,7 @@ holds a valid finalization certificate for it. See 2.4 for how that was checked.
 | A quantum attacker forges BLS certificates for... | Result |
 |---|---|
 | A block that cannot be replayed, or whose bank hash is wrong | Honest nodes mark it dead and never root it: Firedancer exits ("HARD FORK DETECTED"), Agave stalls and keeps repairing. Sidecars stop signing; no new Falcon checkpoint. **Stopped.** |
-| Different blocks, shown to different nodes | Nodes root different banks; signatures split; neither side reaches 60% (it would take more than 20% equivocating stake). **Stopped.** |
+| Different blocks, shown to different nodes | Nodes root different banks; signatures split; neither side reaches 60% without more than 20% of stake signing both. Even then the program finalizes only the first bank hash at a slot (Part 3). **Stopped.** |
 | A *valid* block that honest validators did not vote for, shown to every node before the honest certificates | Every node replays it, roots it, and signs it. **Not stopped.** The ledger is still valid (every block replayed by 60%), but the attacker chose between valid histories. |
 
 The third row is out of scope for phase 1. Phase 2 (Part 8) adds an own-vote gate: the sidecar
@@ -159,13 +159,16 @@ Changes:
    `locked_stake` (sum over signers with `bls_recovery == 0` and no pending re-registration) to the
    candidate, the stream and `GET /v1/checkpoints/{slot}`.
 4. **Lock hint.** `POST /v1/attestations` responses add `lock_recommended: bool` (2.3).
-5. **Health.** `/health` returns 503 when the coordinator has not seen a new slot from its RPC for
+5. **Forward only.** Opens quorums only for slots newer than `Latest`, follows the program's
+   finalization events to move `final_offchain` candidates to `final_onchain` (or drop them when
+   another bank hash won), and closes quorums at or below `Latest` that aren't canonical.
+6. **Health.** `/health` returns 503 when the coordinator has not seen a new slot from its RPC for
    60 s or its fee payer is below its low-balance threshold; the body says which.
 
 One coordinator per network, each with its own fee payer, RPC and config. State stays in memory
 (my call). Sidecars never re-sign, so to survive a coordinator restart:
 
-6. **Boot id.** Every coordinator response carries `boot_id` (random per process start). When a
+7. **Boot id.** Every coordinator response carries `boot_id` (random per process start). When a
    sidecar sees it change, it re-posts the signatures it already made for windows less than 640
    slots old (it keeps them next to its slot record). Re-posting an existing signature is not
    re-signing: the double-sign guard is unchanged. A restart therefore costs nothing for any
@@ -252,7 +255,7 @@ slot twice across restarts (slot record written before the post), and exits if t
 
 - Replace catch-up with the baseline rule in 2.4 (snapshot boot).
 - Keep each signature made for the last 640 slots and re-post them when the coordinator's
-  `boot_id` changes (Part 4, item 6).
+  `boot_id` changes (Part 4, item 7).
 - The rooted check in 6.1.
 - Log the lock hint (2.3).
 - `afterglow-sidecar status` prints the key's onchain state: registered slot, `bls_recovery`,
