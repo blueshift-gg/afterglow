@@ -79,4 +79,8 @@ Task 4: bella gates PASSED on 2026-12-30 (logs in /root/afterglow-fd/t4): cluste
 Task 4: all five carried security findings are in the code (trusted_fd_config, root-only trusted_tap, spawn-failure backoff, path on metadata errors, backoff logged once). Review fixes committed.
 Task 4: the source tested on bella matches this commit by checksum, except the `grep -q` -> `grep >/dev/null` (SIGPIPE) edits in scripts/fd/cluster.sh and run.sh, made after the runs and not rerun.
 Task 6: docs/ops, docs/audit, monitoring written. promtool: 21 rules OK; dashboards parse; rent figures match mainnet RPC. Suite 357/0, clippy clean, shellcheck clean, IDL check 58 ok.
-Next: final whole-branch review of feat/fd-swagger.
+FINAL REVIEW (2026-12-31, three reviewers over 3fa9756...2b80a94): no Critical. Fixed in 2786ebc (sidecar), 3adfe5e (coordinator), 7258e53 (api), 4dc3c59 (installer, CI, alerts, docs). Suite 367/0 with Postgres; clippy, fmt, shellcheck, promtool clean.
+Gates on 4dc3c59, bella 2026-12-30 UTC (/root/afterglow-fd/t5): run.py voting + non-voting PASS; cluster.sh all ALL PASSED (3135/3199/3263, then 3455/3519/3583 after restart and tapkill; nothing signed twice); host before/after same.
+Not rerun live: scripts/install.sh after its new user/owner checks (dry runs only); the Postgres CI job has not run on GitHub.
+Deferred minors: Agave reads SlotHashes before the rooted check (equivocation in between); API only warns when a replayed key state differs from the account; slot record is not tied to a genesis hash (health goes red instead).
+Next: land feat/fd-swagger on master and push (needs Dean's OK).
