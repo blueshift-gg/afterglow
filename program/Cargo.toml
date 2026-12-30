@@ -23,7 +23,7 @@ solana-address = { version = "2", features = ["curve25519"] }
 
 [dev-dependencies]
 mollusk-svm = "0.18.1"
-solana-bls = { workspace = true, features = ["std"] }
+solana-bls = { workspace = true }
 pqcrypto-falcon = "0.4"
 pqcrypto-traits = "0.3"
 sha2 = "0.10"

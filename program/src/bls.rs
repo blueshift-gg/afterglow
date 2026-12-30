@@ -1,4 +1,4 @@
-//! BLS verification ([`solana_bls::verify`]) with Alpenglow's DST, mapped to
+//! BLS verification ([`solana_bls::verify_with_hints`]) with Alpenglow's DST, mapped to
 //! program errors, and the SHA-256 syscall.
 
 use crate::Error;
@@ -15,7 +15,7 @@ pub fn verify_bls(
     sig: &[u8; 96],
     hints: &[u8; 576],
 ) -> Result<(), Error> {
-    solana_bls::verify(pk, msg, sig, hints, afterglow::BLS_DST).map_err(|e| match e {
+    solana_bls::verify_with_hints(pk, msg, sig, hints, afterglow::BLS_DST).map_err(|e| match e {
         solana_bls::VerifyError::BadHints => Error::BadHints,
         solana_bls::VerifyError::BadSignature => Error::BadBlsSignature,
     })

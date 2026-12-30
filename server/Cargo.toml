@@ -20,7 +20,7 @@ path = "src/main.rs"
 
 [dependencies]
 afterglow = { path = "../crates/afterglow" }
-solana-bls = { workspace = true, features = ["std"] }
+solana-bls = { workspace = true }
 afterglow-client = { path = "../crates/afterglow-client" }
 afterglow-core = { path = "../crates/afterglow-core" }
 anyhow = "1"
