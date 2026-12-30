@@ -46,6 +46,12 @@ impl CheckpointSource for Agave {
 /// down: a restart costs a few checkpoints, never a signature over a hash the
 /// node did not compute.
 ///
+/// A bank's `SlotHashes` ends at its parent, so the bank the session's first
+/// poll read is the block *after* its newest entry, `baseline`: on a node
+/// that has just booted, that is the snapshot's own block, whose hash the
+/// node did not compute either. It is the oldest entry above `baseline`, and
+/// is never signed.
+///
 /// `SlotHashes` lists a bank's ancestors newest first, so each entry is the
 /// parent of the one before it. Only those pairs are used, never the
 /// response's context slot: nothing makes a node read both from one bank.
@@ -68,11 +74,19 @@ pub async fn finalized(
     let Some(newest) = hashes.first() else {
         bail!("SlotHashes is empty");
     };
+    let first_after = hashes
+        .iter()
+        .map(|h| h.slot)
+        .take_while(|&s| s > baseline)
+        .last();
     let mut checkpoints = Vec::new();
     for pair in hashes.windows(2) {
         let (child, parent) = (&pair[0], &pair[1]);
         ensure!(parent.slot < child.slot, "SlotHashes is not newest first");
-        if cursor.is_some_and(|c| child.slot <= c) || parent.slot <= baseline {
+        if cursor.is_some_and(|c| child.slot <= c)
+            || parent.slot <= baseline
+            || Some(parent.slot) == first_after
+        {
             break;
         }
         if closes_window(parent.slot, child.slot) {

@@ -28,6 +28,11 @@ pub const HEALTH_MAX_ROOT_AGE: Duration = Duration::from_secs(30);
 /// `/health` reports unhealthy if checkpoints have waited this long on the
 /// rooted check without one passing, while roots keep arriving.
 pub const HEALTH_MAX_ROOTED_WAIT: Duration = Duration::from_secs(120);
+/// `/health` reports unhealthy once the finalized tip is this many slots (ten
+/// windows) past the last signature, or past the first root if there is none:
+/// polls that keep failing in between, or a slot record ahead of the chain,
+/// leave the roots fresh while no window is ever signed.
+pub const HEALTH_MAX_UNSIGNED_SLOTS: u64 = 640;
 
 #[derive(Debug, Default)]
 pub struct Metrics {
@@ -45,6 +50,11 @@ pub struct Metrics {
     /// slots behind the finalized tip (`CANDIDATE_LIFETIME` less 32).
     pub posts_expired: AtomicU64,
     pub last_root_slot: AtomicU64,
+    /// The tip when a checkpoint was last signed, or at the first root; 0 =
+    /// no root yet.
+    pub signed_at_slot: AtomicU64,
+    /// Sessions started: each failed poll ends one.
+    pub sessions: AtomicU64,
     /// Unix time of the last root, milliseconds; 0 = none yet.
     pub last_root_unix_ms: AtomicU64,
     /// 1 while a BLS re-registration is pending on the vote's FalconKey.
@@ -78,6 +88,12 @@ impl Metrics {
                 "counter",
                 "Checkpoints signed.",
                 &self.windows_signed,
+            ),
+            (
+                "sessions",
+                "counter",
+                "Signing sessions started; one that keeps rising means polls keep failing.",
+                &self.sessions,
             ),
             (
                 "posts_ok",
@@ -296,7 +312,11 @@ pub async fn run_loop<S: CheckpointSource>(
         tip.send_replace(newest);
         metrics.last_root_slot.store(newest, Relaxed);
         metrics.last_root_unix_ms.store(now_ms(), Relaxed);
+        let _ = metrics
+            .signed_at_slot
+            .compare_exchange(0, newest, Relaxed, Relaxed);
         let Some(s) = session.as_mut() else {
+            metrics.sessions.fetch_add(1, Relaxed);
             tracing::info!(
                 baseline = newest,
                 "new session; signing windows closed after it"
@@ -334,6 +354,7 @@ pub async fn run_loop<S: CheckpointSource>(
             }
             let post = signer.sign(&a);
             metrics.windows_signed.fetch_add(1, Relaxed);
+            metrics.signed_at_slot.store(newest, Relaxed);
             tracing::info!(slot = a.slot, "signed checkpoint");
             poster.post(post);
         }
@@ -353,14 +374,21 @@ where
     let vote = cfg.vote_pubkey()?;
     let falcon = FalconKeypair::load(&cfg.falcon_key)?;
     let genesis = parse_hash(&cfg.genesis_hash)?;
+    // Unreachable is no reason to stop: the source checks the genesis hash
+    // itself before anything is signed, and for `firedancer` the RPC serves
+    // only the FalconKey alarm, which checks it again below.
+    let mut rpc_checked = false;
     if let Some(rpc) = &cfg.rpc {
-        anyhow::ensure!(
-            crate::commands::fetch_genesis_hash(rpc)
-                .await
-                .context("fetching genesis hash")?
-                == genesis,
-            "`rpc` is on another cluster than `genesis_hash`"
-        );
+        match crate::commands::fetch_genesis_hash(rpc).await {
+            Ok(g) => {
+                anyhow::ensure!(
+                    g == genesis,
+                    "`rpc` is on another cluster than `genesis_hash`"
+                );
+                rpc_checked = true;
+            }
+            Err(e) => tracing::warn!("`rpc`: fetching the genesis hash: {e:#}; will retry"),
+        }
     }
     let registered = falcon.prepared()?;
     let mut mark = HighWater::load(&cfg.falcon_key, &vote)?;
@@ -376,6 +404,20 @@ where
         let metrics = metrics.clone();
         tokio::spawn(async move {
             loop {
+                if !rpc_checked {
+                    match crate::commands::fetch_genesis_hash(&rpc).await {
+                        Ok(g) if g == genesis => rpc_checked = true,
+                        Ok(_) => tracing::error!(
+                            "`rpc` is on another cluster than `genesis_hash`: the FalconKey \
+                             alarm is off"
+                        ),
+                        Err(e) => tracing::warn!("`rpc`: fetching the genesis hash: {e:#}"),
+                    }
+                    if !rpc_checked {
+                        tokio::time::sleep(KEY_CHECK_EVERY).await;
+                        continue;
+                    }
+                }
                 // A stalled connection must not end the checks for good.
                 if tokio::time::timeout(
                     KEY_CHECK_EVERY,
@@ -461,12 +503,23 @@ async fn health(State(m): State<Arc<Metrics>>) -> (StatusCode, String) {
             "checkpoint source down (Firedancer tap not attached)\n".into(),
         );
     }
+    let unsigned = match m.signed_at_slot.load(Relaxed) {
+        0 => 0,
+        at => slot.saturating_sub(at),
+    };
     match m.root_age() {
         // Roots arrive, but nothing gets past the rooted check: signing is stuck.
         Some(age) if age <= HEALTH_MAX_ROOT_AGE => match m.rooted_wait_age() {
             Some(wait) if wait >= HEALTH_MAX_ROOTED_WAIT => (
                 StatusCode::SERVICE_UNAVAILABLE,
                 format!("rooted check failing for {}s\n", wait.as_secs()),
+            ),
+            _ if unsigned > HEALTH_MAX_UNSIGNED_SLOTS => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                format!(
+                    "nothing signed for {unsigned} slots: polls keep failing, or the slot \
+                     record is ahead of the chain (see the log)\n"
+                ),
             ),
             _ => (
                 StatusCode::OK,
@@ -807,6 +860,59 @@ mod tests {
         })
         .await;
         assert_eq!(r.posted().await, [(191, 191)]);
+    }
+
+    /// A bank's `SlotHashes` ends at its parent: on the first poll of a node
+    /// booted from a snapshot at 319, the newest entry is 318. 319's hash is
+    /// the snapshot producer's, so it is never signed.
+    #[tokio::test]
+    async fn snapshot_block_is_never_signed() {
+        let mut r = rig().await;
+        let m = r.metrics.clone();
+        let node = Node::new(GENESIS, 318, same);
+        let rpc = node.serve().await;
+        r.drive(&rpc, async {
+            node.polls_after(1).await;
+            node.tip.store(321, Relaxed);
+            node.polls_after(3).await;
+            node.tip.store(390, Relaxed);
+            reaches(&m, 1).await;
+        })
+        .await;
+        assert_eq!(r.posted().await, [(383, 383u64 as u8)]);
+    }
+
+    /// Roots keep coming but nothing is ever signed: `/health` goes red.
+    #[tokio::test]
+    async fn health_red_when_nothing_is_signed() {
+        let mut r = rig().await;
+        // A slot record from another cluster, far ahead of this one.
+        assert!(r.mark.advance(1_000_000).unwrap());
+        let url = serve(http_router(r.metrics.clone())).await;
+        let health = || {
+            let url = url.clone();
+            async move {
+                let r = reqwest::get(format!("{url}/health")).await.unwrap();
+                (r.status().as_u16(), r.text().await.unwrap())
+            }
+        };
+        let node = Node::new(GENESIS, 100, same);
+        let rpc = node.serve().await;
+        r.drive(&rpc, async {
+            node.polls_after(2).await;
+            for tip in [400, 700] {
+                node.tip.store(tip, Relaxed);
+                node.polls_after(3).await;
+                assert_eq!(health().await.0, 200, "tip {tip}");
+            }
+            node.tip.store(800, Relaxed);
+            node.polls_after(3).await;
+            let (code, body) = health().await;
+            assert_eq!(code, 503, "{body}");
+            assert!(body.contains("nothing signed for 700 slots"), "{body}");
+        })
+        .await;
+        assert_eq!(r.signed(), 0);
     }
 
     #[tokio::test]

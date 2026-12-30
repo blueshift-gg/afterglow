@@ -104,6 +104,13 @@ pub async fn check(
             Err(e) => Err(anyhow!("{e:#}")),
         },
     );
+    r.push(
+        "metrics address",
+        match std::net::TcpListener::bind(cfg.metrics_bind) {
+            Ok(_) => Ok(format!("{} is free", cfg.metrics_bind)),
+            Err(e) => Err(anyhow!("metrics_bind {}: {e}", cfg.metrics_bind)),
+        },
+    );
     r.push(source.0, source.1.await);
     r.push("coordinator", boot(&cfg.coordinator).await);
     let registration = match (&cfg.rpc, &key, &vote) {
@@ -262,8 +269,15 @@ pub async fn agave_source(rpc: &str, genesis: [u8; 32]) -> Result<String> {
             bs58::encode(genesis).into_string()
         );
     }
+    // The two calls `run` signs from.
+    let (newest, _) = crate::source::agave::finalized(rpc, None, u64::MAX)
+        .await
+        .context("reading SlotHashes")?;
+    crate::source::agave::rooted(rpc, &[newest])
+        .await
+        .context("getBlocks at `finalized`, which every signature waits for")?;
     Ok(format!(
-        "{} answers, on genesis_hash's cluster",
+        "{} answers, on genesis_hash's cluster, newest finalized slot {newest}",
         redact_url(rpc)
     ))
 }
@@ -332,18 +346,48 @@ mod tests {
     /// A node on cluster `genesis` whose `FalconKey` for `vote` holds `pk`
     /// (no account when `None`).
     async fn rpc(genesis: [u8; 32], vote: Pubkey, pk: Option<Vec<u8>>) -> String {
+        rpc_with(genesis, vote, pk, false).await
+    }
+
+    /// [`rpc`], without `getBlocks` if `no_blocks` (as on Firedancer).
+    async fn rpc_with(
+        genesis: [u8; 32],
+        vote: Pubkey,
+        pk: Option<Vec<u8>>,
+        no_blocks: bool,
+    ) -> String {
         let account = pk.map(|pk| falcon_key_account(&vote, &pk));
         serve(Router::new().route(
             "/",
             post(move |Json(req): Json<Value>| {
                 let result = match req["method"].as_str().unwrap() {
                     "getGenesisHash" => json!(bs58::encode(genesis).into_string()),
+                    "getAccountInfo"
+                        if req["params"][0] == "SysvarS1otHashes111111111111111111111111111" =>
+                    {
+                        use base64::Engine;
+                        let hashes: solana_slot_hashes::SlotHashes =
+                            [(9, [9; 32].into()), (8, [8; 32].into())]
+                                .into_iter()
+                                .collect();
+                        let data = base64::engine::general_purpose::STANDARD
+                            .encode(wincode::serialize(&hashes).unwrap());
+                        json!({"value": {"data": [data, "base64"]}})
+                    }
+                    "getBlocks" if no_blocks => {
+                        json!(null)
+                    }
+                    "getBlocks" => json!([9]),
                     "getAccountInfo" => {
                         json!({"context": {"slot": 1}, "value": account.clone()})
                     }
                     m => panic!("unexpected {m}"),
                 };
-                async move { Json(json!({"jsonrpc": "2.0", "id": 1, "result": result})) }
+                let mut reply = json!({"jsonrpc": "2.0", "id": 1, "result": result});
+                if no_blocks && req["method"] == "getBlocks" {
+                    reply = json!({"error": {"code": -32601, "message": "unimplemented"}});
+                }
+                async move { Json(reply) }
             }),
         ))
         .await
@@ -374,6 +418,7 @@ mod tests {
         cfg.genesis_hash = bs58::encode(GENESIS).into_string();
         cfg.rpc = Some(rpc(GENESIS, vote, Some(pk.clone())).await);
         cfg.coordinator = coordinator().await;
+        cfg.metrics_bind = "127.0.0.1:0".parse().unwrap();
         World { dir, cfg, vote, pk }
     }
 
@@ -430,6 +475,7 @@ mod tests {
                 "key files",
                 "slot record directory",
                 "lock",
+                "metrics address",
                 "rpc",
                 "coordinator",
                 "registration"
@@ -486,6 +532,16 @@ mod tests {
         let mut w = world().await;
         w.cfg.rpc = Some(rpc([1; 32], w.vote, Some(w.pk.clone())).await);
         fails(&agave(&w.cfg).await, "rpc", "another cluster");
+        // A node without `getBlocks`: `run` would sign nothing.
+        let mut w = world().await;
+        w.cfg.rpc = Some(rpc_with(GENESIS, w.vote, Some(w.pk.clone()), true).await);
+        fails(&agave(&w.cfg).await, "rpc", "getBlocks");
+
+        // The metrics address is taken: `run` would exit.
+        let mut w = world().await;
+        let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        w.cfg.metrics_bind = held.local_addr().unwrap();
+        fails(&agave(&w.cfg).await, "metrics address", "in use");
 
         // Coordinator: nothing listening, then no /v1/boot.
         let mut w = world().await;

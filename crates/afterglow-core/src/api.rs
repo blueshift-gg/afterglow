@@ -16,7 +16,7 @@ pub use afterglow_client::registration::SignedRegistration;
 #[cfg_attr(feature = "openapi", schema(examples(json!({
     "vote": "7Np41oeYqPefeNQEHSv1UDhYrehxin3NStELsSKCT4K2",
     "slot": 1088,
-    "message": "<hex of the 72-byte Afterglow v2 message>",
+    "message": "<hex of the 94-byte Afterglow v2 message>",
     "signature": "<hex of the 666-byte padded Falcon-512 signature>"
 }))))]
 pub struct AttestationPost {

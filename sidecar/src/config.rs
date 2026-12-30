@@ -81,6 +81,17 @@ pub fn read(path: &Path) -> Result<String> {
     Ok(text)
 }
 
+/// Parses the config `text` read from `path`. The error names the line but
+/// does not quote it: it may hold an RPC URL's API key.
+pub fn parse<T: serde::de::DeserializeOwned>(path: &Path, text: &str) -> Result<T> {
+    toml::from_str(text).map_err(|e| {
+        let line = e
+            .span()
+            .map_or(0, |s| text[..s.start].matches('\n').count() + 1);
+        anyhow::anyhow!("parsing {}, line {line}: {}", path.display(), e.message())
+    })
+}
+
 /// What to say about an `afterglow-sidecar` config, if `table` is one.
 fn old_config(table: &toml::Table) -> Option<String> {
     let old: Vec<&str> = OLD_KEYS

@@ -13,7 +13,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use afterglow_sidecar::config::Config;
-use anyhow::{Context, Result};
+use anyhow::Result;
 use serde::Deserialize;
 
 #[derive(Debug, Deserialize)]
@@ -32,7 +32,7 @@ struct File {
 
 pub fn load(path: &Path) -> Result<Config> {
     let text = afterglow_sidecar::config::read(path)?;
-    let f: File = toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+    let f: File = afterglow_sidecar::config::parse(path, &text)?;
     Config {
         coordinator: f.coordinator,
         vote: f.vote,
