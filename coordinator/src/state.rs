@@ -8,7 +8,7 @@ use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use afterglow::{FALCON_SIG_LEN, MESSAGE_LEN, PREPARED_LEN};
+use afterglow::{FALCON_SIG_LEN, MESSAGE_BANK_HASH, MESSAGE_LEN, PREPARED_LEN, THRESHOLD_BPS};
 use afterglow_core::api::{CheckpointState, CheckpointStatus};
 use afterglow_core::WINDOW;
 use anyhow::Result;
@@ -41,7 +41,33 @@ pub struct Candidate {
     /// Rank in the epoch's stake set → signer.
     pub signers: BTreeMap<u16, Signer>,
     pub signed_stake: u64,
+    /// `Pending` and `FinalOffchain` follow `signed_stake` (see
+    /// [`Candidate::update_offchain`]); the rest are set by what the chain
+    /// or the finalizer did.
     pub status: CheckpointState,
+}
+
+/// Whether `signed` reaches the program's threshold of `total`.
+pub fn meets(signed: u64, total: u64) -> bool {
+    signed as u128 * 10_000 >= total as u128 * THRESHOLD_BPS as u128
+}
+
+impl Candidate {
+    /// After its signers changed: `FinalOffchain` while verified signatures
+    /// meet the threshold, `Pending` otherwise. Other states are kept.
+    pub fn update_offchain(&mut self) {
+        if !matches!(
+            self.status,
+            CheckpointState::Pending | CheckpointState::FinalOffchain
+        ) {
+            return;
+        }
+        self.status = if meets(self.signed_stake, self.total_stake) {
+            CheckpointState::FinalOffchain
+        } else {
+            CheckpointState::Pending
+        };
+    }
 }
 
 /// A stored, verified attestation signature.
@@ -69,6 +95,10 @@ pub struct KeyEntry {
     /// (new bytes or a new registration slot). Ignored on input to
     /// [`State::apply_fetched`].
     pub generation: u64,
+    /// BLS can start a re-registration (`FalconKey::bls_recovery`).
+    pub bls_recovery: bool,
+    /// A re-registration is pending (`FalconKey::pending_key_hash`).
+    pub pending: bool,
 }
 
 impl KeyEntry {
@@ -77,6 +107,12 @@ impl KeyEntry {
     /// drop the signatures stored under it.
     fn same_key(&self, other: &KeyEntry) -> bool {
         self.prepared == other.prepared && self.registered_slot == other.registered_slot
+    }
+
+    /// Locked: BLS recovery off and no re-registration pending, so only the
+    /// Falcon key can change it (design 2.3).
+    pub fn locked(&self) -> bool {
+        !self.bls_recovery && !self.pending
     }
 }
 
@@ -126,6 +162,10 @@ pub enum Auth {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Opened {
     pub slot: u64,
+    /// Seen final (it is or was `Latest`): closed only `MAX_AGE` slots after
+    /// `Latest` passes it. Any other is closed as soon as `Latest` reaches
+    /// its slot.
+    pub final_seen: bool,
     /// Consecutive failed closes, and when to try again.
     pub failures: Failures,
 }
@@ -134,6 +174,7 @@ impl Opened {
     pub fn new(slot: u64) -> Self {
         Self {
             slot,
+            final_seen: false,
             failures: Failures::default(),
         }
     }
@@ -304,9 +345,8 @@ impl State {
             at: Instant::now(),
         };
         g.tip = Some(t);
-        // Whoever finalized it: remembered once `Latest` moves on.
-        if let Some(c) = latest.and_then(|l| g.candidates.get_mut(&(l.slot, l.message_hash))) {
-            c.status = CheckpointState::Finalized;
+        if let Some(l) = latest {
+            g.follow_latest(&l);
         }
         g.purge(slot);
         Ok(t)
@@ -375,6 +415,8 @@ impl State {
             registered_slot: k.registered_slot,
             refresh_at: Instant::now() + self.cfg.falcon_key_ttl,
             generation: 0,
+            bls_recovery: k.bls_recovery,
+            pending: k.pending.is_some(),
         });
         Ok(self.apply_fetched(vote, fetched))
     }
@@ -462,21 +504,54 @@ impl State {
                 let done = c.status == CheckpointState::Finalized;
                 (*finalized, done, c.signed_stake)
             })
-            .map(|(finalized, (s, hash), c)| CheckpointStatus {
-                slot: *s,
-                message_hash: hex::encode(hash),
-                signed_stake: c.signed_stake,
-                total_stake: c.total_stake,
-                state: if finalized {
-                    CheckpointState::Finalized
-                } else {
-                    c.status
-                },
+            .map(|(finalized, (s, hash), c)| {
+                let superseded =
+                    latest.is_some_and(|l| l.slot >= *s) && c.status != CheckpointState::Finalized;
+                let locked_stake = c
+                    .signers
+                    .values()
+                    .filter(|sg| {
+                        g.falcon_keys
+                            .get(&sg.vote)
+                            .is_some_and(|k| k.generation == sg.generation && k.locked())
+                    })
+                    .map(|sg| sg.stake)
+                    .sum();
+                CheckpointStatus {
+                    slot: *s,
+                    message_hash: hex::encode(hash),
+                    bank_hash: hex::encode(&c.message[MESSAGE_BANK_HASH..]),
+                    signed_stake: c.signed_stake,
+                    locked_stake,
+                    signers: c.signers.len() as u32,
+                    total_stake: c.total_stake,
+                    state: if finalized {
+                        CheckpointState::Finalized
+                    } else if superseded {
+                        CheckpointState::Superseded
+                    } else {
+                        c.status
+                    },
+                }
             })
     }
 }
 
 impl Inner {
+    /// `Latest` as last read: its candidate is finalized (and stays so once
+    /// `Latest` moves on); every other one at or below its slot that is not
+    /// is superseded (the program never finalizes at or below `Latest`).
+    fn follow_latest(&mut self, latest: &LatestInfo) {
+        let won = (latest.slot, latest.message_hash);
+        for (k, c) in self.candidates.range_mut(..=(latest.slot, [0xff; 32])) {
+            if *k == won {
+                c.status = CheckpointState::Finalized;
+            } else if c.status != CheckpointState::Finalized {
+                c.status = CheckpointState::Superseded;
+            }
+        }
+    }
+
     /// The generation of `vote`'s cached key.
     pub fn cached_generation(&self, vote: &Pubkey) -> Option<u64> {
         self.falcon_keys.get(vote).map(|k| k.generation)
@@ -522,6 +597,7 @@ impl Inner {
             return;
         };
         c.signed_stake = c.signed_stake.saturating_sub(s.stake);
+        c.update_offchain();
         let w = (s.vote, key.0 / WINDOW);
         if let Some(ks) = self.vote_windows.get_mut(&w) {
             ks.retain(|k| k != key);
@@ -550,6 +626,7 @@ impl Inner {
             });
             if c.signers.len() != before {
                 c.signed_stake = c.signed_stake.saturating_sub(removed);
+                c.update_offchain();
                 let ks = self
                     .vote_windows
                     .entry((*vote, key.0 / WINDOW))

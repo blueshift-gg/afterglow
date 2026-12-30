@@ -247,6 +247,7 @@ async fn check_and_store(
         },
     );
     c.signed_stake = c.signed_stake.saturating_add(stake);
+    c.update_offchain();
     let accepted = Accepted {
         duplicate: false,
         signed_stake: c.signed_stake,

@@ -138,7 +138,7 @@ async fn accepts_valid_attestation_and_accumulates_stake() {
         g.cached_generation(&e.vals[2].vote)
     );
     assert_eq!(c.signed_stake, 70);
-    assert_eq!(c.status, CheckpointState::Pending);
+    assert_eq!(c.status, CheckpointState::FinalOffchain);
 }
 
 #[tokio::test]
@@ -422,6 +422,8 @@ fn key_entry(prepared: [u8; PREPARED_LEN], counter: u64) -> KeyEntry {
         refresh_at: std::time::Instant::now() + Duration::from_secs(3600),
         registered_slot: 0,
         generation: 0,
+        bls_recovery: true,
+        pending: false,
     }
 }
 
@@ -780,7 +782,7 @@ async fn http_returns_codes() {
     let st: CheckpointStatus = serde_json::from_value(body).unwrap();
     assert_eq!(
         (st.signed_stake, st.total_stake, st.state),
-        (3, 4, CheckpointState::Pending)
+        (3, 4, CheckpointState::FinalOffchain)
     );
     let (s, _) = call(&r, get("/v1/checkpoints/1")).await;
     assert_eq!(s, StatusCode::NOT_FOUND);
@@ -1044,7 +1046,7 @@ async fn skips_older_candidate_when_newer_reaches_threshold() {
     assert_eq!(afterglow_client::ix::message_slot(&open_msg), TIP);
     assert_eq!(
         e.state.checkpoint(TIP - 10).unwrap().state,
-        CheckpointState::Expired
+        CheckpointState::Superseded
     );
     // The older one is never attempted.
     assert_eq!(finalizer::tick(&e.state, &e.chain, &p).await, None);
@@ -1119,9 +1121,13 @@ async fn unblamed_verify_failures_keep_signers_and_retry_later() {
         CheckpointStatus {
             slot: TIP,
             message_hash: hex::encode(r_key(&attestation(TIP, 1))),
+            bank_hash: hex::encode([1u8; 32]),
             signed_stake: 100,
+            locked_stake: 0,
+            signers: 10,
             total_stake: 100,
-            state: CheckpointState::Pending,
+            // Final offchain; the attempt failing does not change that.
+            state: CheckpointState::FinalOffchain,
         }
     );
     // Once verify works again, the open quorum is reused.
@@ -1210,7 +1216,7 @@ async fn latest_reaching_the_slot_abandons_the_candidate() {
     assert!(e.sent().is_empty());
     assert_eq!(
         e.state.checkpoint(TIP).unwrap().state,
-        CheckpointState::Expired
+        CheckpointState::Superseded
     );
 }
 
@@ -1937,5 +1943,139 @@ async fn ensure_latest_initializes_once() {
     finalizer::ensure_latest(&e.state, &e.chain, &p)
         .await
         .unwrap();
+    assert_eq!(e.sent().len(), 1);
+}
+
+// ------------------------------------------- offchain finality, locked stake
+
+#[tokio::test]
+async fn candidate_is_final_offchain_at_threshold() {
+    let e = Env::new(&[3, 1, 1]);
+    init_latest(&e);
+    e.sign(1..2, TIP, 1).await;
+    assert_eq!(
+        e.state.checkpoint(TIP).unwrap().state,
+        CheckpointState::Pending
+    );
+    e.sign(0..1, TIP, 1).await;
+    let st = e.state.checkpoint(TIP).unwrap();
+    assert_eq!(
+        (st.state, st.signed_stake, st.signers),
+        (CheckpointState::FinalOffchain, 4, 2)
+    );
+    assert_eq!(st.bank_hash, hex::encode([1u8; 32]));
+    assert!(e.sent().is_empty());
+}
+
+#[tokio::test]
+async fn candidate_superseded_when_other_hash_wins() {
+    let e = Env::new(&[3, 1, 1]);
+    e.sign(0..1, TIP, 1).await;
+    e.sign(1..2, TIP, 2).await;
+    e.sign(2..3, TIP - 64, 3).await;
+    let a = r_key(&attestation(TIP, 1));
+    let b = r_key(&attestation(TIP, 2));
+    e.chain.with(|c| {
+        c.latest = Some(LatestInfo {
+            slot: TIP,
+            quorum: Pubkey::new_unique(),
+            message_hash: a,
+        })
+    });
+    e.state.tip(&e.chain).await.unwrap();
+    {
+        let g = e.state.lock();
+        assert_eq!(g.candidates[&(TIP, a)].status, CheckpointState::Finalized);
+        assert_eq!(g.candidates[&(TIP, b)].status, CheckpointState::Superseded);
+    }
+    assert_eq!(
+        e.state.checkpoint(TIP - 64).unwrap().state,
+        CheckpointState::Superseded
+    );
+    let st = e.state.checkpoint(TIP).unwrap();
+    assert_eq!(
+        (st.message_hash, st.state),
+        (hex::encode(a), CheckpointState::Finalized)
+    );
+}
+
+#[tokio::test]
+async fn locked_stake_counts_only_locked_keys() {
+    let e = Env::new(&[3, 2, 1]);
+    e.chain.with(|c| {
+        c.key_meta.entry(e.vals[0].vote).or_default().bls_recovery = false;
+        c.key_meta.entry(e.vals[1].vote).or_default().bls_recovery = true;
+    });
+    e.sign(0..2, TIP, 1).await;
+    let st = e.state.checkpoint(TIP).unwrap();
+    assert_eq!((st.signed_stake, st.locked_stake, st.signers), (5, 3, 2));
+}
+
+#[tokio::test]
+async fn pending_reregister_is_not_locked() {
+    let e = Env::new(&[3, 2, 1]);
+    e.chain.with(|c| {
+        let m = c.key_meta.entry(e.vals[0].vote).or_default();
+        m.bls_recovery = false;
+        m.pending = Some(([5; 32], 0));
+        c.key_meta.entry(e.vals[1].vote).or_default().bls_recovery = false;
+    });
+    e.sign(0..2, TIP, 1).await;
+    let st = e.state.checkpoint(TIP).unwrap();
+    assert_eq!((st.signed_stake, st.locked_stake), (5, 2));
+}
+
+#[tokio::test]
+async fn purger_closes_superseded_quorum_at_once() {
+    let e = Env::new(&[10; 10]);
+    init_latest(&e);
+    let p = payer();
+    // Opened at TIP, never finalized here (verify keeps failing).
+    e.sign(0..10, TIP, 1).await;
+    e.chain.with(|c| {
+        c.fail_tags.insert(VERIFY);
+    });
+    finalizer::tick(&e.state, &e.chain, &p).await;
+    let mine = *e.state.lock().opened.keys().next().unwrap();
+    // Another bank hash wins the slot: no MAX_AGE wait.
+    e.chain.with(|c| {
+        c.fail_tags.clear();
+        c.latest = Some(LatestInfo {
+            slot: TIP,
+            quorum: Pubkey::new_unique(),
+            message_hash: [9; 32],
+        })
+    });
+    assert_eq!(purger::tick(&e.state, &e.chain, Some(&p)).await.unwrap(), 1);
+    let last = e.sent().pop().unwrap();
+    assert_eq!((last.tags(), last.ok), (vec![CLOSE], true));
+    assert_eq!(last.ixs[0].accounts[0], mine);
+    assert!(e.state.lock().opened.is_empty());
+}
+
+#[tokio::test]
+async fn open_superseded_marks_candidate_superseded() {
+    let e = Env::new(&[10; 10]);
+    init_latest(&e);
+    e.sign(0..10, TIP, 1).await;
+    // Latest reaches the slot after the finalizer's check, before its open.
+    e.chain.with(|c| {
+        c.latest_before_next_send = Some(LatestInfo {
+            slot: TIP,
+            quorum: Pubkey::new_unique(),
+            message_hash: [9; 32],
+        })
+    });
+    let p = payer();
+    assert_eq!(finalizer::tick(&e.state, &e.chain, &p).await, None);
+    assert_eq!(tags(&e.sent()), vec![vec![OPEN]]);
+    assert!(!e.sent()[0].ok);
+    assert_eq!(
+        e.state.checkpoint(TIP).unwrap().state,
+        CheckpointState::Superseded
+    );
+    assert!(e.state.lock().finalize_failures.is_empty());
+    // Not retried.
+    assert_eq!(finalizer::tick(&e.state, &e.chain, &p).await, None);
     assert_eq!(e.sent().len(), 1);
 }

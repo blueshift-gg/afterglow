@@ -282,8 +282,9 @@ candidates for 640 slots and, with a payer configured, finalizes them
 onchain: `open`, then the `verify` batches of up to five signatures, eight
 transactions at a time, highest stake first, for the newest candidate
 holding 60% of stake. It
-closes the quorums it opened once `Latest` is 640 slots past them (rent back
-to the payer; until then a superseded quorum stays readable), and
+closes the quorums it opened (rent back to the payer): one that lost its slot
+(not final, `Latest` reached the slot) at once, a final one once `Latest` is
+640 slots past it (until then it stays readable), and
 submits registrations and key actions for validators after checking
 everything the program would check. State is in memory: a restart loses
 pending candidates (a sidecar stops retrying an attestation once it got a
@@ -330,7 +331,7 @@ Endpoints (errors are `{"code": "<Code>", "message": "..."}`):
 | `POST /v1/registrations` (`SignedRegistration`, from `register --out`) | 202 `{signature, confirmed}`; 400 malformed; 404 not in the current stake set; 409 already registered; 422 the program would reject it (bad signature or hints, bad key, no BLS key) or did; 429 rate limited or already one with this authorization this epoch; 503 RPC down, no stake set, or no payer |
 | `POST /v1/key-actions` `{vote, action}` (rotate, set/clear BLS recovery, request/cancel/finish re-registration) | as registrations; 404 also for an unregistered vote; 422 also for recovery disabled, nothing pending, wrong pending key, or too early |
 | `GET /v1/latest` | 200 `{slot, quorum, message_hash}` (the onchain `Latest`; slot 0 before the first quorum); 404 `Latest` not initialized; 503 RPC down |
-| `GET /v1/checkpoints/{slot}` | 200 `{slot, message_hash, signed_stake, total_stake, state}` (`pending`, `finalizing`, `finalized`, `expired`); 404 no candidate |
+| `GET /v1/checkpoints/{slot}` | 200 `{slot, message_hash, bank_hash, signed_stake, locked_stake, signers, total_stake, state}`; `state` is `pending` (below 60%), `final_offchain` (verified signatures hold 60%), `finalized` (`Latest` is or was its quorum), `superseded` (`Latest` reached the slot with another bank hash, or passed it) or `expired` (given up after repeated failed finalizations); `locked_stake` counts signers whose key has BLS recovery off and no re-registration pending; 404 no candidate |
 | `GET /health`, `GET /metrics` | `ok`; Prometheus text |
 
 Metrics (`afterglow_coordinator_*`): `attestations_accepted_total`,

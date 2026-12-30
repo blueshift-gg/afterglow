@@ -108,6 +108,9 @@ pub struct FakeState {
     /// Vote accounts' compressed BLS keys.
     pub bls_keys: HashMap<Pubkey, [u8; 48]>,
     pub latest: Option<LatestInfo>,
+    /// Becomes `latest` just before the next `send_v1` is processed (another
+    /// quorum finalizing in between).
+    pub latest_before_next_send: Option<LatestInfo>,
     /// Every transaction processed (repeats of one are not).
     pub sent: Vec<SentTx>,
     /// Number of `send_v1` calls, repeats included.
@@ -151,6 +154,7 @@ impl FakeChain {
                 key_meta: HashMap::new(),
                 bls_keys: HashMap::new(),
                 latest: None,
+                latest_before_next_send: None,
                 sent: Vec::new(),
                 sends: 0,
                 drop_sends: 0,
@@ -591,6 +595,9 @@ impl Chain for FakeChain {
         let (mut sent, sig) = decode(&tx);
         self.with(|s| {
             s.sends += 1;
+            if let Some(l) = s.latest_before_next_send.take() {
+                s.latest = Some(l);
+            }
             if s.drop_sends > 0 {
                 s.drop_sends -= 1;
                 return;

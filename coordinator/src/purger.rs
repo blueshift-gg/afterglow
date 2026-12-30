@@ -1,8 +1,9 @@
 //! Purger: drops candidates older than `MAX_AGE` slots and closes the quorum
-//! accounts this coordinator opened once `Latest` is `MAX_AGE` slots past them,
-//! returning their rent to the payer. (The program allows `close` as soon
-//! as `Latest` is newer; waiting keeps a quorum readable for anyone who
-//! read `Latest` just before it moved on.)
+//! accounts this coordinator opened, returning their rent to the payer:
+//! a superseded one (not final, and `Latest` has reached its slot) at once,
+//! a final one once `Latest` is `MAX_AGE` slots past it. (The program allows
+//! `close` as soon as `Latest` is newer; waiting keeps a canonical quorum
+//! readable for anyone who read `Latest` just before it moved on.)
 //! Failed closes back off exponentially. At startup, [`recover_opened`]
 //! finds the quorums the payer opened before a restart.
 
@@ -26,9 +27,10 @@ pub async fn recover_opened(state: &State, chain: &impl Chain, payer: &Payer) ->
     let mut n = 0;
     for (addr, data) in found {
         if let Ok(q) = Quorum::parse(&ID, &data) {
-            g.opened
-                .entry(addr)
-                .or_insert_with(|| Opened::new(q.slot()));
+            g.opened.entry(addr).or_insert_with(|| Opened {
+                final_seen: q.is_final(),
+                ..Opened::new(q.slot())
+            });
             n += 1;
         }
     }
@@ -57,7 +59,11 @@ pub async fn tick(state: &State, chain: &impl Chain, payer: Option<&Payer>) -> R
         .lock()
         .opened
         .iter()
-        .filter(|(_, o)| o.slot.saturating_add(MAX_AGE) < latest.slot && o.failures.ready(now))
+        .filter(|(a, o)| {
+            let aged = o.slot.saturating_add(MAX_AGE) < latest.slot;
+            let reached = o.slot <= latest.slot && **a != latest.quorum;
+            o.failures.ready(now) && (aged || (reached && !o.final_seen))
+        })
         .map(|(a, o)| (*a, o.slot))
         .collect();
     let me = payer.pubkey();
@@ -71,13 +77,22 @@ pub async fn tick(state: &State, chain: &impl Chain, payer: Option<&Payer>) -> R
                 continue;
             }
         };
-        let ours = account.is_some_and(|data| {
-            Quorum::parse(&ID, &data)
-                .is_ok_and(|q| q.opener() == &me.to_bytes() && q.slot() == qslot)
+        let ours = account.as_deref().and_then(|data| {
+            Quorum::parse(&ID, data)
+                .ok()
+                .filter(|q| q.opener() == &me.to_bytes() && q.slot() == qslot)
+                .map(|q| q.is_final())
         });
-        if !ours {
+        let Some(is_final) = ours else {
             // Already closed (or never landed): nothing to reclaim.
             state.lock().opened.remove(&addr);
+            continue;
+        };
+        if is_final && qslot.saturating_add(MAX_AGE) >= latest.slot {
+            // Canonical: kept readable for now.
+            if let Some(o) = state.lock().opened.get_mut(&addr) {
+                o.final_seen = true;
+            }
             continue;
         }
         match send(state, chain, payer, &[ix::close(&addr, &me)], LIGHT_CU).await {

@@ -29,7 +29,7 @@ use futures_util::future::join_all;
 use solana_pubkey::Pubkey;
 
 use crate::chain::{Chain, OwnedStakeSet};
-use crate::state::{CandidateKey, Inner, Opened, State};
+use crate::state::{meets, CandidateKey, Inner, Opened, State};
 use crate::tx::{send, Payer, Sent};
 
 /// A quorum the finalizer made final.
@@ -95,8 +95,9 @@ pub async fn tick(state: &State, chain: &impl Chain, payer: &Payer) -> Option<Fi
         retry_init_latest(state, chain, payer).await;
         return None;
     };
+    // Already `FinalOffchain` (it meets the threshold): it stays so while
+    // the finalizer works on it, whatever the attempt's outcome.
     let (key, message, epoch) = state.lock().pick(latest.slot, Instant::now())?;
-    set_status(state, &key, CheckpointState::Finalizing);
     let outcome = match finalize(state, chain, payer, key, &message, epoch).await {
         Ok(o) => o,
         Err(e) => {
@@ -110,6 +111,9 @@ pub async fn tick(state: &State, chain: &impl Chain, payer: &Payer) -> Option<Fi
                 let mut g = state.lock();
                 g.finished(&key);
                 g.finalize_failures.remove(&key);
+                if let Some(o) = g.opened.get_mut(&f.quorum) {
+                    o.final_seen = true;
+                }
             }
             state.metrics.finalized.fetch_add(1, Relaxed);
             if let Ok(now) = chain.slot().await {
@@ -121,15 +125,12 @@ pub async fn tick(state: &State, chain: &impl Chain, payer: &Payer) -> Option<Fi
             tracing::info!(slot = f.slot, quorum = %f.quorum, verify_txs = f.verify_txs, "finalized");
             Some(f)
         }
-        Outcome::Retry => {
-            set_status(state, &key, CheckpointState::Pending);
-            None
-        }
+        Outcome::Retry => None,
         Outcome::Superseded => {
             let mut g = state.lock();
             g.finalize_failures.remove(&key);
             if let Some(c) = g.candidates.get_mut(&key) {
-                c.status = CheckpointState::Expired;
+                c.status = CheckpointState::Superseded;
             }
             None
         }
@@ -139,14 +140,10 @@ pub async fn tick(state: &State, chain: &impl Chain, payer: &Payer) -> Option<Fi
             state.record_failure(&mut f, Instant::now());
             let give_up = f.count >= state.cfg().finalize_max_failures;
             g.finalize_failures.insert(key, f);
-            if let Some(c) = g.candidates.get_mut(&key) {
-                c.status = if give_up {
-                    CheckpointState::Expired
-                } else {
-                    CheckpointState::Pending
-                };
-            }
             if give_up {
+                if let Some(c) = g.candidates.get_mut(&key) {
+                    c.status = CheckpointState::Expired;
+                }
                 state.metrics.finalize_giveups.fetch_add(1, Relaxed);
                 tracing::warn!(slot = key.0, failures = f.count, "giving up on candidate");
             }
@@ -170,19 +167,9 @@ async fn retry_init_latest(state: &State, chain: &impl Chain, payer: &Payer) {
     }
 }
 
-fn set_status(state: &State, key: &CandidateKey, status: CheckpointState) {
-    if let Some(c) = state.lock().candidates.get_mut(key) {
-        c.status = status;
-    }
-}
-
-fn meets(signed: u64, total: u64) -> bool {
-    signed as u128 * 10_000 >= total as u128 * THRESHOLD_BPS as u128
-}
-
 impl Inner {
-    /// The newest candidate after `latest_slot` with 60% signed that is not
-    /// finalized, abandoned or backing off: `(key, message, epoch)`.
+    /// The newest final-offchain candidate after `latest_slot` that is not
+    /// backing off: `(key, message, epoch)`.
     fn pick(
         &self,
         latest_slot: u64,
@@ -192,23 +179,21 @@ impl Inner {
             .range((latest_slot.saturating_add(1), [0; 32])..)
             .rev()
             .find(|(k, c)| {
-                matches!(
-                    c.status,
-                    CheckpointState::Pending | CheckpointState::Finalizing
-                ) && meets(c.signed_stake, c.total_stake)
+                c.status == CheckpointState::FinalOffchain
+                    && meets(c.signed_stake, c.total_stake)
                     && self.finalize_failures.get(k).is_none_or(|f| f.ready(now))
             })
             .map(|(k, c)| (*k, c.message, c.epoch))
     }
 
     /// Marks `key` finalized and every older candidate not finalized (and
-    /// any other message at its slot) abandoned.
+    /// any other message at its slot) superseded.
     fn finished(&mut self, key: &CandidateKey) {
         for (k, c) in self.candidates.range_mut(..=(key.0, [0xff; 32])) {
             if k == key {
                 c.status = CheckpointState::Finalized;
             } else if c.status != CheckpointState::Finalized {
-                c.status = CheckpointState::Expired;
+                c.status = CheckpointState::Superseded;
             }
         }
     }

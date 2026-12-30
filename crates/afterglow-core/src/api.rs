@@ -65,10 +65,17 @@ pub struct LatestResponse {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CheckpointState {
+    /// Verified signatures hold less than 60% of the epoch's stake.
     Pending,
-    Finalizing,
+    /// Verified signatures hold 60% (the program's threshold): final
+    /// offchain, not yet onchain.
+    FinalOffchain,
+    /// `Latest` points (or pointed) at this candidate's quorum.
     Finalized,
+    /// Given up on after repeated failed finalization attempts.
     Expired,
+    /// `Latest` reached the slot with another bank hash, or moved past it.
+    Superseded,
 }
 
 /// Response of `GET /v1/checkpoints/:slot`.
@@ -77,7 +84,14 @@ pub struct CheckpointStatus {
     pub slot: u64,
     /// Hex.
     pub message_hash: String,
+    /// The attested bank hash, hex.
+    pub bank_hash: String,
     pub signed_stake: u64,
+    /// Signed stake whose Falcon keys are locked: BLS recovery off and no
+    /// re-registration pending (as last fetched by the coordinator).
+    pub locked_stake: u64,
+    /// Verified signatures held.
+    pub signers: u32,
     pub total_stake: u64,
     pub state: CheckpointState,
 }
@@ -159,22 +173,43 @@ mod tests {
         let s = CheckpointStatus {
             slot: 127,
             message_hash: "aa".into(),
+            bank_hash: "bb".into(),
             signed_stake: 6,
+            locked_stake: 3,
+            signers: 2,
             total_stake: 10,
-            state: CheckpointState::Finalizing,
+            state: CheckpointState::FinalOffchain,
         };
-        assert_eq!(roundtrip(&s)["state"], "finalizing");
-        for st in [
-            CheckpointState::Pending,
-            CheckpointState::Finalized,
-            CheckpointState::Expired,
-        ] {
-            roundtrip(&st);
-        }
+        assert_eq!(
+            roundtrip(&s),
+            json!({
+                "slot": 127,
+                "message_hash": "aa",
+                "bank_hash": "bb",
+                "signed_stake": 6,
+                "locked_stake": 3,
+                "signers": 2,
+                "total_stake": 10,
+                "state": "final_offchain",
+            })
+        );
         roundtrip(&LatestResponse {
             slot: 1,
             quorum: "q".into(),
             message_hash: "00".into(),
         });
+    }
+
+    #[test]
+    fn checkpoint_state_json() {
+        for (st, name) in [
+            (CheckpointState::Pending, "pending"),
+            (CheckpointState::FinalOffchain, "final_offchain"),
+            (CheckpointState::Finalized, "finalized"),
+            (CheckpointState::Expired, "expired"),
+            (CheckpointState::Superseded, "superseded"),
+        ] {
+            assert_eq!(roundtrip(&st), json!(name));
+        }
     }
 }
