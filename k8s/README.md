@@ -10,10 +10,13 @@ secrets and resource cap. Deploying one never restarts or changes another.
 | Namespace | `afterglow-coordinator-<network>` | `afterglow-api-<network>` |
 | GitHub environment | `coordinator-<network>` | `api-<network>` |
 | Its secrets | `DEPLOY_KUBECONFIG`, `RPC_URL`, `PAYER_KEYPAIR` | `DEPLOY_KUBECONFIG`, `RPC_URL`, `DATABASE_URL`, optional `WS_URL` |
-| Devnet | `https://coordinator-devnet.afterglow.blueshift.gg` | `https://api-devnet.afterglow.blueshift.gg` |
+| Devnet | `https://devnet.afterglow.blueshift.gg` | `https://api.afterglow.blueshift.gg/devnet` |
 
 Merging to `master` deploys nothing. Public settings are in
 `k8s/networks/<network>.env`.
+
+Each network's coordinator has its own host. The APIs share one host and are
+told apart by path, but each is still its own deployment.
 
 What stays shared is the node, the ingress, the Postgres server and the
 images' source. The API follows the coordinator's stream, so its `/health` is
@@ -116,21 +119,21 @@ that release's image and manifests. A released version is never rebuilt.
 Then check from outside:
 
 ```sh
-curl https://coordinator-devnet.afterglow.blueshift.gg/health
-curl https://coordinator-devnet.afterglow.blueshift.gg/v1/boot
-curl https://api-devnet.afterglow.blueshift.gg/health
-curl https://api-devnet.afterglow.blueshift.gg/v1/summary
+curl https://devnet.afterglow.blueshift.gg/health
+curl https://devnet.afterglow.blueshift.gg/v1/boot
+curl https://api.afterglow.blueshift.gg/devnet/health
+curl https://api.afterglow.blueshift.gg/devnet/v1/summary
 ```
 
 ## Then: a sidecar on a devnet validator
 
 Install it as in the main README ("Install and run"), with
-`coordinator = "https://coordinator-devnet.afterglow.blueshift.gg"`. The vote
+`coordinator = "https://devnet.afterglow.blueshift.gg"`. The vote
 account must have a BLS key and be in the epoch's stake set.
 
 ```sh
-curl https://api-devnet.afterglow.blueshift.gg/v1/validators   # the registered key
-curl -N https://api-devnet.afterglow.blueshift.gg/v1/stream    # live
+curl https://api.afterglow.blueshift.gg/devnet/v1/validators   # the registered key
+curl -N https://api.afterglow.blueshift.gg/devnet/v1/stream    # live
 curl -s http://127.0.0.1:9464/metrics                          # on the validator: this one sidecar
 ```
 

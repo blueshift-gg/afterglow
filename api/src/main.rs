@@ -83,7 +83,7 @@ async fn main() -> Result<()> {
     };
     afterglow_api::http::serve_until(
         listener,
-        router(app, &cfg.cors_origins),
+        router(app, &cfg.cors_origins, &cfg.base_path),
         shutdown,
         SHUTDOWN_GRACE,
     )

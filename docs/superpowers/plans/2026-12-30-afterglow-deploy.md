@@ -17,8 +17,8 @@
 > below, and `k8s/README.md` is now the rollout guide:
 > - one workflow, release tag, namespace, deployer, GitHub environment and set
 >   of secrets per service and network; a push to `master` deploys nothing;
-> - hosts are `<service>-<network>.afterglow.blueshift.gg`, under one wildcard
->   DNS record and certificate;
+> - the coordinator is at `<network>.afterglow.blueshift.gg` and the API at
+>   `api.afterglow.blueshift.gg/<network>/`, under one wildcard DNS record;
 > - Task 3 Step 1: the database is created by hand, not through the
 >   infrastructure repo, whose workflow would upgrade the shared Postgres;
 > - Task 3 Step 2 (the program) is done: README, Deployments;

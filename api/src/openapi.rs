@@ -106,9 +106,13 @@ pub fn openapi() -> utoipa::openapi::OpenApi {
     doc
 }
 
-/// `GET /openapi.json` and the Swagger UI at `/docs`.
-pub fn docs_router() -> Router {
-    Router::from(SwaggerUi::new("/docs").url("/openapi.json", openapi()))
+/// `GET {base}/openapi.json` and the Swagger UI at `{base}/docs`.
+pub fn docs_router(base: &str) -> Router {
+    let mut doc = openapi();
+    if !base.is_empty() {
+        doc.servers = Some(vec![utoipa::openapi::Server::new(base)]);
+    }
+    Router::from(SwaggerUi::new(format!("{base}/docs")).url(format!("{base}/openapi.json"), doc))
 }
 
 /// Liveness and readiness

@@ -47,6 +47,8 @@ spec:
               value: "8080"
             - name: COORDINATOR_URL
               value: "${COORDINATOR_URL}"
+            - name: BASE_PATH
+              value: "${BASE_PATH}"
             - name: INDEX_FROM_SLOT
               value: "${INDEX_FROM_SLOT}"
             - name: RPC_URL
@@ -132,29 +134,9 @@ spec:
     - host: ${HOST}
       http:
         paths:
-          - path: /v1
+          # The host is shared: each network's API has its own path.
+          - path: ${BASE_PATH}
             pathType: Prefix
-            backend:
-              service:
-                name: afterglow-api
-                port:
-                  number: 80
-          - path: /docs
-            pathType: Prefix
-            backend:
-              service:
-                name: afterglow-api
-                port:
-                  number: 80
-          - path: /openapi.json
-            pathType: Exact
-            backend:
-              service:
-                name: afterglow-api
-                port:
-                  number: 80
-          - path: /health
-            pathType: Exact
             backend:
               service:
                 name: afterglow-api

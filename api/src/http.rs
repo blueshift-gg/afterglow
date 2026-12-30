@@ -16,7 +16,7 @@ use afterglow_core::api::CheckpointState;
 use axum::extract::rejection::{PathRejection, QueryRejection};
 use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderValue, Method, StatusCode};
-use axum::response::{IntoResponse, Response};
+use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
@@ -546,16 +546,28 @@ pub fn cors(origins: &str) -> CorsLayer {
 }
 
 /// The API's routes, plus `GET /openapi.json` and the Swagger UI at
-/// `/docs` (see [`crate::openapi`]).
-pub fn router(app: Arc<App>, cors_origins: &str) -> Router {
+/// `/docs` (see [`crate::openapi`]), all under `base` (`""`, or a path such
+/// as `/devnet`). Under a base, `/health` is at the root as well, for whoever
+/// asks the process itself, and `/metrics` only there: a proxy that forwards
+/// `base` does not publish it.
+pub fn router(app: Arc<App>, cors_origins: &str, base: &str) -> Router {
     // Every route must go through `ROUTES`: axum cannot list a router's
     // routes, so a route added here directly would be missing from the
     // OpenAPI document and from the test that checks it.
-    ROUTES
-        .iter()
-        .fold(Router::new(), |r, (m, p)| r.route(p, handler(m, p)))
-        .with_state(app)
-        .merge(crate::openapi::docs_router())
+    let mut r = ROUTES.iter().fold(Router::new(), |r, (m, p)| match *p {
+        "/metrics" => r.route(p, handler(m, p)),
+        _ => r.route(&format!("{base}{p}"), handler(m, p)),
+    });
+    if !base.is_empty() {
+        let docs = format!("{base}/docs/");
+        let to_docs = get(move || async move { Redirect::temporary(&docs) });
+        r = r
+            .route("/health", get(health))
+            .route(base, to_docs.clone())
+            .route(&format!("{base}/"), to_docs);
+    }
+    r.with_state(app)
+        .merge(crate::openapi::docs_router(base))
         .layer(cors(cors_origins))
 }
 
@@ -665,7 +677,7 @@ mod tests {
             health,
             Arc::new(Hub::new()),
         ));
-        let r = router(app.clone(), "*");
+        let r = router(app.clone(), "*", "");
         (app, r)
     }
 
@@ -969,7 +981,7 @@ mod tests {
     #[tokio::test]
     async fn cors_allows_configured_origins() {
         let (app, _) = fixture().await;
-        let r = router(app, "https://a.example, https://b.example");
+        let r = router(app, "https://a.example, https://b.example", "");
         let req = |origin: &str| {
             Request::get("/v1/summary")
                 .header("origin", origin)
@@ -987,6 +999,44 @@ mod tests {
             .await
             .unwrap();
         assert!(resp.headers().get("access-control-allow-origin").is_none());
+    }
+
+    #[tokio::test]
+    async fn serves_under_a_base_path() {
+        let app = Arc::new(App::new(
+            Arc::new(MemStore::new()),
+            Arc::default(),
+            Arc::new(Health::default()),
+            Arc::new(crate::stream::Hub::new()),
+        ));
+        let r = router(app, "*", "/devnet");
+        assert_eq!(
+            get_text(&r, "/devnet/v1/checkpoints").await.0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            get_text(&r, "/v1/checkpoints").await.0,
+            StatusCode::NOT_FOUND
+        );
+        // Red here (nothing indexed), at both.
+        for p in ["/health", "/devnet/health"] {
+            assert_eq!(get_text(&r, p).await.0, StatusCode::SERVICE_UNAVAILABLE);
+        }
+        assert_eq!(get_text(&r, "/metrics").await.0, StatusCode::OK);
+        assert_eq!(
+            get_text(&r, "/devnet/metrics").await.0,
+            StatusCode::NOT_FOUND
+        );
+        let (_, doc) = get_text(&r, "/devnet/openapi.json").await;
+        let doc: Value = serde_json::from_str(&doc).unwrap();
+        assert_eq!(doc["servers"][0]["url"], "/devnet");
+        assert_eq!(get_text(&r, "/devnet/docs/").await.0, StatusCode::OK);
+        let (_, init) = get_text(&r, "/devnet/docs/swagger-initializer.js").await;
+        assert!(init.contains("/devnet/openapi.json"), "{init}");
+        for p in ["/devnet", "/devnet/"] {
+            let (s, _) = get_text(&r, p).await;
+            assert_eq!(s, StatusCode::TEMPORARY_REDIRECT);
+        }
     }
 
     #[tokio::test]

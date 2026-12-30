@@ -37,12 +37,13 @@ case $service in
   coordinator) export HOST=$COORDINATOR_HOST ;;
   api) export HOST=$API_HOST ;;
 esac
+export BASE_PATH="/$network"
 export COORDINATOR_URL="http://afterglow-coordinator.afterglow-coordinator-$network.svc.cluster.local"
 
 render() {
   # Only these: anything else that looks like $X stays as written.
   # shellcheck disable=SC2016
-  envsubst '${IMAGE} ${HOST} ${SECRETS_SHA} ${COORDINATOR_URL} ${INDEX_FROM_SLOT}' <"$dir/base/$service.yaml"
+  envsubst '${IMAGE} ${HOST} ${SECRETS_SHA} ${COORDINATOR_URL} ${BASE_PATH} ${INDEX_FROM_SLOT}' <"$dir/base/$service.yaml"
 }
 
 if [ -n "$render_only" ]; then

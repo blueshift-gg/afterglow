@@ -9,6 +9,7 @@
 //! | `INDEX_FROM_SLOT` | First slot indexed: the network's v2 program upgrade. Required. |
 //! | `PORT` | Default 8080. |
 //! | `CORS_ORIGINS` | `*` (default) or a comma-separated list of origins. |
+//! | `BASE_PATH` | Path everything is served under, e.g. `/devnet`. Default: none. |
 
 use anyhow::{bail, Context, Result};
 
@@ -29,6 +30,8 @@ pub struct Config {
     pub index_from_slot: u64,
     pub port: u16,
     pub cors_origins: String,
+    /// Empty, or `/segment` with no trailing slash.
+    pub base_path: String,
 }
 
 impl Config {
@@ -64,6 +67,16 @@ impl Config {
                 .context("PORT must be a port number")?
                 .unwrap_or(8080),
             cors_origins: get("CORS_ORIGINS").unwrap_or_else(|| "*".into()),
+            base_path: match get("BASE_PATH") {
+                None => String::new(),
+                Some(p) => {
+                    let ok = |c: char| c.is_ascii_alphanumeric() || c == '-';
+                    match p.strip_prefix('/') {
+                        Some(s) if !s.is_empty() && s.chars().all(ok) => p,
+                        _ => bail!("BASE_PATH must be one path segment, like /devnet"),
+                    }
+                }
+            },
         })
     }
 }
@@ -97,6 +110,12 @@ mod tests {
             (123, 8080, "*")
         );
         assert_eq!(c.database, Database::Postgres("postgres://db".into()));
+        assert_eq!(c.base_path, "");
+        let with = |p| cfg(&[&base[..], &[("BASE_PATH", p)]].concat());
+        assert_eq!(with("/devnet").unwrap().base_path, "/devnet");
+        for bad in ["devnet", "/", "/devnet/", "/a/b", "/{x}"] {
+            assert!(with(bad).is_err(), "{bad}");
+        }
         // A forgotten DATABASE_URL must not quietly run in memory.
         for missing in [
             "RPC_URL",

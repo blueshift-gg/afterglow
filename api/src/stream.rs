@@ -356,7 +356,7 @@ mod tests {
         ));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let r = router(app.clone(), "*");
+        let r = router(app.clone(), "*", "");
         tokio::spawn(async move { axum::serve(listener, r).await.unwrap() });
         (app, addr)
     }
