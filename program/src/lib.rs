@@ -10,14 +10,18 @@
 //!   the epoch-stakes program's `current` / `previous` account) signed an
 //!   Afterglow checkpoint message with registered Falcon keys; `Latest` (`init_latest`) records the newest
 //!   finalized quorum.
+//! - `verify` announces a quorum becoming final (`FinalizedEvent`) and
+//!   signers added after that (`SignedEvent`) as self-CPI `EMIT` inner
+//!   instructions signed by the `["event_authority"]` PDA.
 
 pub mod bls;
+pub mod event;
 pub mod quorum;
 pub mod registry;
 
 use afterglow::{
-    CANCEL_REREGISTER, CLOSE, FINISH_REREGISTER, INIT_LATEST, OPEN, REGISTER, REQUEST_REREGISTER,
-    ROTATE, SET_BLS_RECOVERY, VERIFY,
+    CANCEL_REREGISTER, CLOSE, EMIT, FINISH_REREGISTER, INIT_LATEST, OPEN, REGISTER,
+    REQUEST_REREGISTER, ROTATE, SET_BLS_RECOVERY, VERIFY,
 };
 use pinocchio::{entrypoint, error::ProgramError, AccountView, Address, ProgramResult};
 
@@ -89,6 +93,7 @@ pub fn process(program_id: &Address, accounts: &mut [AccountView], data: &[u8]) 
         Some((&VERIFY, rest)) => quorum::verify(program_id, accounts, rest),
         Some((&CLOSE, rest)) => quorum::close(program_id, accounts, rest),
         Some((&INIT_LATEST, rest)) => quorum::init_latest(program_id, accounts, rest),
+        Some((&EMIT, rest)) => event::process_emit(accounts, rest),
         _ => Err(Error::BadInstruction.into()),
     }
 }

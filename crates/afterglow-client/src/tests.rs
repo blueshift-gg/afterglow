@@ -52,6 +52,15 @@ fn stakes_addresses_are_pdas() {
     }
 }
 
+/// The precomputed event authority is the `["event_authority"]` PDA.
+#[test]
+fn event_authority_is_pda() {
+    let (pda, bump) =
+        Pubkey::find_program_address(&[afterglow::EVENT_AUTHORITY_SEED], &ix::PROGRAM_ID);
+    assert_eq!((pda.to_bytes(), bump), afterglow::event_authority());
+    assert_eq!(ix::event_authority_address(), pda);
+}
+
 #[test]
 fn register_payload_verifies() {
     let voter = Keypair::new();
@@ -347,11 +356,16 @@ fn instruction_layouts_match_program() {
     let i = ix::verify(&q, &table, &items);
     assert_eq!((i.data.len(), i.data[0]), (1 + 2 * 668, afterglow::VERIFY));
     assert_eq!(&i.data[1..3], &3u16.to_le_bytes());
-    assert_eq!(i.accounts.len(), 3 + 2);
+    assert_eq!(i.accounts.len(), 5 + 2);
     assert_eq!(i.accounts[2].pubkey, ix::latest_address());
     assert!(i.accounts[0].is_writable && i.accounts[2].is_writable && !i.accounts[1].is_writable);
-    assert_eq!(i.accounts[3].pubkey, ix::falcon_key_address(&vote));
-    assert!(!i.accounts[3].is_writable);
+    assert_eq!(i.accounts[3].pubkey, ix::event_authority_address());
+    assert_eq!(i.accounts[4].pubkey, ix::PROGRAM_ID);
+    assert!(i.accounts[3..5]
+        .iter()
+        .all(|a| !a.is_writable && !a.is_signer));
+    assert_eq!(i.accounts[5].pubkey, ix::falcon_key_address(&vote));
+    assert!(!i.accounts[5].is_writable);
 
     let i = ix::close(&q, &payer);
     assert_eq!((i.data.len(), i.data[0]), (1, afterglow::CLOSE));

@@ -22,7 +22,7 @@ use afterglow::{
 };
 use solana_falcon512::{Falcon512PreparedPubkey, Falcon512Signature};
 
-use crate::{bls, registry::create_pda, Error};
+use crate::{bls, event, registry::create_pda, Error};
 
 /// One verify item: `rank u16 LE ‖ signature[666]`.
 const ITEM_LEN: usize = 2 + FALCON_SIG_LEN;
@@ -254,7 +254,8 @@ fn verify_falcon(msg: &[u8], prepared: &[u8; PREPARED_LEN], sig: &[u8]) -> Resul
 /// Accounts: quorum (writable), epoch-stakes `current` or `previous` holding
 /// the quorum's epoch and total stake (not necessarily the account used at
 /// open: after a rotation the set lives in `previous`), latest (writable),
-/// then one FalconKey per item. Data: `1..=5 × (rank u16 LE ‖ signature[666])`.
+/// event authority, this program (for the self-CPI), then one FalconKey per
+/// item. Data: `1..=5 × (rank u16 LE ‖ signature[666])`.
 ///
 /// Ranks already signed are skipped; for the others, a bad signature or a key
 /// registered after the quorum's slot fails the transaction.
@@ -263,10 +264,16 @@ fn verify_falcon(msg: &[u8], prepared: &[u8; PREPARED_LEN], sig: &[u8]) -> Resul
 /// `Superseded` before any signature is checked, so the batch that makes a
 /// quorum final always moves Latest to it: one canonical finalization per
 /// slot, and Latest only moves forward.
+///
+/// The batch that makes the quorum final emits a `FinalizedEvent` (the
+/// quorum after the batch); a batch that adds signers to a quorum that was
+/// already final emits a `SignedEvent` with the ranks it added. Other
+/// batches emit nothing.
 pub fn verify(program_id: &Address, accounts: &mut [AccountView], data: &[u8]) -> ProgramResult {
-    let [quorum, table, latest, keys @ ..] = accounts else {
+    let [quorum, table, latest, event_authority, program, keys @ ..] = accounts else {
         return Err(ProgramError::NotEnoughAccountKeys);
     };
+    event::check_accounts(program_id, event_authority, program)?;
     if data.is_empty() || data.len() % ITEM_LEN != 0 {
         return Err(Error::BadInstruction.into());
     }
@@ -297,6 +304,8 @@ pub fn verify(program_id: &Address, accounts: &mut [AccountView], data: &[u8]) -
 
     let mut signed = le_u64(&qd, Q_SIGNED);
     let mut signers = le_u32(&qd, Q_SIGNERS);
+    let mut added = [0u16; MAX_VERIFY];
+    let mut n_added = 0;
     for (item, key) in data.chunks_exact(ITEM_LEN).zip(keys) {
         let rank = u16::from_le_bytes([item[0], item[1]]) as usize;
         // A quorum passed as a key fails here: it is mutably borrowed, or
@@ -322,13 +331,16 @@ pub fn verify(program_id: &Address, accounts: &mut [AccountView], data: &[u8]) -
         qd[byte] |= bit;
         signed = signed.saturating_add(stake);
         signers += 1;
+        added[n_added] = rank as u16;
+        n_added += 1;
     }
     qd[Q_SIGNED..Q_SIGNED + 8].copy_from_slice(&signed.to_le_bytes());
     qd[Q_SIGNERS..Q_SIGNERS + 4].copy_from_slice(&signers.to_le_bytes());
 
     let total = le_u64(&qd, Q_TOTAL);
     let meets = signed as u128 * 10_000 >= total as u128 * THRESHOLD_BPS as u128;
-    if qd[Q_STATUS] == 0 && meets {
+    let was_final = qd[Q_STATUS] != 0;
+    if !was_final && meets {
         // `slot > latest_slot`: a non-final quorum at or below it failed above.
         qd[Q_STATUS] = 1;
         let mut ld = latest.try_borrow_mut()?;
@@ -337,7 +349,16 @@ pub fn verify(program_id: &Address, accounts: &mut [AccountView], data: &[u8]) -
         ld[L_MESSAGE_HASH..L_MESSAGE_HASH + 32].copy_from_slice(&bls::sha256(&[&msg]));
         ld[L_MESSAGE..L_MESSAGE + MESSAGE_LEN].copy_from_slice(&msg);
     }
-    Ok(())
+    let ev = if !was_final && meets {
+        event::finalized(&quorum_key, &qd)
+    } else if was_final && n_added > 0 {
+        event::signed(&quorum_key, signed, signers, &added[..n_added])
+    } else {
+        return Ok(());
+    };
+    drop(qd);
+    drop(td);
+    event::emit(program_id, event_authority, &ev)
 }
 
 /// Accounts: quorum (writable), opener (writable), latest. Closes a quorum

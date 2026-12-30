@@ -273,3 +273,104 @@ mod stakes_reader {
         );
     }
 }
+
+fn event_disc(name: &str) -> [u8; 8] {
+    let h = Sha256::digest(std::format!("afterglow:{name}").as_bytes());
+    h[..8].try_into().unwrap()
+}
+
+#[test]
+fn event_discriminators() {
+    assert_eq!(FINALIZED_EVENT_DISC, event_disc("finalized"));
+    assert_eq!(SIGNED_EVENT_DISC, event_disc("signed"));
+    assert_eq!(EMIT, 10);
+    assert_eq!(EVENT_AUTHORITY_SEED, b"event_authority");
+    assert_eq!(event_authority(), (EVENT_AUTHORITY, EVENT_AUTHORITY_BUMP));
+}
+
+#[test]
+fn finalized_event_roundtrip() {
+    let quorum = [7u8; 32];
+    let mut message = [0u8; MESSAGE_LEN];
+    for (i, b) in message.iter_mut().enumerate() {
+        *b = i as u8;
+    }
+    // 11 ranks: 2 bitmap bytes; ranks 0, 3, 8 and 10 signed.
+    let bitmap = [0b0000_1001u8, 0b0000_0101];
+    let mut d = vec::Vec::new();
+    d.extend_from_slice(&FINALIZED_EVENT_DISC);
+    d.extend_from_slice(&quorum);
+    d.extend_from_slice(&64u64.to_le_bytes());
+    d.extend_from_slice(&3u64.to_le_bytes());
+    d.extend_from_slice(&600u64.to_le_bytes());
+    d.extend_from_slice(&1000u64.to_le_bytes());
+    d.extend_from_slice(&message);
+    d.extend_from_slice(&11u32.to_le_bytes());
+    d.extend_from_slice(&bitmap);
+    assert_eq!(d.len(), finalized_event_len(11));
+
+    let e = FinalizedEvent::parse(&d).unwrap();
+    assert_eq!(e.quorum(), &quorum);
+    assert_eq!(e.slot(), 64);
+    assert_eq!(e.epoch(), 3);
+    assert_eq!(e.signed_stake(), 600);
+    assert_eq!(e.total_stake(), 1000);
+    assert_eq!(e.message(), &message);
+    assert_eq!(e.bitmap_len(), 11);
+    assert_eq!(e.bitmap(), &bitmap);
+    let signed: vec::Vec<usize> = (0..16).filter(|&r| e.has_signed(r)).collect();
+    assert_eq!(signed, [0, 3, 8, 10]);
+
+    // Wrong disc, truncated, trailing bytes.
+    let mut bad = d.clone();
+    bad[0] ^= 1;
+    assert_eq!(
+        FinalizedEvent::parse(&bad).err(),
+        Some(Error::BadDiscriminator)
+    );
+    assert_eq!(
+        FinalizedEvent::parse(&d[..d.len() - 1]).err(),
+        Some(Error::BadLength)
+    );
+    let mut long = d.clone();
+    long.push(0);
+    assert_eq!(FinalizedEvent::parse(&long).err(), Some(Error::BadLength));
+    assert_eq!(
+        FinalizedEvent::parse(&d[..20]).err(),
+        Some(Error::BadLength)
+    );
+}
+
+#[test]
+fn signed_event_roundtrip() {
+    let quorum = [9u8; 32];
+    let ranks = [3u16, 700, 65535];
+    let mut d = vec::Vec::new();
+    d.extend_from_slice(&SIGNED_EVENT_DISC);
+    d.extend_from_slice(&quorum);
+    d.extend_from_slice(&777u64.to_le_bytes());
+    d.extend_from_slice(&42u32.to_le_bytes());
+    d.extend_from_slice(&(ranks.len() as u16).to_le_bytes());
+    for r in ranks {
+        d.extend_from_slice(&r.to_le_bytes());
+    }
+    assert_eq!(d.len(), signed_event_len(3));
+
+    let e = SignedEvent::parse(&d).unwrap();
+    assert_eq!(e.quorum(), &quorum);
+    assert_eq!(e.signed_stake(), 777);
+    assert_eq!(e.signers(), 42);
+    assert_eq!(e.ranks().collect::<vec::Vec<_>>(), ranks);
+
+    let mut bad = d.clone();
+    bad[7] ^= 1;
+    assert_eq!(
+        SignedEvent::parse(&bad).err(),
+        Some(Error::BadDiscriminator)
+    );
+    assert_eq!(
+        SignedEvent::parse(&d[..d.len() - 1]).err(),
+        Some(Error::BadLength)
+    );
+    assert_eq!(SignedEvent::parse(&d[..10]).err(), Some(Error::BadLength));
+}

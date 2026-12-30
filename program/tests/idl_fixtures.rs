@@ -1,6 +1,7 @@
 //! Runs register -> init_latest -> open -> verify in Mollusk and writes the
 //! resulting accounts to `target/idl-fixtures/{falcon_key,quorum,latest}.bin`
-//! for `idl/check.mjs --fixtures`.
+//! and the finalizing verify's event (the `EMIT` inner instruction's data) to
+//! `finalized_event.bin`, for `idl/check.mjs --fixtures`.
 #![allow(deprecated)] // solana_account::Account::new in fixtures
 
 mod common;
@@ -8,7 +9,7 @@ mod common;
 use std::collections::HashMap;
 
 use common::*;
-use mollusk_svm::program::keyed_account_for_system_program;
+use mollusk_svm::program::{create_program_account_loader_v3, keyed_account_for_system_program};
 use solana_account::Account;
 use solana_instruction::{AccountMeta, Instruction};
 use solana_keypair::Keypair;
@@ -41,6 +42,8 @@ fn write_idl_fixtures() {
             .map(|a| {
                 if a.pubkey == sys_key {
                     (sys_key, sys_acc.clone())
+                } else if a.pubkey == PROGRAM {
+                    (PROGRAM, create_program_account_loader_v3(&PROGRAM))
                 } else {
                     (
                         a.pubkey,
@@ -54,6 +57,10 @@ fn write_idl_fixtures() {
         for (k, a) in &r.resulting_accounts {
             accounts.insert(*k, a.clone());
         }
+        r.inner_instructions
+            .iter()
+            .map(|i| i.instruction.data.clone())
+            .collect::<Vec<_>>()
     };
 
     let (pk, sk) = falcon_keypair();
@@ -108,7 +115,7 @@ fn write_idl_fixtures() {
     let mut data = vec![afterglow::VERIFY];
     data.extend_from_slice(&0u16.to_le_bytes());
     data.extend_from_slice(&falcon_sign(&sk, &msg));
-    run(
+    let events = run(
         &mut accounts,
         &Instruction::new_with_bytes(
             PROGRAM,
@@ -117,10 +124,13 @@ fn write_idl_fixtures() {
                 AccountMeta::new(quorum, false),
                 AccountMeta::new_readonly(table, false),
                 AccountMeta::new(latest, false),
+                AccountMeta::new_readonly(Pubkey::new_from_array(afterglow::EVENT_AUTHORITY), false),
+                AccountMeta::new_readonly(PROGRAM, false),
                 AccountMeta::new_readonly(falcon, false),
             ],
         ),
     );
+    assert_eq!(events.len(), 1);
 
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/idl-fixtures");
     std::fs::create_dir_all(&dir).unwrap();
@@ -133,6 +143,7 @@ fn write_idl_fixtures() {
         assert_eq!(acc.owner, PROGRAM);
         std::fs::write(dir.join(format!("{name}.bin")), &acc.data).unwrap();
     }
+    std::fs::write(dir.join("finalized_event.bin"), &events[0]).unwrap();
     // Context the checker cross-checks against.
     let meta = format!(
         "{{\"vote\":\"{vote}\",\"table\":\"{table}\",\"quorum\":\"{quorum}\",\"messageHash\":\"{}\"}}\n",

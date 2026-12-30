@@ -22,7 +22,8 @@ solana-falcon512 = "0.2.1"
 solana-address = { version = "2", features = ["curve25519"] }
 
 [dev-dependencies]
-mollusk-svm = "0.18.1"
+# inner-instructions: the self-CPI events show up as inner instructions.
+mollusk-svm = { version = "0.18.1", features = ["inner-instructions"] }
 solana-bls = { workspace = true }
 pqcrypto-falcon = "0.4"
 pqcrypto-traits = "0.3"

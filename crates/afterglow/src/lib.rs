@@ -18,6 +18,22 @@ pub const ID: [u8; 32] = [
 pub const FALCON_SEED: &[u8] = b"falcon";
 pub const QUORUM_SEED: &[u8] = b"quorum";
 pub const LATEST_SEED: &[u8] = b"latest";
+pub const EVENT_AUTHORITY_SEED: &[u8] = b"event_authority";
+
+/// The `["event_authority"]` PDA, `BRg5Y71osEczaTY7m9vfQi3KUH8ESZtGduhGYRTnYHpM`:
+/// the only signer `EMIT` accepts, so an event inner instruction can only come
+/// from the program itself.
+pub const EVENT_AUTHORITY: [u8; 32] = [
+    154, 230, 254, 155, 56, 225, 187, 191, 131, 196, 108, 93, 70, 208, 183, 169, 204, 36, 55, 61,
+    58, 180, 169, 16, 48, 108, 222, 83, 65, 11, 0, 98,
+];
+pub const EVENT_AUTHORITY_BUMP: u8 = 254;
+
+/// The event authority PDA and its bump (precomputed: this crate has no
+/// curve math; the client tests check it against `find_program_address`).
+pub const fn event_authority() -> ([u8; 32], u8) {
+    (EVENT_AUTHORITY, EVENT_AUTHORITY_BUMP)
+}
 
 /// `sha256("account:FalconKey")[..8]`
 pub const FALCON_KEY_DISC: [u8; 8] = [0x37, 0x05, 0xb0, 0x38, 0xd5, 0xde, 0xb8, 0x2a];
@@ -78,6 +94,42 @@ pub const OPEN: u8 = 6;
 pub const VERIFY: u8 = 7;
 pub const CLOSE: u8 = 8;
 pub const INIT_LATEST: u8 = 9;
+/// Self-CPI only: `EMIT ‖ event`, signed by the event authority.
+pub const EMIT: u8 = 10;
+
+/// `sha256("afterglow:finalized")[..8]`
+pub const FINALIZED_EVENT_DISC: [u8; 8] = [0x98, 0x9d, 0x2a, 0xa6, 0x26, 0x42, 0x80, 0x75];
+/// `sha256("afterglow:signed")[..8]`
+pub const SIGNED_EVENT_DISC: [u8; 8] = [0x6c, 0x4a, 0xf3, 0x3f, 0x76, 0x63, 0xd0, 0xf4];
+
+// FinalizedEvent layout (after `EMIT`): `disc ‖ quorum[32] ‖ slot ‖ epoch ‖
+// signed ‖ total ‖ message ‖ bitmap_len u32 (ranks) ‖ bitmap`, little endian.
+pub const FE_QUORUM: usize = 8;
+pub const FE_SLOT: usize = 40;
+pub const FE_EPOCH: usize = 48;
+pub const FE_SIGNED: usize = 56;
+pub const FE_TOTAL: usize = 64;
+pub const FE_MESSAGE: usize = 72;
+pub const FE_BITMAP_LEN: usize = FE_MESSAGE + MESSAGE_LEN;
+pub const FE_BITMAP: usize = FE_BITMAP_LEN + 4;
+
+/// Length of a `FinalizedEvent` over `bitmap_len` ranks.
+pub const fn finalized_event_len(bitmap_len: usize) -> usize {
+    FE_BITMAP + bitmap_len.div_ceil(8)
+}
+
+// SignedEvent layout: `disc ‖ quorum[32] ‖ signed u64 ‖ signers u32 ‖
+// count u16 ‖ ranks[count] u16`, little endian.
+pub const SE_QUORUM: usize = 8;
+pub const SE_SIGNED: usize = 40;
+pub const SE_SIGNERS: usize = 48;
+pub const SE_COUNT: usize = 52;
+pub const SE_RANKS: usize = 54;
+
+/// Length of a `SignedEvent` with `count` ranks.
+pub const fn signed_event_len(count: usize) -> usize {
+    SE_RANKS + 2 * count
+}
 
 /// Every attestation message starts with this: the domain tag and version 2.
 pub const MESSAGE_HEADER: [u8; 22] = *b"afterglow-attestation\x02";
@@ -378,6 +430,111 @@ impl<'a> Latest<'a> {
 
     pub fn bank_hash(&self) -> &'a [u8; 32] {
         arr32(self.0, L_MESSAGE + MESSAGE_BANK_HASH)
+    }
+}
+
+/// The event `verify` emits when its batch makes a quorum final: the
+/// quorum's state after the batch, message and bitmap included, so a
+/// subscriber needs no account reads.
+#[derive(Clone, Copy)]
+pub struct FinalizedEvent<'a>(&'a [u8]);
+
+impl<'a> FinalizedEvent<'a> {
+    /// `data` is the inner instruction's data after the `EMIT` tag.
+    pub fn parse(data: &'a [u8]) -> Result<Self, Error> {
+        if data.len() < FE_BITMAP {
+            return Err(Error::BadLength);
+        }
+        if data[..8] != FINALIZED_EVENT_DISC {
+            return Err(Error::BadDiscriminator);
+        }
+        if data.len() != finalized_event_len(u32_at(data, FE_BITMAP_LEN) as usize) {
+            return Err(Error::BadLength);
+        }
+        Ok(FinalizedEvent(data))
+    }
+
+    pub fn quorum(&self) -> &'a [u8; 32] {
+        arr32(self.0, FE_QUORUM)
+    }
+
+    pub fn slot(&self) -> u64 {
+        u64_at(self.0, FE_SLOT)
+    }
+
+    pub fn epoch(&self) -> u64 {
+        u64_at(self.0, FE_EPOCH)
+    }
+
+    pub fn signed_stake(&self) -> u64 {
+        u64_at(self.0, FE_SIGNED)
+    }
+
+    pub fn total_stake(&self) -> u64 {
+        u64_at(self.0, FE_TOTAL)
+    }
+
+    /// The checkpoint message: genesis hash, slot and bank hash.
+    pub fn message(&self) -> &'a [u8; MESSAGE_LEN] {
+        self.0[FE_MESSAGE..FE_MESSAGE + MESSAGE_LEN]
+            .try_into()
+            .unwrap()
+    }
+
+    /// Number of ranks the bitmap covers.
+    pub fn bitmap_len(&self) -> usize {
+        u32_at(self.0, FE_BITMAP_LEN) as usize
+    }
+
+    pub fn bitmap(&self) -> &'a [u8] {
+        &self.0[FE_BITMAP..]
+    }
+
+    /// Whether the vote at `rank` had signed; false when out of range.
+    pub fn has_signed(&self, rank: usize) -> bool {
+        rank < self.bitmap_len() && self.0[FE_BITMAP + rank / 8] >> (rank % 8) & 1 == 1
+    }
+}
+
+/// The event `verify` emits when its batch adds signers to an already-final
+/// quorum: the ranks this batch added and the quorum's totals after it.
+#[derive(Clone, Copy)]
+pub struct SignedEvent<'a>(&'a [u8]);
+
+impl<'a> SignedEvent<'a> {
+    /// `data` is the inner instruction's data after the `EMIT` tag.
+    pub fn parse(data: &'a [u8]) -> Result<Self, Error> {
+        if data.len() < SE_RANKS {
+            return Err(Error::BadLength);
+        }
+        if data[..8] != SIGNED_EVENT_DISC {
+            return Err(Error::BadDiscriminator);
+        }
+        let count = u16::from_le_bytes([data[SE_COUNT], data[SE_COUNT + 1]]) as usize;
+        if data.len() != signed_event_len(count) {
+            return Err(Error::BadLength);
+        }
+        Ok(SignedEvent(data))
+    }
+
+    pub fn quorum(&self) -> &'a [u8; 32] {
+        arr32(self.0, SE_QUORUM)
+    }
+
+    pub fn signed_stake(&self) -> u64 {
+        u64_at(self.0, SE_SIGNED)
+    }
+
+    pub fn signers(&self) -> u32 {
+        u32_at(self.0, SE_SIGNERS)
+    }
+
+    /// The ranks this batch added, in batch order.
+    pub fn ranks(&self) -> impl Iterator<Item = u16> + 'a {
+        let d = self.0;
+        (SE_RANKS..d.len())
+            .step_by(2)
+            .map(move |i| u16::from_le_bytes([d[i], d[i + 1]]))
     }
 }
 

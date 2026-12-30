@@ -1035,11 +1035,12 @@
         "kind": "instructionNode",
         "name": "verify",
         "docs": [
-          "Verify up to 5 Falcon signatures over the quorum message. Accounts after `latest` are the signers' FalconKey",
+          "Verify up to 5 Falcon signatures over the quorum message. Accounts after `program` are the signers' FalconKey",
           "accounts in item order (remaining accounts). A new rank needs a key registered by the message slot.",
           "A quorum that is not final and whose slot is not newer than latest.slot fails Superseded before any signature",
           "is checked. The batch that reaches 60% finalizes the quorum and moves Latest to it in the same instruction:",
-          "one canonical finalization per slot, and Latest only moves forward. A final quorum still adds signers."
+          "one canonical finalization per slot, and Latest only moves forward. A final quorum still adds signers.",
+          "The finalizing batch emits a finalizedEvent; a batch adding signers to a final quorum emits a signedEvent."
         ],
         "optionalAccountStrategy": "programId",
         "accounts": [
@@ -1072,6 +1073,35 @@
                 "kind": "pdaLinkNode",
                 "name": "latest"
               }
+            }
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "eventAuthority",
+            "isWritable": false,
+            "isSigner": false,
+            "isOptional": false,
+            "defaultValue": {
+              "kind": "pdaValueNode",
+              "pda": {
+                "kind": "pdaLinkNode",
+                "name": "eventAuthority"
+              }
+            }
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "program",
+            "isWritable": false,
+            "isSigner": false,
+            "isOptional": false,
+            "docs": [
+              "This program, for the event self-CPI."
+            ],
+            "defaultValue": {
+              "kind": "publicKeyValueNode",
+              "publicKey": "9N2YhE1G6m2ZVUj7VTeG1NTEsnQZdgq1zp2pa72xggRc",
+              "identifier": "afterglow"
             }
           }
         ],
@@ -1267,6 +1297,259 @@
             "offset": 0
           }
         ]
+      },
+      {
+        "kind": "instructionNode",
+        "name": "emit",
+        "docs": [
+          "Self-CPI only: carries an event (finalizedEvent or signedEvent, told apart by their first 8 bytes) in its",
+          "instruction data. Fails wrongPda unless eventAuthority signed, which only this program can arrange."
+        ],
+        "optionalAccountStrategy": "programId",
+        "accounts": [
+          {
+            "kind": "instructionAccountNode",
+            "name": "eventAuthority",
+            "isWritable": false,
+            "isSigner": true,
+            "isOptional": false,
+            "defaultValue": {
+              "kind": "pdaValueNode",
+              "pda": {
+                "kind": "pdaLinkNode",
+                "name": "eventAuthority"
+              }
+            }
+          }
+        ],
+        "arguments": [
+          {
+            "kind": "instructionArgumentNode",
+            "name": "discriminator",
+            "defaultValueStrategy": "omitted",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u8",
+              "endian": "le"
+            },
+            "defaultValue": {
+              "kind": "numberValueNode",
+              "number": 10
+            }
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "event",
+            "docs": [
+              "A finalizedEvent or signedEvent."
+            ],
+            "type": {
+              "kind": "bytesTypeNode"
+            }
+          }
+        ],
+        "discriminators": [
+          {
+            "kind": "fieldDiscriminatorNode",
+            "name": "discriminator",
+            "offset": 0
+          }
+        ]
+      }
+    ],
+    "definedTypes": [
+      {
+        "kind": "definedTypeNode",
+        "name": "finalizedEvent",
+        "docs": [
+          "Emitted by the verify batch that makes a quorum final: the quorum after that batch.",
+          "Inner instruction data: emit tag (10) || this."
+        ],
+        "type": {
+          "kind": "structTypeNode",
+          "fields": [
+            {
+              "kind": "structFieldTypeNode",
+              "name": "discriminator",
+              "defaultValueStrategy": "omitted",
+              "type": {
+                "kind": "fixedSizeTypeNode",
+                "size": 8,
+                "type": {
+                  "kind": "bytesTypeNode"
+                }
+              },
+              "defaultValue": {
+                "kind": "bytesValueNode",
+                "data": "989d2aa626428075",
+                "encoding": "base16"
+              }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "quorum",
+              "type": {
+                "kind": "publicKeyTypeNode"
+              }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "slot",
+              "type": {
+                "kind": "numberTypeNode",
+                "format": "u64",
+                "endian": "le"
+              }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "epoch",
+              "type": {
+                "kind": "numberTypeNode",
+                "format": "u64",
+                "endian": "le"
+              }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "signedStake",
+              "type": {
+                "kind": "numberTypeNode",
+                "format": "u64",
+                "endian": "le"
+              }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "totalStake",
+              "type": {
+                "kind": "numberTypeNode",
+                "format": "u64",
+                "endian": "le"
+              }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "message",
+              "docs": [
+                "genesisHash, slot and bankHash: see latest.message."
+              ],
+              "type": {
+                "kind": "fixedSizeTypeNode",
+                "size": 94,
+                "type": {
+                  "kind": "bytesTypeNode"
+                }
+              }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "bitmapLen",
+              "docs": [
+                "Number of ranks the bitmap covers (not bytes)."
+              ],
+              "type": {
+                "kind": "numberTypeNode",
+                "format": "u32",
+                "endian": "le"
+              }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "bitmap",
+              "docs": [
+                "ceil(bitmapLen / 8) bytes, as in the quorum account."
+              ],
+              "type": {
+                "kind": "bytesTypeNode"
+              }
+            }
+          ]
+        }
+      },
+      {
+        "kind": "definedTypeNode",
+        "name": "signedEvent",
+        "docs": [
+          "Emitted by a verify batch that adds signers to an already-final quorum.",
+          "Inner instruction data: emit tag (10) || this."
+        ],
+        "type": {
+          "kind": "structTypeNode",
+          "fields": [
+            {
+              "kind": "structFieldTypeNode",
+              "name": "discriminator",
+              "defaultValueStrategy": "omitted",
+              "type": {
+                "kind": "fixedSizeTypeNode",
+                "size": 8,
+                "type": {
+                  "kind": "bytesTypeNode"
+                }
+              },
+              "defaultValue": {
+                "kind": "bytesValueNode",
+                "data": "6c4af33f7663d0f4",
+                "encoding": "base16"
+              }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "quorum",
+              "type": {
+                "kind": "publicKeyTypeNode"
+              }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "signedStake",
+              "docs": [
+                "The quorum total after this batch."
+              ],
+              "type": {
+                "kind": "numberTypeNode",
+                "format": "u64",
+                "endian": "le"
+              }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "signers",
+              "docs": [
+                "The quorum total after this batch."
+              ],
+              "type": {
+                "kind": "numberTypeNode",
+                "format": "u32",
+                "endian": "le"
+              }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "ranks",
+              "docs": [
+                "The ranks this batch added."
+              ],
+              "type": {
+                "kind": "arrayTypeNode",
+                "item": {
+                  "kind": "numberTypeNode",
+                  "format": "u16",
+                  "endian": "le"
+                },
+                "count": {
+                  "kind": "prefixedCountNode",
+                  "prefix": {
+                    "kind": "numberTypeNode",
+                    "format": "u16",
+                    "endian": "le"
+                  }
+                }
+              }
+            }
+          ]
+        }
       }
     ],
     "pdas": [
@@ -1359,6 +1642,26 @@
             "value": {
               "kind": "stringValueNode",
               "string": "latest"
+            }
+          }
+        ]
+      },
+      {
+        "kind": "pdaNode",
+        "name": "eventAuthority",
+        "docs": [
+          "Signs the self-CPI EMIT instructions that carry events."
+        ],
+        "seeds": [
+          {
+            "kind": "constantPdaSeedNode",
+            "type": {
+              "kind": "stringTypeNode",
+              "encoding": "utf8"
+            },
+            "value": {
+              "kind": "stringValueNode",
+              "string": "event_authority"
             }
           }
         ]

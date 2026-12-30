@@ -4,11 +4,11 @@ mod common;
 
 use std::collections::HashMap;
 
+use afterglow::{FinalizedEvent, Latest, Quorum, SignedEvent, MESSAGE_LEN};
 use common::*;
-use mollusk_svm::program::keyed_account_for_system_program;
+use mollusk_svm::program::{create_program_account_loader_v3, keyed_account_for_system_program};
 use mollusk_svm::result::InstructionResult;
 use mollusk_svm::Mollusk;
-use afterglow::{Latest, Quorum, MESSAGE_LEN};
 use solana_account::Account;
 use solana_falcon512::Falcon512Pubkey;
 use solana_instruction::{AccountMeta, Instruction};
@@ -136,9 +136,37 @@ fn verify_ix_raw(
         AccountMeta::new(*quorum, false),
         AccountMeta::new_readonly(*table, false),
         AccountMeta::new(*latest, false),
+        AccountMeta::new_readonly(event_authority(), false),
+        AccountMeta::new_readonly(PROGRAM, false),
     ];
     metas.extend(keys.iter().map(|k| AccountMeta::new_readonly(*k, false)));
     Instruction::new_with_bytes(PROGRAM, &data, metas)
+}
+
+fn event_authority() -> Pubkey {
+    Pubkey::new_from_array(afterglow::EVENT_AUTHORITY)
+}
+
+/// The payloads (`disc ‖ fields`) of the events `r` emitted: its inner
+/// instructions, each a self-CPI `EMIT` signed by the event authority.
+fn events(r: &InstructionResult) -> Vec<Vec<u8>> {
+    let keys = r.message.as_ref().unwrap().account_keys();
+    r.inner_instructions
+        .iter()
+        .map(|inner| {
+            let ix = &inner.instruction;
+            assert_eq!(keys.get(ix.program_id_index as usize), Some(&PROGRAM));
+            assert_eq!(inner.stack_height, Some(2));
+            let accs: Vec<Pubkey> = ix
+                .accounts
+                .iter()
+                .map(|&i| *keys.get(i as usize).unwrap())
+                .collect();
+            assert_eq!(accs, [event_authority()]);
+            assert_eq!(ix.data[0], afterglow::EMIT);
+            ix.data[1..].to_vec()
+        })
+        .collect()
 }
 
 fn close_ix(quorum: &Pubkey, opener: &Pubkey, latest: &Pubkey) -> Instruction {
@@ -222,6 +250,8 @@ impl Env {
             .map(|a| {
                 if a.pubkey == sys_key {
                     (sys_key, sys_acc.clone())
+                } else if a.pubkey == PROGRAM {
+                    (PROGRAM, create_program_account_loader_v3(&PROGRAM))
                 } else {
                     (
                         a.pubkey,
@@ -1121,4 +1151,140 @@ fn verify_rejects_non_quorum_account() {
     let items = vec![(0u16, env.sign(0, &msg))];
     let ix = verify_ix_raw(&env.latest, &env.table, &env.latest, &items, &[env.key(0)]);
     assert_err(&env.run(&ix), Error::NotOwned);
+}
+
+#[test]
+fn finalizing_batch_emits_finalized_event() {
+    let mut env = Env::new(&small_stakes(), 4);
+    let msg = message(64, 1);
+    let q = env.open(&msg);
+    let r = env.ok(&env.verify_ix(&q, &msg, &[2]));
+    assert!(events(&r).is_empty());
+    let r = env.ok(&env.verify_ix(&q, &msg, &[0, 1]));
+    let ev = events(&r);
+    assert_eq!(ev.len(), 1);
+    let e = FinalizedEvent::parse(&ev[0]).unwrap();
+    let acc = &env.accounts[&q];
+    let qq = Quorum::parse(&acc.owner.to_bytes(), &acc.data).unwrap();
+    assert!(qq.is_final());
+    assert_eq!(e.quorum(), &q.to_bytes());
+    assert_eq!(e.slot(), qq.slot());
+    assert_eq!(e.epoch(), qq.epoch());
+    assert_eq!(e.signed_stake(), qq.signed_stake());
+    assert_eq!(e.signed_stake(), env.stake_sum([0, 1, 2]));
+    assert_eq!(e.total_stake(), qq.total_stake());
+    assert_eq!(e.message(), qq.message());
+    assert_eq!(e.bitmap_len(), qq.bitmap_len());
+    assert_eq!(e.bitmap(), &acc.data[afterglow::Q_BITMAP..]);
+    assert!((0..8).all(|r| e.has_signed(r) == (r < 3)));
+}
+
+#[test]
+fn late_signer_emits_signed_event() {
+    let mut env = Env::new(&small_stakes(), 5);
+    let msg = message(64, 1);
+    let q = env.finalize(&msg);
+    // Rank 1 is already signed: only 3 and 4 are new.
+    let r = env.ok(&env.verify_ix(&q, &msg, &[3, 1, 4]));
+    let ev = events(&r);
+    assert_eq!(ev.len(), 1);
+    let e = SignedEvent::parse(&ev[0]).unwrap();
+    assert_eq!(e.quorum(), &q.to_bytes());
+    assert_eq!(e.ranks().collect::<Vec<_>>(), [3, 4]);
+    assert_eq!(e.signed_stake(), env.stake_sum([0, 1, 3, 4]));
+    assert_eq!(e.signers(), 4);
+    // A batch that adds nobody emits nothing.
+    let r = env.ok(&env.verify_ix(&q, &msg, &[0, 4]));
+    assert!(events(&r).is_empty());
+}
+
+#[test]
+fn nonfinal_batch_emits_nothing() {
+    let mut env = Env::new(&small_stakes(), 4);
+    let msg = message(64, 1);
+    let q = env.open(&msg);
+    let r = env.ok(&env.verify_ix(&q, &msg, &[1, 2, 3]));
+    assert!(!env.quorum(&q, |q| q.is_final()));
+    assert!(events(&r).is_empty());
+}
+
+fn emit_ix(authority: &Pubkey, signer: bool) -> Instruction {
+    let mut data = vec![afterglow::EMIT];
+    data.extend_from_slice(&afterglow::SIGNED_EVENT_DISC);
+    data.extend_from_slice(&[0u8; 46]);
+    Instruction::new_with_bytes(
+        PROGRAM,
+        &data,
+        vec![AccountMeta::new_readonly(*authority, signer)],
+    )
+}
+
+#[test]
+fn emit_without_event_authority_fails() {
+    let mut env = Env::new(&small_stakes(), 0);
+    let payer = env.payer;
+    // Any other signer.
+    assert_err(&env.run(&emit_ix(&payer, true)), Error::WrongPda);
+    // The PDA, but not signing (a top-level caller cannot sign for it).
+    assert_err(
+        &env.run(&emit_ix(&event_authority(), false)),
+        Error::WrongPda,
+    );
+    let none = Instruction::new_with_bytes(PROGRAM, &[afterglow::EMIT], vec![]);
+    assert!(env.run(&none).program_result.is_err());
+}
+
+#[test]
+fn verify_rejects_wrong_event_authority_or_program() {
+    let mut env = Env::new(&small_stakes(), 2);
+    let msg = message(64, 1);
+    let q = env.open(&msg);
+    let mut ix = env.verify_ix(&q, &msg, &[0, 1]);
+    ix.accounts[3].pubkey = Pubkey::new_unique();
+    assert_err(&env.run(&ix), Error::WrongPda);
+    let mut ix = env.verify_ix(&q, &msg, &[0, 1]);
+    ix.accounts[4].pubkey = Pubkey::new_unique();
+    assert_err(&env.run(&ix), Error::WrongPda);
+}
+
+/// CU profile of `verify` on the mainnet table. Falcon costs vary per
+/// signature, so the event's cost is measured by replaying one identical
+/// 5-signature batch from one snapshot three ways: as the finalizing batch,
+/// with the quorum's signed stake zeroed (no threshold, no event, no Latest
+/// write) and with the quorum already final (Signed event). Also a batch of
+/// only already-signed ranks (no Falcon at all). Prints; run with --nocapture.
+#[test]
+fn verify_cu_profile() {
+    let mut env = Env::new(&mainnet_stakes(), 70);
+    let msg = message(64, 1);
+    let q = env.open(&msg);
+    let one = env
+        .ok(&env.verify_ix(&q, &msg, &[0]))
+        .compute_units_consumed;
+    let mut five = Vec::new();
+    for c in (1..56).collect::<Vec<_>>().chunks(5) {
+        five.push(env.ok(&env.verify_ix(&q, &msg, c)).compute_units_consumed);
+    }
+    let skip = env
+        .ok(&env.verify_ix(&q, &msg, &[1, 2, 3, 4, 5]))
+        .compute_units_consumed;
+    assert!(!env.quorum(&q, |q| q.is_final()));
+    let batch = env.verify_ix(&q, &msg, &[56, 57, 58, 59, 60]);
+    let snapshot = env.accounts.clone();
+    let mut replay = |edit: &dyn Fn(&mut Vec<u8>)| {
+        env.accounts = snapshot.clone();
+        edit(&mut env.accounts.get_mut(&q).unwrap().data);
+        env.ok(&batch).compute_units_consumed
+    };
+    let fin = replay(&|_| {});
+    let nonfinal = replay(&|d| d[afterglow::Q_SIGNED..afterglow::Q_SIGNED + 8].fill(0));
+    let late = replay(&|d| d[afterglow::Q_STATUS] = 1);
+    let avg5 = five.iter().sum::<u64>() / five.len() as u64;
+    println!(
+        "cu: one={one} five_avg={avg5} per_sig~{} skip5={skip} | same batch: finalizing={fin} \
+         nonfinal={nonfinal} on_final={late} (fin-nonfinal={} late-nonfinal={})",
+        (avg5 - one) / 4,
+        fin as i64 - nonfinal as i64,
+        late as i64 - nonfinal as i64,
+    );
 }

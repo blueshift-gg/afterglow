@@ -6,6 +6,7 @@
 //
 // Fixtures come from `cargo test -p afterglow-program --test idl_fixtures`.
 import { readFileSync, existsSync } from 'node:fs';
+import { getNodeCodec } from '@codama/dynamic-codecs';
 import { parseAccountData, parseInstructionData } from '@codama/dynamic-parsers';
 import { getAddressDecoder } from '@solana/kit';
 
@@ -85,6 +86,12 @@ function decode(label, bytes, want) {
   return { name, data: parsed.data };
 }
 
+// An event: the data of a self-CPI `emit` inner instruction after its tag.
+const eventCodec = (name) => {
+  const t = root.program.definedTypes.find((d) => d.name === name);
+  return getNodeCodec([root, root.program, t], { bytesEncoding: 'base16' });
+};
+
 const args = process.argv.slice(2);
 if (args[0] === '--fixtures') {
   const dir = args[1] ?? '../target/idl-fixtures';
@@ -103,6 +110,22 @@ if (args[0] === '--fixtures') {
   expect('quorum final', q.status, 1);
   expect('quorum.signers', q.signers, 1);
   expect('quorum.message slot == slot', Buffer.from(bytesOf(q.message)).readBigUInt64LE(54), BigInt(q.slot));
+  const evRaw = new Uint8Array(readFileSync(`${dir}/finalized_event.bin`));
+  console.log(`finalized_event.bin (${evRaw.length} bytes)`);
+  const emit = parseInstructionData(root, evRaw);
+  expect('identified as', emit?.path.at(-1).name, 'emit');
+  const ev = eventCodec('finalizedEvent').decode(bytesOf(emit.data.event));
+  const quorumRaw = readFileSync(`${dir}/quorum.bin`);
+  expect('discriminator', hex(bytesOf(ev.discriminator)), hex(evRaw.subarray(1, 9)));
+  expect('discriminator == finalizedEvent', hex(evRaw.subarray(1, 9)), '989d2aa626428075');
+  if (meta) expect('quorum', ev.quorum, meta.quorum);
+  expect('slot', BigInt(ev.slot), BigInt(q.slot));
+  expect('epoch', BigInt(ev.epoch), BigInt(q.epoch));
+  expect('signedStake', BigInt(ev.signedStake), BigInt(q.signedStake));
+  expect('totalStake', BigInt(ev.totalStake), BigInt(q.totalStake));
+  expect('message', hex(bytesOf(ev.message)), hex(bytesOf(q.message)));
+  expect('bitmapLen', ev.bitmapLen, q.bitmapLen);
+  expect('bitmap', hex(bytesOf(ev.bitmap)), hex(quorumRaw.subarray(Q_BITMAP)));
 } else if (args[0] === '--url') {
   const [, rpc, ...addrs] = args;
   if (!rpc || !addrs.length) throw new Error('usage: node check.mjs --url <rpc> <address>...');
@@ -131,6 +154,14 @@ rt('open', [6, ...new Array(MESSAGE_LEN).fill(5)], 'open', (d) => bytesOf(d.mess
 rt('setBlsRecovery', [5, 1, ...sig(0)], 'setBlsRecovery', (d) => d.enabled === true);
 rt('register', [0, ...new Array(897 + 96 + 576).fill(0)], 'register', (d) => bytesOf(d.falconPubkey).length === 897 && bytesOf(d.hints).length === 576);
 rt('close', [8], 'close', () => true);
+{
+  // emit || signedEvent: disc || quorum[32] || signed u64 || signers u32 || count u16 || ranks.
+  const ev = [0x6c, 0x4a, 0xf3, 0x3f, 0x76, 0x63, 0xd0, 0xf4, ...new Array(32).fill(7), 0x15, 3, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 2, 0, 3, 0, 0xbc, 2];
+  rt('emit (signedEvent)', [10, ...ev], 'emit', (d) => {
+    const s = eventCodec('signedEvent').decode(bytesOf(d.event));
+    return BigInt(s.signedStake) === 789n && s.signers === 4 && s.ranks.join() === '3,700' && s.quorum === b58(new Uint8Array(32).fill(7));
+  });
+}
 
 if (failures) {
   console.error(`${failures} check(s) failed`);

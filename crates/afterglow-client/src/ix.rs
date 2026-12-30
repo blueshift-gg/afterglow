@@ -28,6 +28,11 @@ pub fn latest_address() -> Pubkey {
     Pubkey::find_program_address(&[LATEST_SEED], &PROGRAM_ID).0
 }
 
+/// The `["event_authority"]` PDA that signs the program's event self-CPIs.
+pub fn event_authority_address() -> Pubkey {
+    Pubkey::new_from_array(afterglow::EVENT_AUTHORITY)
+}
+
 /// The slot an Afterglow checkpoint message commits to.
 pub fn message_slot(message: &[u8; MESSAGE_LEN]) -> u64 {
     u64::from_le_bytes(message[MESSAGE_SLOT..MESSAGE_SLOT + 8].try_into().unwrap())
@@ -126,7 +131,7 @@ pub fn open(payer: &Pubkey, table: &Pubkey, message: &[u8; MESSAGE_LEN]) -> Inst
     )
 }
 
-/// `[quorum w; table; latest w; falcon_key × n]`,
+/// `[quorum w; table; latest w; event_authority; program; falcon_key × n]`,
 /// `VERIFY ‖ n × (rank u16 LE ‖ sig)`. At most `MAX_VERIFY` items. `table`
 /// is whichever of `current` / `previous` now holds the quorum's epoch (after
 /// the stakes program rotates, that is `previous`).
@@ -139,6 +144,8 @@ pub fn verify(
         AccountMeta::new(*quorum, false),
         AccountMeta::new_readonly(*table, false),
         AccountMeta::new(latest_address(), false),
+        AccountMeta::new_readonly(event_authority_address(), false),
+        AccountMeta::new_readonly(PROGRAM_ID, false),
     ];
     let mut data = vec![VERIFY];
     for (rank, vote, sig) in items {

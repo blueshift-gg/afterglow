@@ -13,6 +13,7 @@ import {
   constantDiscriminatorNode,
   constantPdaSeedNodeFromString,
   constantValueNode,
+  definedTypeNode,
   errorNode,
   fieldDiscriminatorNode,
   fixedCountNode,
@@ -26,6 +27,7 @@ import {
   pdaNode,
   pdaSeedValueNode,
   pdaValueNode,
+  prefixedCountNode,
   programNode,
   publicKeyTypeNode,
   publicKeyValueNode,
@@ -46,6 +48,9 @@ const STAKES_PREVIOUS = '526DWBGBhZJDnsXDNJGHsroXbtQ9TN82WCNLZN4efk7Y';
 const FALCON_KEY_DISC = [0x37, 0x05, 0xb0, 0x38, 0xd5, 0xde, 0xb8, 0x2a];
 const QUORUM_DISC = [0x97, 0x1d, 0xc5, 0x6c, 0xe9, 0x93, 0x5c, 0xe7];
 const LATEST_DISC = [0xee, 0x54, 0x39, 0x5b, 0xde, 0x0a, 0xe5, 0xa7];
+// sha256("afterglow:finalized")[..8], sha256("afterglow:signed")[..8]
+const FINALIZED_EVENT_DISC = [0x98, 0x9d, 0x2a, 0xa6, 0x26, 0x42, 0x80, 0x75];
+const SIGNED_EVENT_DISC = [0x6c, 0x4a, 0xf3, 0x3f, 0x76, 0x63, 0xd0, 0xf4];
 const PREPARED_COUNT = 512; // u16 each = PREPARED_LEN 1024
 const MESSAGE_LEN = 'afterglow-attestation'.length + 1 + 32 + 8 + 32;
 const FALCON_PK_LEN = 897;
@@ -93,6 +98,12 @@ const latestPda = pdaNode({
   name: 'latest',
   docs: ['The newest finalized quorum.'],
   seeds: [constantPdaSeedNodeFromString('utf8', 'latest')],
+});
+
+const eventAuthorityPda = pdaNode({
+  name: 'eventAuthority',
+  docs: ['Signs the self-CPI EMIT instructions that carry events.'],
+  seeds: [constantPdaSeedNodeFromString('utf8', 'event_authority')],
 });
 
 // Accounts
@@ -169,6 +180,41 @@ const latest = accountNode({
   ]),
 });
 
+// Events: the data of a self-CPI `emit` inner instruction after its tag.
+// Codama has no event node, so they are defined types.
+const finalizedEvent = definedTypeNode({
+  name: 'finalizedEvent',
+  docs: [
+    'Emitted by the verify batch that makes a quorum final: the quorum after that batch.',
+    'Inner instruction data: emit tag (10) || this.',
+  ],
+  type: structTypeNode([
+    discField(FINALIZED_EVENT_DISC),
+    structFieldTypeNode({ name: 'quorum', type: publicKeyTypeNode() }),
+    structFieldTypeNode({ name: 'slot', type: u64 }),
+    structFieldTypeNode({ name: 'epoch', type: u64 }),
+    structFieldTypeNode({ name: 'signedStake', type: u64 }),
+    structFieldTypeNode({ name: 'totalStake', type: u64 }),
+    structFieldTypeNode({ name: 'message', type: fixedBytes(MESSAGE_LEN), docs: ['genesisHash, slot and bankHash: see latest.message.'] }),
+    structFieldTypeNode({ name: 'bitmapLen', type: u32, docs: ['Number of ranks the bitmap covers (not bytes).'] }),
+    structFieldTypeNode({ name: 'bitmap', type: bytesTypeNode(), docs: ['ceil(bitmapLen / 8) bytes, as in the quorum account.'] }),
+  ]),
+});
+const signedEvent = definedTypeNode({
+  name: 'signedEvent',
+  docs: [
+    'Emitted by a verify batch that adds signers to an already-final quorum.',
+    'Inner instruction data: emit tag (10) || this.',
+  ],
+  type: structTypeNode([
+    discField(SIGNED_EVENT_DISC),
+    structFieldTypeNode({ name: 'quorum', type: publicKeyTypeNode() }),
+    structFieldTypeNode({ name: 'signedStake', type: u64, docs: ['The quorum total after this batch.'] }),
+    structFieldTypeNode({ name: 'signers', type: u32, docs: ['The quorum total after this batch.'] }),
+    structFieldTypeNode({ name: 'ranks', type: arrayTypeNode(u16, prefixedCountNode(u16)), docs: ['The ranks this batch added.'] }),
+  ]),
+});
+
 // Instructions
 const tag = (value) =>
   instructionArgumentNode({ name: 'discriminator', type: u8, defaultValue: numberValueNode(value), defaultValueStrategy: 'omitted' });
@@ -185,6 +231,8 @@ const payer = (docs) => instructionAccountNode({ name: 'payer', isSigner: true, 
 const falconKeyFromVote = pdaValueNode(pdaLinkNode('falconKey'), [pdaSeedValueNode('vote', accountValueNode('vote'))]);
 const latestDefault = pdaValueNode(pdaLinkNode('latest'), []);
 const falconKeyAcc = (docs) => instructionAccountNode({ name: 'falconKey', isSigner: false, isWritable: true, docs });
+const eventAuthorityAcc = (isSigner) =>
+  instructionAccountNode({ name: 'eventAuthority', isSigner, isWritable: false, defaultValue: pdaValueNode(pdaLinkNode('eventAuthority'), []) });
 const voteAcc = (docs) => instructionAccountNode({ name: 'vote', isSigner: false, isWritable: false, docs });
 
 const ix = (name, t, docs, accounts, args) =>
@@ -255,11 +303,12 @@ const instructions = [
     sys,
   ], [bytesArg('message', MESSAGE_LEN, 'Afterglow attestation message.')]),
   ix('verify', 7, [
-    'Verify up to 5 Falcon signatures over the quorum message. Accounts after `latest` are the signers\' FalconKey',
+    'Verify up to 5 Falcon signatures over the quorum message. Accounts after `program` are the signers\' FalconKey',
     'accounts in item order (remaining accounts). A new rank needs a key registered by the message slot.',
     'A quorum that is not final and whose slot is not newer than latest.slot fails Superseded before any signature',
     'is checked. The batch that reaches 60% finalizes the quorum and moves Latest to it in the same instruction:',
     'one canonical finalization per slot, and Latest only moves forward. A final quorum still adds signers.',
+    'The finalizing batch emits a finalizedEvent; a batch adding signers to a final quorum emits a signedEvent.',
   ], [
     instructionAccountNode({ name: 'quorum', isSigner: false, isWritable: true }),
     instructionAccountNode({
@@ -269,6 +318,14 @@ const instructions = [
       docs: ['Epoch-stakes current or previous holding the quorum epoch and total stake (previous after a rotation).'],
     }),
     instructionAccountNode({ name: 'latest', isSigner: false, isWritable: true, defaultValue: latestDefault }),
+    eventAuthorityAcc(false),
+    instructionAccountNode({
+      name: 'program',
+      isSigner: false,
+      isWritable: false,
+      defaultValue: publicKeyValueNode(PROGRAM_ID, 'afterglow'),
+      docs: ['This program, for the event self-CPI.'],
+    }),
   ], [
     arg('items', arrayTypeNode(
       structTypeNode([
@@ -291,6 +348,12 @@ const instructions = [
     instructionAccountNode({ name: 'latest', isSigner: false, isWritable: true, defaultValue: latestDefault }),
     sys,
   ], []),
+  ix('emit', 10, [
+    'Self-CPI only: carries an event (finalizedEvent or signedEvent, told apart by their first 8 bytes) in its',
+    'instruction data. Fails wrongPda unless eventAuthority signed, which only this program can arrange.',
+  ], [eventAuthorityAcc(true)], [
+    arg('event', bytesTypeNode(), 'A finalizedEvent or signedEvent.'),
+  ]),
 ];
 
 // program/src/lib.rs `Error`, in order.
@@ -331,8 +394,8 @@ const root = rootNode(
     docs: ['Falcon-512 keys bound to Solana vote accounts, and stake-weighted Falcon quorums over Afterglow checkpoints.'],
     accounts: [falconKey, quorum, latest],
     instructions,
-    definedTypes: [],
-    pdas: [falconKeyPda, quorumPda, latestPda],
+    definedTypes: [finalizedEvent, signedEvent],
+    pdas: [falconKeyPda, quorumPda, latestPda, eventAuthorityPda],
     errors,
   }),
 );

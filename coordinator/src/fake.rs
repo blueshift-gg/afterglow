@@ -6,7 +6,9 @@ use std::sync::Mutex;
 
 use afterglow::stakes::{StakeSet, STAKES_CURRENT, STAKES_PREVIOUS};
 use afterglow::*;
-use afterglow_client::ix::{falcon_key_address, latest_address, message_slot, quorum_address};
+use afterglow_client::ix::{
+    event_authority_address, falcon_key_address, latest_address, message_slot, quorum_address,
+};
 use afterglow_client::quorum::signature_valid;
 use anyhow::{bail, Result};
 use sha2::{Digest, Sha256};
@@ -309,9 +311,12 @@ impl FakeState {
                 if d.is_empty()
                     || !d.len().is_multiple_of(2 + FALCON_SIG_LEN)
                     || n > MAX_VERIFY
-                    || a.len() != 3 + n
+                    || a.len() != 5 + n
                 {
                     return Err("BadInstruction");
+                }
+                if a[3] != event_authority_address() || a[4] != ix.program {
+                    return Err("WrongPda");
                 }
                 let Some(latest) = w.latest else {
                     return Err("WrongPda");
@@ -336,7 +341,7 @@ impl FakeState {
                     let sig: [u8; FALCON_SIG_LEN] = item[2..].try_into().unwrap();
                     let (vote, stake) = set.entry(rank).ok_or("BadRank")?;
                     let vote = Pubkey::new_from_array(*vote);
-                    if a[3 + i] != falcon_key_address(&vote) {
+                    if a[5 + i] != falcon_key_address(&vote) {
                         return Err("WrongPda");
                     }
                     let (prepared, _) = w.falcon_keys.get(&vote).ok_or("NotRegistered")?;
