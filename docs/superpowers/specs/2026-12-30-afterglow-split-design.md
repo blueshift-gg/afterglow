@@ -283,12 +283,14 @@ dispatch 2831). So the rooted check could never pass, and the sidecar signed not
   `root_advanced{slot, block_id, bank_hash}`, and `gap` when the sequence numbers show it was
   overrun.
 - The sidecar runs the tap, keeps a bounded map `block_id → (slot, parent_slot, parent_block_id,
-  bank_hash)`, and on `root_advanced` R walks `parent_block_id` back to the session's previous root,
+  bank_hash)` (4096 slots below the newest `slot_completed`, even with no roots; a walk that reaches
+  a forgotten block just stops), and on `root_advanced` R walks `parent_block_id` back to the session's previous root,
   yielding the links in slot order. It stops at blocks it never saw (before the tap attached); the
   first root after attaching sets the baseline, so those links are never signed anyway. Two blocks
   of one slot are told apart by block id: only the rooted one's bank hash is used.
 - A `gap`, the tap exiting, an unparseable record, an unknown format version, a root that moves
-  back or does not descend from the previous one, or a `root_advanced` bank hash that differs from
+  back or does not descend from the previous one, a parent block whose slot is not the one its
+  child names (so every walk strictly descends and ends; it is also capped at the map's size), or a `root_advanced` bank hash that differs from
   the `slot_completed` bank hash of the same block id ends the session (new tap, new baseline),
   with a log line and a metric (`fd_session_resets`, `fd_bank_hash_mismatches`). The links need no
   separate rooted check: every one comes from a root advance.

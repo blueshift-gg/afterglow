@@ -2,11 +2,16 @@
 # Mixed Agave + Firedancer cluster for the Afterglow sidecar's `firedancer`
 # adapter, on a shared x86 Linux host (run as root). Spec Part 10's gate.
 #
-#   scripts/fd/cluster.sh <step>     steps, in order:
+#   scripts/fd/cluster.sh all        every step below, in order, then `down`
+#                                    (also on failure); exits non-zero
+#                                    unless every check passed
+#   scripts/fd/cluster.sh <step>     one step:
 #
-#   prep       record the host (<work>/before), raise hugepages and the two
-#              socket buffer sysctls with `configure init hugetlbfs sysctl`,
-#              let `nobody` (Firedancer's user) traverse /root
+#   prep       start from nothing (this script's state in <work>/cluster,
+#              earlier logs moved aside), record the host (<work>/before),
+#              raise hugepages and the two socket buffer sysctls with
+#              `configure init hugetlbfs sysctl`, let `nobody` (Firedancer's
+#              user) traverse /root with an ACL entry
 #   up         Agave 4.4.1 `solana-test-validator --alpenglow` (the
 #              bootstrap, with both programs), then a Firedancer validator
 #              that joins it over gossip from its snapshot; retried until the
@@ -25,9 +30,11 @@
 #   watch N    until N consecutive checkpoints are `finalized` on
 #              /v1/checkpoints/{slot} with Firedancer's vote among the
 #              signers and needed for 60%
-#   restart    restart Firedancer's sidecar: no double sign, new baseline
-#   tapkill    kill its tap: the session ends, a new tap, nothing wrongly
-#              signed
+#   restart    restart Firedancer's sidecar and check: it reloads its slot
+#              record, starts a new session above it and signs nothing at or
+#              below either (no double sign)
+#   tapkill    kill its tap and check: the session ends, a new tap attaches
+#              with a new baseline, signing resumes above it
 #   down       stop everything this script started (by pid), undo prep,
 #              record <work>/after and diff it against <work>/before
 #
@@ -38,7 +45,8 @@
 # @ a14dd59, built). Ports: 28xxx for the test validator, coordinator and
 # sidecars; Firedancer's are in fd-join.toml (17999-19007), all on
 # 127.0.0.1. Firedancer uses the socket provider on lo: no XDP, no ethtool.
-set -euo pipefail
+set -Eeuo pipefail
+trap 'echo "cluster.sh: failed at line $LINENO: $BASH_COMMAND" >&2' ERR
 WORK=${WORK:-/root/afterglow-fd}
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 AGAVE_BIN=${AGAVE_BIN:-/root/.local/share/solana/install/releases/4.4.1/solana-release/bin}
@@ -57,7 +65,7 @@ CFG=$C/fd-join.toml
 mkdir -p "$C" "$LOGS/fd"
 log() { echo "[$(date +%T)] $*"; }
 sol() { "$AGAVE_BIN/solana" -u "$RPC" "$@"; }
-fdm() { curl -s "http://$FDM/metrics" | awk -v k="$1" '$1 ~ "^"k"[{ ]" {print $2; exit}'; }
+fdm() { { curl -s "http://$FDM/metrics" || true; } | awk -v k="$1" '$1 ~ "^"k"[{ ]" {print $2; exit}'; }
 start() { # <name> <cmd...>: setsid, log to $LOGS/<name>.log, pid in $C/<name>.pid
   local n=$1; shift
   setsid nohup "$@" >"$LOGS/$n.log" 2>&1 </dev/null &
@@ -71,6 +79,17 @@ stop() { # <name>: TERM the process group, KILL after 30 s
   kill -TERM -- "-$p" 2>/dev/null || kill -TERM "$p"
   for _ in $(seq 30); do kill -0 "$p" 2>/dev/null || return 0; sleep 1; done
   kill -KILL -- "-$p" 2>/dev/null || true
+}
+
+plain() { sed 's/\x1b\[[0-9;]*m//g' "$@"; }
+signed() { plain "$1" 2>/dev/null | sed -n 's/.*signed checkpoint slot=\([0-9]*\).*/\1/p'; }
+sm() { curl -s http://127.0.0.1:28181/metrics | awk -v k="afterglow_sidecar_$1" '$1==k {print $2}'; }
+wait_for() { # <what> <seconds> <condition>
+  local deadline=$((SECONDS + $2))
+  until eval "$3"; do
+    [ "$SECONDS" -lt "$deadline" ] || { echo "timed out waiting for $1" >&2; exit 1; }
+    sleep 2
+  done
 }
 
 record() { # <dir>
@@ -99,7 +118,12 @@ fd_start() {
   # on a shared host is someone else's node: give it this cluster's file.
   cp "$C/ledger/genesis.bin" "$C/fd-run/genesis.bin"
   chown -R nobody:nogroup "$C/fd-run" "$C/keys" "$LOGS/fd"
-  : >"$LOGS/fd/fd.log"
+  # Keep each run's log: fd.log, then fd-1.log, fd-2.log, ... for restarts.
+  if [ -s "$LOGS/fd/fd.log" ]; then
+    n=1; while [ -e "$LOGS/fd/fd-$n.log" ]; do n=$((n + 1)); done
+    mv "$LOGS/fd/fd.log" "$LOGS/fd/fd-$n.log"
+  fi
+  : >"$LOGS/fd/fd.log"; chown nobody:nogroup "$LOGS/fd/fd.log"
   start fd "$FD" --config "$CFG" --log-path "$LOGS/fd/fd.log" run
 }
 
@@ -113,15 +137,25 @@ fdrestart() { # Firedancer again, from the test validator's newest snapshot
   log "firedancer root $(fdm replay_root_slot)"
 }
 
-case "${1:-}" in
+step() {
+case "$1" in
 prep)
   [ "$(id -u)" = 0 ] || { echo "run as root" >&2; exit 1; }
+  if mount | grep -q " $C/"; then echo "$C has mounts: run down first" >&2; exit 1; fi
+  for n in sidecar-fd sidecar-tv stream coordinator crank fd tv; do
+    [ -f "$C/$n.pid" ] && kill -0 "$(cat "$C/$n.pid")" 2>/dev/null && { echo "$n still runs: run down first" >&2; exit 1; }
+  done
+  rm -rf "$C"; mkdir -p "$C"
+  [ -d "$LOGS" ] && mv "$LOGS" "$LOGS-$(date +%Y%m%d-%H%M%S)"
+  mkdir -p "$LOGS/fd"
   for port in 28001 28180 28181 28182 28899 28900 17999 18001 18003 18004 18005 18010 18701 18702 18899 18902 19001 19007; do
     ss -Htuln "sport = :$port" | grep -q . && { echo "port $port is in use" >&2; exit 1; }
   done
   record "$WORK/before"
   render_cfg 11111111111111111111111111111111
-  setfacl -m u:nobody:x /root
+  # Remember whether `nobody` already had an entry: down removes only ours.
+  if getfacl -p /root 2>/dev/null | grep -q '^user:nobody:'; then touch "$C/acl-preexisting"
+  else setfacl -m u:nobody:x /root; fi
   "$FD" --config "$CFG" configure init hugetlbfs sysctl >"$LOGS/configure.log" 2>&1
   log "hugepages: $(grep HugePages_Total /proc/meminfo)"
   ;;
@@ -138,17 +172,20 @@ up)
   until [ "$(sol slot)" -gt 300 ]; do sleep 2; done
   GENESIS=$(sol genesis-hash); echo "$GENESIS" >"$C/genesis"
   render_cfg "$GENESIS"
-  mkdir -p "$C/keys"
+  # `keys new` runs as Firedancer's user, `nobody`.
+  mkdir -p "$C/keys"; chown nobody:nogroup "$C/keys"
   for k in fd-identity fd-vote; do
-    [ -f "$C/keys/$k.json" ] || "$FD" --config "$CFG" keys new "$C/keys/$k.json" >/dev/null 2>&1
+    [ -f "$C/keys/$k.json" ] || "$FD" --config "$CFG" keys new "$C/keys/$k.json" >>"$LOGS/configure.log" 2>&1
   done
+  FD_ID=$("$FD" --config "$CFG" keys pubkey "$C/keys/fd-identity.json" 2>/dev/null | tail -1)
+  [ -n "$FD_ID" ] || { echo "cannot read firedancer's identity pubkey" >&2; exit 1; }
   for attempt in 1 2 3; do
     fd_start
     ok=""
     for _ in $(seq 60); do
       sleep 2
       root=$(fdm replay_root_slot || true)
-      if sol gossip 2>/dev/null | grep -q "$("$FD" --config "$CFG" keys pubkey "$C/keys/fd-identity.json" 2>/dev/null | tail -1)" \
+      if sol gossip 2>/dev/null | grep -qF "$FD_ID" \
          && [ -n "$root" ] && [ $(( $(sol slot --commitment finalized) - root )) -lt 20 ]; then ok=1; break; fi
     done
     [ -n "$ok" ] && break
@@ -169,6 +206,10 @@ stake)
     --vote-keypair "$C/keys/fd-vote.json" --stake-sol 900000 | tee "$LOGS/stake.log"
   # The next full snapshot (every 100 slots) holds the new vote account.
   s=$(sol slot); until [ "$(sol slot)" -gt $((s + 120)) ]; do sleep 2; done
+  tx=$(sed -n 's/.*create vote [^:]*: \([A-Za-z0-9]*\) .*/\1/p' "$LOGS/stake.log" | head -1 || true)
+  slot=$(sol confirm -v "$tx" 2>/dev/null | sed -n 's/^Transaction executed in slot \([0-9]*\).*/\1/p' | head -1 || true)
+  div=$(grep -h "bank hash mismatch\|HARD FORK" "$LOGS/fd/fd.log" | head -2 | sed 's/.*\]: //; s/.*\.[0-9]* [a-z]*:[0-9]* *//' || true)
+  log "vote account created in slot ${slot:-?} (tx $tx); firedancer: ${div:-no divergence logged}"
   fdrestart
   ;;
 afterglow)
@@ -229,28 +270,53 @@ EOF
   log "afterglow: coordinator $COORD, sidecars up"
   ;;
 watch)
-  python3 "$HERE/watch.py" "$COORD" "$(awk '$1=="fd"{print $2}' "$C/votes")" "${2:-3}" "${3:-1800}"
+  WORK=$WORK python3 "$HERE/watch.py" "$COORD" "$(awk '$1=="fd"{print $2}' "$C/votes")" "${2:-3}" "${3:-1800}"
   ;;
 restart)
-  before=$(curl -s http://127.0.0.1:28181/metrics | awk '/^afterglow_sidecar_windows_signed /{print $2}')
-  mark=$(cat "$C"/*.slot 2>/dev/null | tr '\n' ' ')
-  log "restarting firedancer's sidecar (signed $before, slot marks: $mark)"
+  old=$LOGS/sidecar-fd-1.log new=$LOGS/sidecar-fd.log
+  log "restarting firedancer's sidecar (signed so far: $(signed "$new" | tr '\n' ' '))"
   stop sidecar-fd
-  mv "$LOGS/sidecar-fd.log" "$LOGS/sidecar-fd-1.log"
+  mv "$new" "$old"
   RUST_LOG=info start sidecar-fd "$BIN/afterglow-sidecar" run --config "$C/sidecar-fd.toml"
+  wait_for "a signature after the restart" 300 '[ -n "$(signed "$new")" ]'
+  mark=$(plain "$new" | sed -n 's/.*newest slot signed before mark=Some(\([0-9]*\)).*/\1/p' | head -1)
+  base=$(plain "$new" | sed -n 's/.*new session.*baseline=\([0-9]*\).*/\1/p' | head -1)
+  first=$(signed "$new" | head -1)
+  dup=$(cat <(signed "$old") <(signed "$new") | sort | uniq -d | tr '\n' ' ')
+  log "restart: slot record $mark, new baseline $base, first new signature $first, signed twice: ${dup:-none}"
+  [ -n "$mark" ] && [ -n "$base" ] && [ "$base" -gt "$mark" ] && [ "$first" -gt "$base" ] && [ -z "$dup" ] \
+    || { echo "restart check failed" >&2; exit 1; }
   ;;
 tapkill)
+  new=$LOGS/sidecar-fd.log
+  resets=$(sm fd_session_resets) starts=$(sm fd_tap_starts)
   p=$(pgrep -f "^$TAP --config $CFG tap" | head -1)
   [ -n "$p" ] || { echo "no tap running" >&2; exit 1; }
+  lines=$(wc -l <"$new")
   log "killing tap $p"
   kill -KILL "$p"
+  wait_for "the session to end" 30 '[ "$(sm fd_session_resets)" -gt "$resets" ]'
+  wait_for "a signature from the new tap" 300 '[ -n "$(tail -n +$((lines + 1)) "$new" | plain | grep "signed checkpoint")" ]'
+  after=$(tail -n +$((lines + 1)) "$new" | plain)
+  base=$(echo "$after" | sed -n 's/.*new session.*baseline=\([0-9]*\).*/\1/p' | head -1)
+  first=$(echo "$after" | sed -n 's/.*signed checkpoint slot=\([0-9]*\).*/\1/p' | head -1)
+  dup=$(signed "$new" | sort | uniq -d | tr '\n' ' ')
+  log "tapkill: $(echo "$after" | grep -o 'tap session ended ([A-Za-z]*)' | head -1), taps started $starts -> $(sm fd_tap_starts)," \
+      "new baseline $base, first new signature $first, signed twice: ${dup:-none}"
+  echo "$after" | grep -q "TapExited" && [ "$(sm fd_tap_starts)" -gt "$starts" ] && [ -n "$base" ] \
+    && [ "$first" -gt "$base" ] && [ -z "$dup" ] || { echo "tapkill check failed" >&2; exit 1; }
   ;;
 down)
   for n in sidecar-fd sidecar-tv stream coordinator crank fd tv; do stop "$n"; done
   "$FD" --config "$CFG" configure fini hugetlbfs sysctl >>"$LOGS/configure.log" 2>&1 || true
   while read -r f n; do echo "$n" >"$f"; done <"$WORK/before/hugepages.txt"
   while read -r p v; do [ "$(cat /proc/sys/$p)" = "$v" ] || echo "$v" >/proc/sys/$p; done <"$WORK/before/sysctls.txt"
-  setfacl -b /root
+  if [ ! -f "$C/acl-preexisting" ]; then
+    setfacl -x u:nobody /root 2>/dev/null || true
+    # -x leaves the mask entry it created; with no named entries left it
+    # means nothing, so drop it too and /root's ACL is as before.
+    getfacl -p /root 2>/dev/null | grep -qE '^(user|group):[^:]+:' || setfacl -x m:: /root 2>/dev/null || true
+  fi
   mv /tmp/fd-*_nobody_* /tmp/fd-*_root_* "$LOGS/fd/" 2>/dev/null || true
   rm -rf "$C/fd-run" "$C/ledger"
   record "$WORK/after"
@@ -259,7 +325,20 @@ down)
     if diff -q "$WORK/before/$f.txt" "$WORK/after/$f.txt" >/dev/null; then echo "  $f: same"
     else echo "  $f: DIFFERS"; diff "$WORK/before/$f.txt" "$WORK/after/$f.txt" || true; st=1; fi
   done
-  exit $st
+  return $st
   ;;
-*) sed -n '2,40p' "$0"; exit 1 ;;
+*) sed -n '2,48p' "$0"; exit 1 ;;
+esac
+}
+
+case "${1:-}" in
+all)
+  trap 'rc=$?; trap - EXIT; log "=== down"; step down || rc=1; log "exit $rc"; exit $rc' EXIT
+  for s in prep up stake afterglow "watch 3" restart tapkill "watch 3"; do
+    log "=== $s"
+    step $s
+  done
+  log "ALL PASSED"
+  ;;
+*) step "$@" ;;
 esac

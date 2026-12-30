@@ -838,6 +838,24 @@ Results:
   signing resumed at 6143. `fd_tap_starts 2`, `fd_session_resets 1`,
   `fd_bank_hash_mismatches 0`.
 
+**Uninterrupted run** (`scripts/fd/cluster.sh all`, after the review fixes;
+08:07 exit 0). Every step ran in one go, from an empty state directory to
+`down`:
+
+- `stake` logged the divergence below again: slot 406, Agave
+  `GN5nQrhs…`, Firedancer `4jabZ5Ed…`. It then restarted Firedancer from a
+  later snapshot.
+- Gate: 3135, 3198 and 3261 `finalized` with Firedancer needed (others
+  59.6%).
+- Restart: slot record 3261, new baseline 3317, first new signature 3327,
+  nothing signed twice.
+- Tap kill: `TapExited`, taps started 1 → 2, new baseline 3382, first new
+  signature 3391.
+- After the restart and the tap kill: 3391, 3451 and 3519 `finalized` with
+  Firedancer needed.
+- `down`: listening ports, hugepages, mounts, sysctls and `/root`'s ACL all
+  as before.
+
 Two Firedancer interop findings, both fail-safe:
 
 - **Vote account creation diverges.** Firedancer computed another bank hash
@@ -847,7 +865,9 @@ Two Firedancer interop findings, both fail-safe:
   `29bajVztDVRSqeeETyFho7infHGhYj2BwJ7PgLJK6KajYCKWvhHCumwGYra7p7sPdpHVPGnubx2SwwCqGqk6ZbGf`.
   Its log reads: footer declares `3m3Qin5t…` but executed `58xLSsFZ…`, then
   "HARD FORK DETECTED", and the replay tile exited. It rooted and signed
-  nothing past it.
+  nothing past it. It diverged again in the uninterrupted run, on that run's
+  vote account creation (slot 406). Draft issue:
+  [`UPSTREAM-bankhash-divergence.md`](scripts/fd/UPSTREAM-bankhash-divergence.md).
 - **Rejoining.** Restarted from a snapshot after that block, it followed
   and voted. Started too early in the test validator's life, it once never
   appeared in the validator's gossip and received no shreds. Started again,

@@ -11,8 +11,9 @@ results in the README's live runs. This directory holds both runs:
 - [`run.sh`](run.sh), [`fd.toml`](fd.toml), [`fixtures/`](fixtures/): the
   first try, the `agave` adapter on Firedancer's RPC, which signs nothing
   because the RPC tile does not implement `getBlocks`.
-- [`UPSTREAM-getBlocks.md`](UPSTREAM-getBlocks.md): a draft issue for the
-  Firedancer team (not posted).
+- [`UPSTREAM-getBlocks.md`](UPSTREAM-getBlocks.md) and
+  [`UPSTREAM-bankhash-divergence.md`](UPSTREAM-bankhash-divergence.md):
+  draft issues for the Firedancer team (not posted).
 
 ## The mixed cluster
 
@@ -27,12 +28,14 @@ git checkout v26.12.2 && git submodule update --init --recursive
 scripts/check-sbf-frames.sh
 cargo build --release -p afterglow-sidecar -p afterglow-coordinator --bins
 cargo build --release -p afterglow-client --example e2e
-for step in prep up stake afterglow "watch 3" restart tapkill "watch 3" down; do
-  scripts/fd/cluster.sh $step
-done
+scripts/fd/cluster.sh all      # every step, then down; non-zero unless all checks pass
 ```
 
-`cluster.sh` documents each step. The test validator (Agave 4.4.1,
+`cluster.sh` documents each step; `all` runs prep, up, stake, afterglow,
+watch 3, restart, tapkill, watch 3, and always `down` at the end, even
+after a failure. `restart` and `tapkill` check their outcome: a new baseline
+above the slot record, the first new signature above it, and no slot signed
+twice. The test validator (Agave 4.4.1,
 `--alpenglow`) is the bootstrap and serves the coordinator and crank;
 Firedancer joins it over gossip from its snapshot and gets 900,000 SOL of
 stake (47% once active), so every checkpoint needs both. Firedancer's
@@ -48,14 +51,19 @@ Things found on the way, handled by the script:
   Snapshots come only from the test validator's RPC.
 - Firedancer 26.12.2 and Agave 4.4.1 compute different bank hashes for the
   block holding the vote program's `InitializeAccountV2`. Firedancer halts
-  with "HARD FORK DETECTED", so `stake` restarts it from a snapshot taken
-  after that block.
+  with "HARD FORK DETECTED", so `stake` logs the slot, the transaction and
+  Firedancer's mismatch line, then restarts Firedancer from a snapshot taken
+  120 slots later (snapshots come every 100). Draft issue:
+  [`UPSTREAM-bankhash-divergence.md`](UPSTREAM-bankhash-divergence.md).
 - Started early in the test validator's life, Firedancer once never showed
   up in the validator's gossip and got no shreds. `up` retries.
 
-`prep` records the host and `down` diffs it (listening ports, hugepages,
-the two socket buffer sysctls, `/root`'s ACL); only `configure init
-hugetlbfs sysctl` runs, never XDP or ethtool.
+`prep` starts from nothing (the script's state directory is wiped, old logs
+moved aside), records the host, and `down` diffs it (listening ports,
+hugepages, the two socket buffer sysctls, `/root`'s ACL). Only `configure
+init hugetlbfs sysctl` runs, never XDP or ethtool. `down` removes only the
+`u:nobody` ACL entry it added (and the mask that came with it), never other
+entries.
 
 ## What the RPC tile answers
 

@@ -11,17 +11,23 @@ For each checkpoint slot S (one per 64-slot window), it reads
   - Firedancer's sidecar logged `signed checkpoint slot=S` (its signature
     was made from the tap and posted; the coordinator has two registered
     votes, so `signers == 2` means both are in);
-  - without Firedancer the rest is under 60%: total_stake minus
-    Firedancer's stake (its activated stake on the test validator's RPC,
-    which the crank publishes as the epoch's set) is below 60% of
-    total_stake.
+  - without Firedancer the rest is under 60%: the activated stake of every
+    other vote account (on the test validator's RPC) is below 60% of the
+    checkpoint's total_stake. The other stake is the bootstrap's, which
+    only grows by rewards, so this holds even if the RPC's epoch is one
+    ahead of the coordinator's stake set at an epoch boundary (Firedancer's
+    own stake there can be an epoch apart and is only printed).
 The count resets on a window that fails any of these.
 """
-import json, re, sys, time, urllib.request
+import glob, json, os, re, sys, time, urllib.request
 
 coord, fd_vote, need, timeout = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
 RPC = "http://127.0.0.1:28899"
-LOG = "/root/afterglow-fd/logs/cluster/sidecar-fd.log"
+WORK = os.environ.get("WORK", "/root/afterglow-fd")
+LOGS = os.path.join(WORK, "logs", "cluster")
+# The running sidecar's log, and those of earlier runs (cluster.sh restart
+# renames the old one to sidecar-fd-1.log).
+LOG_GLOB = os.path.join(LOGS, "sidecar-fd*.log")
 
 
 def get(url):
@@ -40,18 +46,26 @@ def rpc(method, params):
 
 
 def fd_signed():
-    text = re.sub(r"\x1b\[[0-9;]*m", "", open(LOG, errors="replace").read())
-    return {int(s) for s in re.findall(r"signed checkpoint slot=(\d+)", text)}
+    out = set()
+    for path in glob.glob(LOG_GLOB):
+        text = re.sub(r"\x1b\[[0-9;]*m", "", open(path, errors="replace").read())
+        out |= {int(s) for s in re.findall(r"signed checkpoint slot=(\d+)", text)}
+    return out
 
 
-def fd_stake():
-    for v in rpc("getVoteAccounts", [])["current"]:
+def stakes():
+    """(Firedancer's activated stake, everyone else's)."""
+    va = rpc("getVoteAccounts", [])
+    fd = other = 0
+    for v in va["current"] + va["delinquent"]:
         if v["votePubkey"] == fd_vote:
-            return v["activatedStake"]
-    return 0
+            fd += v["activatedStake"]
+        else:
+            other += v["activatedStake"]
+    return fd, other
 
 
-STREAM = "/root/afterglow-fd/logs/cluster/stream.log"
+STREAM = os.path.join(LOGS, "stream.log")
 
 
 def finalized_slots():
@@ -72,9 +86,9 @@ while time.time() < deadline:
             continue
         judged.add(slot)
         cp = get(f"{coord}/v1/checkpoints/{slot}")  # the record of success
-        fds = fd_stake()
+        fds, other = stakes()
         total = cp["total_stake"] if cp else 1
-        required = (total - fds) * 10_000 < 6_000 * total
+        required = other * 10_000 < 6_000 * total
         signed = slot in fd_signed()
         ok = bool(cp) and cp["state"] == "finalized" and signed and cp["signers"] == 2 and required
         # Consecutive windows: each checkpoint in the window after the last.
@@ -82,7 +96,7 @@ while time.time() < deadline:
             run = []
         run = run + [slot] if ok else []
         print(f"{time.strftime('%T')} slot {slot}: {cp and cp['state']}, signers {cp and cp['signers']}, "
-              f"firedancer signed {signed}, firedancer stake {fds / total:.1%} of {total / 1e9:,.0f} SOL "
+              f"firedancer signed {signed}, others {other / total:.1%} / firedancer {fds / total:.1%} of {total / 1e9:,.0f} SOL "
               f"-> {'needed' if required else 'not needed'}; consecutive {len(run)}", flush=True)
         if len(run) >= need:
             print(f"PASS: {need} consecutive finalized checkpoints needing Firedancer: {run}")
