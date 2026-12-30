@@ -26,7 +26,7 @@
 
 use std::collections::HashSet;
 use std::sync::atomic::Ordering::Relaxed;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use afterglow::{
     Quorum, ERR_UNKNOWN_SLOT_HASH, FALCON_SIG_LEN, ID, MAX_VERIFY, MESSAGE_LEN, THRESHOLD_BPS,
@@ -87,6 +87,11 @@ pub async fn ensure_latest(state: &State, chain: &impl Chain, payer: &Payer) -> 
 /// candidate gets its turn.
 const MAX_RESUMES: u32 = 3;
 
+/// How old the tip may get while there is nothing to finalize. Asking every
+/// tick would be millions of RPC calls a month for nothing. Posts refresh it
+/// too, so this only delays noticing another coordinator's finalization.
+const IDLE_TIP: Duration = Duration::from_secs(5);
+
 /// How one finalization attempt ended.
 enum Outcome {
     Done(Finalized),
@@ -108,6 +113,9 @@ enum Outcome {
 /// none, another finalization is in flight, or this attempt did not finish.
 pub async fn tick(state: &State, chain: &impl Chain, payer: &Payer) -> Option<Finalized> {
     let _in_flight = state.finalizing.try_lock().ok()?;
+    if state.lock().idle(Instant::now()) {
+        return None;
+    }
     let tip = match state.tip(chain).await {
         Ok(t) => t,
         Err(e) => {
@@ -222,6 +230,17 @@ async fn retry_init_latest(state: &State, chain: &impl Chain, payer: &Payer) {
 }
 
 impl Inner {
+    /// Whether, by a tip younger than [`IDLE_TIP`], no candidate is ready to
+    /// finalize, or `Latest` is missing and `init_latest` is backing off.
+    fn idle(&self, now: Instant) -> bool {
+        self.tip
+            .filter(|t| now.saturating_duration_since(t.at) < IDLE_TIP)
+            .is_some_and(|t| match t.latest {
+                Some(l) => self.pick(l.slot, now).is_none(),
+                None => self.init_latest_after.is_some_and(|after| now < after),
+            })
+    }
+
     /// The candidate to work on: the one to resume, else the newest
     /// final-offchain one after `latest_slot`, unless it is backing off:
     /// `(key, message, epoch)`.

@@ -24,6 +24,8 @@ const DEFAULT_CONFIG: &str = "/etc/afterglow/coordinator.toml";
 const FINALIZE_EVERY: Duration = Duration::from_millis(400);
 /// How often the purger runs.
 const PURGE_EVERY: Duration = Duration::from_secs(10);
+/// How long to wait for the RPC between attempts at startup.
+const RPC_RETRY: Duration = Duration::from_secs(5);
 /// How long requests in flight get after SIGTERM or Ctrl-C (see
 /// [`serve_until`]).
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
@@ -46,7 +48,14 @@ async fn main() -> Result<()> {
     let cfg = Config::load(&cli.config)?;
 
     let chain = RpcChain::new(cfg.rpc.clone());
-    let genesis = chain.genesis().await?;
+    // An RPC that is down or rate limiting is waited for, not a reason to exit.
+    let genesis = loop {
+        match chain.genesis().await {
+            Ok(g) => break g,
+            Err(e) => tracing::warn!("waiting for the RPC: {e:#}"),
+        }
+        tokio::time::sleep(RPC_RETRY).await;
+    };
     if let Some(g) = &cfg.genesis_hash {
         if parse_hash(g)? != genesis {
             bail!(
@@ -67,7 +76,13 @@ async fn main() -> Result<()> {
         chain,
         payer,
     });
-    let tip = app.state.tip(&app.chain).await?;
+    let tip = loop {
+        match app.state.tip(&app.chain).await {
+            Ok(t) => break t,
+            Err(e) => tracing::warn!("waiting for the RPC: {e:#}"),
+        }
+        tokio::time::sleep(RPC_RETRY).await;
+    };
     tracing::info!(slot = tip.slot, latest = ?tip.latest.map(|l| l.slot), "connected");
 
     if let Some(payer) = &app.payer {

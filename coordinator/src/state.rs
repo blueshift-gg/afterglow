@@ -124,7 +124,7 @@ impl KeyEntry {
 pub struct Tip {
     pub slot: u64,
     pub latest: Option<LatestInfo>,
-    at: Instant,
+    pub at: Instant,
 }
 
 #[derive(Default)]
@@ -139,7 +139,7 @@ pub struct Inner {
     stake_sets: BTreeMap<u64, Arc<OwnedStakeSet>>,
     /// Epochs whose stake set was absent, and when we last looked.
     missing_stake_sets: HashMap<u64, Instant>,
-    tip: Option<Tip>,
+    pub tip: Option<Tip>,
     /// Quorum accounts this coordinator opened, until closed.
     pub opened: BTreeMap<Pubkey, Opened>,
     /// Candidates whose finalization failed, and when to try again.

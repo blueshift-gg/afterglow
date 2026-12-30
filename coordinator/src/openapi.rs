@@ -121,7 +121,7 @@ pub fn docs_router() -> Router {
 /// the slot check instead.
 #[utoipa::path(get, path = "/health", tag = "operations", responses(
     (status = 200, description = "Healthy.", content_type = "text/plain", body = String, example = "ok\n"),
-    (status = 503, description = "No new slot from RPC for `slot_stale_after`, or the payer's balance is low. The body says which.", content_type = "text/plain", body = String, example = "no new slot from RPC for 75s\n"),
+    (status = 503, description = "No new slot from RPC for `slot_stale_after`, or the payer's balance is low or not read yet. The body says which.", content_type = "text/plain", body = String, example = "no new slot from RPC for 75s\n"),
 ))]
 #[allow(dead_code)]
 fn health() {}

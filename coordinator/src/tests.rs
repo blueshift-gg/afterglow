@@ -1040,6 +1040,33 @@ async fn does_not_finalize_below_threshold() {
     assert_eq!(f.signers, 6);
 }
 
+/// Below 60% of stake the finalizer has nothing to do, and must not ask the
+/// RPC every tick for it.
+#[tokio::test]
+async fn idle_finalizer_leaves_the_rpc_alone() {
+    let e = Env::new(&[10; 10]);
+    init_latest(&e);
+    e.sign(0..1, TIP, 1).await;
+    // Older than `tip_ttl`, younger than the idle limit.
+    let age = |by: Duration| {
+        let mut g = e.state.lock();
+        let tip = g.tip.as_mut().unwrap();
+        tip.at = tip.at.checked_sub(by).unwrap();
+    };
+    let p = payer();
+    let before = e.chain.with(|c| c.slot_fetches);
+    age(Duration::from_secs(1));
+    assert_eq!(finalizer::tick(&e.state, &e.chain, &p).await, None);
+    assert_eq!(e.chain.with(|c| c.slot_fetches), before);
+    // It still looks now and then.
+    age(Duration::from_secs(5));
+    assert_eq!(finalizer::tick(&e.state, &e.chain, &p).await, None);
+    assert_eq!(e.chain.with(|c| c.slot_fetches), before + 1);
+    // And finalizes at once when there is something to finalize.
+    e.sign(1..6, TIP, 1).await;
+    assert!(finalizer::tick(&e.state, &e.chain, &p).await.is_some());
+}
+
 #[tokio::test]
 async fn skips_older_candidate_when_newer_reaches_threshold() {
     let e = Env::new(&[10; 10]);
@@ -2563,6 +2590,33 @@ async fn health_red_on_stale_slot_and_low_balance() {
 }
 
 /// `/health` is public: a loop on it must not become a loop on the RPC.
+/// A rate-limited RPC at startup must not make an unfunded payer look fine.
+#[tokio::test]
+async fn health_red_until_the_balance_is_read() {
+    let Env { chain, .. } = Env::new(&[1]);
+    chain.with(|c| {
+        c.balance = 100;
+        c.balance_down = true;
+    });
+    let app = Arc::new(App {
+        state: State::new(StateConfig {
+            low_balance_lamports: 100,
+            ..test_config()
+        }),
+        chain,
+        payer: Some(payer()),
+    });
+    let r = router(app.clone());
+    let (s, body) = call(&r, get("/health")).await;
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(body.as_str().unwrap().contains("not read"), "{body}");
+    app.chain.with(|c| c.balance_down = false);
+    assert_eq!(call(&r, get("/health")).await.0, StatusCode::OK);
+    // Later failures keep the last balance: the slot check covers them.
+    app.chain.with(|c| c.balance_down = true);
+    assert_eq!(call(&r, get("/health")).await.0, StatusCode::OK);
+}
+
 #[tokio::test]
 async fn health_does_not_read_the_balance_per_request() {
     let Env { chain, .. } = Env::new(&[1]);

@@ -134,6 +134,8 @@ pub struct FakeState {
     pub miss_quorum_reads: usize,
     pub balance: u64,
     pub balance_reads: u64,
+    /// `balance` fails.
+    pub balance_down: bool,
     /// `verify` transactions land, but their status stays pending.
     pub hide_verifies: bool,
     pub block_height: u64,
@@ -149,6 +151,7 @@ pub struct FakeState {
     pub falcon_key_fetches: usize,
     /// Number of `stake_set` calls.
     pub stake_set_fetches: usize,
+    pub slot_fetches: usize,
 }
 
 impl FakeChain {
@@ -176,6 +179,7 @@ impl FakeChain {
                 unknown_slot_hashes: HashSet::new(),
                 balance: 0,
                 balance_reads: 0,
+                balance_down: false,
                 hide_verifies: false,
                 block_height: 0,
                 blockhashes: 0,
@@ -184,6 +188,7 @@ impl FakeChain {
                 fail_falcon_key: false,
                 falcon_key_fetches: 0,
                 stake_set_fetches: 0,
+                slot_fetches: 0,
             }),
         }
     }
@@ -594,7 +599,10 @@ impl FakeState {
 
 impl Chain for FakeChain {
     async fn slot(&self) -> Result<u64> {
-        Ok(self.with(|s| s.slot))
+        Ok(self.with(|s| {
+            s.slot_fetches += 1;
+            s.slot
+        }))
     }
 
     async fn epoch_of(&self, slot: u64) -> Result<u64> {
@@ -736,10 +744,11 @@ impl Chain for FakeChain {
     }
 
     async fn balance(&self, _addr: &Pubkey) -> Result<u64> {
-        Ok(self.with(|s| {
+        self.with(|s| {
             s.balance_reads += 1;
-            s.balance
-        }))
+            anyhow::ensure!(!s.balance_down, "rpc down");
+            Ok(s.balance)
+        })
     }
 }
 

@@ -343,8 +343,9 @@ async fn get_checkpoint<C: Chain>(
     }
 }
 
-/// 503 when RPC showed no new slot for `slot_stale_after`, or the payer is
-/// under `low_balance_lamports`; the body says which.
+/// 503 when RPC showed no new slot for `slot_stale_after`, or the payer's
+/// balance was never read or is under `low_balance_lamports`; the body says
+/// which.
 async fn health<C: Chain>(AxState(app): AxState<Arc<App<C>>>) -> Response {
     let unhealthy =
         |reason: String| (StatusCode::SERVICE_UNAVAILABLE, reason + "\n").into_response();
@@ -360,12 +361,15 @@ async fn health<C: Chain>(AxState(app): AxState<Arc<App<C>>>) -> Response {
         Some(_) => {}
     }
     if let Some(payer) = &app.payer {
-        // A failed read is left to the slot check: RPC that stays down goes
-        // red there.
-        if let Some(b) = app.state.payer_balance(&app.chain, &payer.pubkey()).await {
-            let low = app.state.cfg().low_balance_lamports;
-            if b < low {
-                return unhealthy(format!("payer balance {b} lamports is below {low}"));
+        // Once read, a failed read is left to the slot check: RPC that stays
+        // down goes red there.
+        match app.state.payer_balance(&app.chain, &payer.pubkey()).await {
+            None => return unhealthy("payer balance not read yet".into()),
+            Some(b) => {
+                let low = app.state.cfg().low_balance_lamports;
+                if b < low {
+                    return unhealthy(format!("payer balance {b} lamports is below {low}"));
+                }
             }
         }
     }

@@ -646,7 +646,7 @@ Endpoints (errors are `{"code": "<Code>", "message": "..."}`):
 | `GET /v1/latest` | 200 `{slot, quorum, message_hash}` (the onchain `Latest`; slot 0 before the first quorum); 404 `Latest` not initialized; 503 RPC down |
 | `GET /v1/checkpoints/{slot}` | 200 `{slot, message_hash, bank_hash, signed_stake, locked_stake, signers, total_stake, state}`; `state` is `pending` (below 60%), `final_offchain` (verified signatures hold 60%), `finalized` (`Latest` is or was its quorum), `superseded` (`Latest` reached the slot with another bank hash, or passed it) or `expired` (given up after repeated failed finalizations, or its quorum can no longer be opened: more than 448 slots old, or `open` failed `UnknownSlotHash`); `locked_stake` counts signers whose key has BLS recovery off and no re-registration pending; 404 no candidate |
 | `GET /v1/stream` | Server-Sent Events: one `checkpoint` event at once per state change, and per stake change at most every 200 ms per candidate (the last value is always sent); `data` is `{slot, message_hash, bank_hash, state, signed_stake, locked_stake, total_stake, signers, tx?}`, `tx` being the finalizing transaction once known. Keep-alive every 15 s; a subscriber more than 1,024 events behind skips the ones it missed |
-| `GET /health`, `GET /metrics` | `ok`, or 503 with the reason when RPC showed no new slot for 60 s or the payer is below `low_balance_lamports`; Prometheus text |
+| `GET /health`, `GET /metrics` | `ok`, or 503 with the reason when RPC showed no new slot for 60 s or the payer's balance is unread or below `low_balance_lamports`; Prometheus text |
 
 Metrics (`afterglow_coordinator_*`): `attestations_accepted_total`,
 `attestations_rejected_total{code}`, `falcon_key_refetches_total`,
@@ -849,6 +849,11 @@ alone), rustfmt on every crate except `program/`,
 the IDL check, a compile check of the Firedancer tap against the headers of the
 pinned Firedancer commit (no link), shellcheck on the scripts, both
 `install.sh --dry-run`s and `systemd-analyze verify` on the units.
+
+## Deploying the services
+
+The coordinator and the API are released and deployed separately, per network:
+see [`k8s/README.md`](k8s/README.md).
 
 ## Deployments
 
