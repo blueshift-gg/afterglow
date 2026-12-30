@@ -150,11 +150,19 @@ checkpoint: its last block. With blocks 62 and 65 and none between, 62 is
 signed; a window without blocks has no checkpoint. The closing block must
 itself be in `SlotHashes`, which delays each signature by about one block.
 
-**Restarts and gaps.** A new install signs only windows that close after it
-started. A restarted sidecar resumes from the last slot it signed (`<vote>.slot`
-below), so it also signs windows that closed while it was down. `SlotHashes`
-holds 512 entries: windows that closed further back than that, while the
-sidecar or its RPC was down, are not signed, and the sidecar logs a warning.
+**Sessions.** The sidecar signs only blocks it watched its node replay. A
+session starts when the sidecar starts and again after any failed poll; its
+first poll sets a baseline and signs nothing. After that, a window is signed
+only if both its checkpoint and the block that closes it are newer than the
+baseline. A node booted from a snapshot holds up to 512 `SlotHashes` entries
+it never computed, and nothing over RPC says where they end, so windows that
+closed while the sidecar or its node was down are never signed: a restart
+costs a few checkpoints, never a signature over a hash the node did not
+compute.
+
+**Rooted check.** Before signing, the sidecar also asks `getBlocks` at
+`finalized` commitment whether the node rooted both the checkpoint and the
+closing block. If not, it signs nothing that poll and retries on the next.
 
 **Point `rpc` at your own node.** The sidecar signs what that node calls
 finalized; anyone else's node could have you sign another chain. It reads the
