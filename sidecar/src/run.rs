@@ -39,8 +39,8 @@ pub struct Metrics {
     pub posts_stale: AtomicU64,
     /// Failed delivery attempts (each retry counts).
     pub posts_failed: AtomicU64,
-    /// Attestations dropped because they became `CANDIDATE_LIFETIME` (448)
-    /// slots old.
+    /// Attestations dropped because they became `SIDECAR_EXPIRY_SLOTS` (416)
+    /// slots behind the finalized tip (`CANDIDATE_LIFETIME` less 32).
     pub posts_expired: AtomicU64,
     pub last_root_slot: AtomicU64,
     /// Unix time of the last root, milliseconds; 0 = none yet.
@@ -96,7 +96,7 @@ impl Metrics {
             (
                 "posts_expired",
                 "counter",
-                "Attestations dropped after 448 slots (CANDIDATE_LIFETIME).",
+                "Attestations dropped 416 slots behind the finalized tip (CANDIDATE_LIFETIME - 32).",
                 &self.posts_expired,
             ),
             (
@@ -235,7 +235,7 @@ pub async fn run_loop(
                     tracing::warn!(
                         slot,
                         newest,
-                        "checkpoint already 448 slots old; not signing"
+                        "checkpoint already 416 slots behind the finalized tip; not signing"
                     );
                 }
                 !old

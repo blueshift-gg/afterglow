@@ -256,8 +256,12 @@ or the sidecar does not start. The key file and `<vote>.slot.lock` are locked
 while the sidecar runs, so a second sidecar on the same key, or with another
 key for the same vote in the same directory, is refused. A 2xx or 409
 (already stored) counts as accepted. Transport errors, 5xx, 408, 425 and 429
-are retried with backoff until the checkpoint is 448 slots old. Any other 4xx
-is a permanent rejection: it is logged at error level and not retried.
+are retried with backoff until the checkpoint is 416 slots behind the
+finalized tip (448, `CANDIDATE_LIFETIME`, less the 32 slots by which the
+finalized slot trails the processed one the coordinator counts). A 422
+`NotNewerThanLatest` or `TooOld` means the coordinator already has it or has
+moved past it: it is logged at info level and counted in `posts_stale`. Any
+other 4xx is a permanent rejection: it is logged at error level and not retried.
 
 ```sh
 cargo build --release -p afterglow-sidecar
@@ -354,7 +358,7 @@ restart, not counted as rejected), `posts_expired`,
 advanced in 30 s, or if checkpoints have waited on the rooted check for
 120 s without one passing (`rooted check failing for <n>s`).
 
-The sidecar keeps every attestation it posted for 448 slots, also in
+The sidecar keeps every attestation it posted for 416 slots (finalized tip), also in
 `<vote>.posts.json` beside the slot record, so they survive its own restart
 (an unreadable file is ignored with a warning). When the coordinator answers
 with a `boot_id` it has not seen before (it restarted and lost its in-memory
@@ -412,7 +416,7 @@ closes the quorums it opened (rent back to the payer): one that lost its slot
 submits registrations and key actions for validators after checking
 everything the program would check. State is in memory. Every answer to
 `POST /v1/attestations` carries a `boot_id`, random per process, and a
-sidecar that sees a new one re-posts the signatures it holds for the last 448
+sidecar that sees a new one re-posts the signatures it holds for the last 416
 slots. Sidecars also poll `GET /v1/boot`, so they re-post within a poll of
 the restart, before the next window's checkpoint competes with the one that
 was being collected (see [Live runs](#runs-for-the-split-design-2026-12-30)).

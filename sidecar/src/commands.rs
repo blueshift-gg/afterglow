@@ -152,7 +152,7 @@ pub async fn status(cfg: &crate::config::Config) -> Result<String> {
 const STATUS_CHECKPOINTS: usize = 16;
 
 /// The newest checkpoint this sidecar signed (among the posts it keeps, the
-/// last 448 slots) that the coordinator reports `finalized` with the same
+/// last 416 slots) that the coordinator reports `finalized` with the same
 /// message: its slot, `none yet`, or `unknown` when the coordinator could
 /// not be reached. Never fails. The coordinator only knows candidates it
 /// holds in memory (448 slots, since its last start), so an older

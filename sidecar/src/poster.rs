@@ -18,7 +18,7 @@ use crate::run::Metrics;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PostOutcome {
     Accepted,
-    /// Gave up: the slot became [`CANDIDATE_LIFETIME`] old before the coordinator
+    /// Gave up: the slot became [`SIDECAR_EXPIRY_SLOTS`] old before the coordinator
     /// accepted it.
     Expired,
     /// The coordinator permanently rejected it (4xx other than 408/409/425/429).
@@ -37,6 +37,13 @@ pub fn retryable(status: reqwest::StatusCode) -> bool {
     status.is_server_error() || matches!(status.as_u16(), 408 | 425 | 429)
 }
 
+/// Slots behind the finalized tip at which the sidecar gives up on a post.
+/// The coordinator counts [`CANDIDATE_LIFETIME`] slots against the processed
+/// slot, which runs about 32 slots ahead of the finalized slot the sidecar
+/// sees. Counting the full lifetime against finalized would keep posts the
+/// coordinator already refuses, so the sidecar expires 32 slots earlier.
+pub const SIDECAR_EXPIRY_SLOTS: u64 = CANDIDATE_LIFETIME - 32;
+
 /// Whether a 422 body (`{"code": ..}`) says the attestation is stale: at or
 /// below the coordinator's `Latest`, or too old to open. Expected for most
 /// kept posts re-sent after a coordinator restart.
@@ -50,18 +57,18 @@ fn is_stale(body: &str) -> bool {
 }
 
 /// True if an attestation for `slot` is too old to send when the newest
-/// finalized slot is `tip`: [`CANDIDATE_LIFETIME`] slots behind it (the
-/// coordinator stops accepting and opening it, as `open` needs the slot in
-/// the cluster's 512-slot SlotHashes).
+/// finalized slot is `tip`: [`SIDECAR_EXPIRY_SLOTS`] slots behind it (the
+/// coordinator stops accepting and opening it by then, as `open` needs the
+/// slot in the cluster's 512-slot SlotHashes).
 pub fn expired(slot: u64, tip: u64) -> bool {
-    tip >= slot.saturating_add(CANDIDATE_LIFETIME)
+    tip >= slot.saturating_add(SIDECAR_EXPIRY_SLOTS)
 }
 
 /// POSTs attestations to `<coordinator>/v1/attestations`, one background task per
 /// checkpoint. 2xx and 409 (already stored) are success; other 4xx except
 /// 408/425/429 are permanent rejections and are not retried. Transport
 /// errors and [`retryable`] statuses are retried with exponential backoff
-/// until the coordinator accepts or the attestation's slot is [`CANDIDATE_LIFETIME`] old.
+/// until the coordinator accepts or the attestation's slot is [`SIDECAR_EXPIRY_SLOTS`] old.
 ///
 /// Every post is kept until its slot expires, in memory and (with
 /// [`Poster::with_store`]) on disk beside the slot record. The coordinator
@@ -524,14 +531,14 @@ mod tests {
         p.post(sample(slot)).unwrap();
         wait_until("retries", || async { hits.load(Relaxed) >= 3 }).await;
         // Still retrying one slot short of expiry.
-        tip_tx.send(slot + CANDIDATE_LIFETIME - 1).unwrap();
+        tip_tx.send(slot + SIDECAR_EXPIRY_SLOTS - 1).unwrap();
         let before = hits.load(Relaxed);
         wait_until("retry near expiry", || async {
             hits.load(Relaxed) > before
         })
         .await;
 
-        tip_tx.send(slot + CANDIDATE_LIFETIME).unwrap();
+        tip_tx.send(slot + SIDECAR_EXPIRY_SLOTS).unwrap();
         let task = p.tasks.remove(&slot).unwrap();
         let out = tokio::time::timeout(Duration::from_secs(5), task)
             .await
@@ -812,8 +819,8 @@ mod tests {
             p.post(sample(slot)).unwrap();
             delivered(&mut p, slot).await;
         }
-        // 63 is CANDIDATE_LIFETIME slots old by now, 127 is not.
-        tip_tx.send(63 + CANDIDATE_LIFETIME).unwrap();
+        // 63 is SIDECAR_EXPIRY_SLOTS slots old by now, 127 is not.
+        tip_tx.send(63 + SIDECAR_EXPIRY_SLOTS).unwrap();
         *boot.lock().unwrap() = "b".into();
         p.post(sample(700)).unwrap();
         delivered(&mut p, 700).await;
@@ -978,7 +985,7 @@ mod tests {
 
     #[test]
     fn expiry_boundary() {
-        assert!(!expired(100, 100 + CANDIDATE_LIFETIME - 1));
-        assert!(expired(100, 100 + CANDIDATE_LIFETIME));
+        assert!(!expired(100, 100 + SIDECAR_EXPIRY_SLOTS - 1));
+        assert!(expired(100, 100 + SIDECAR_EXPIRY_SLOTS));
     }
 }
