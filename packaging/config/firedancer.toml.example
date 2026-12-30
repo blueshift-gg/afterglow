@@ -1,0 +1,48 @@
+# afterglow-firedancer config: /etc/afterglow/firedancer.toml (root:<the
+# validator's group>, 0640). `afterglow-firedancer check` verifies all of
+# it; `afterglow-firedancer run` (the systemd unit) signs with it.
+#
+# Checkpoints come from afterglow-fd-tap, always run from
+# /usr/local/libexec/afterglow/afterglow-fd-tap (root-owned, built at the
+# validator's exact Firedancer commit; scripts/install.sh puts it there).
+# No config key moves it.
+#
+# The Afterglow program is Afterg1owgMvi2UpoXsuQUsFYPEXR7MXJQfv3T5B1xGQ on
+# every cluster. Pick yours:
+#
+#   cluster       genesis_hash                                  public RPC
+#   mainnet-beta  5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d  https://api.mainnet-beta.solana.com
+#   devnet        EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG  https://api.devnet.solana.com
+#   testnet       4uhcVJyU9pJkvQyS88uRDiswHXSCkY3zQawwpjk2NsNY  https://api.testnet.solana.com
+#   edgenet       AE5oKD8UMTERYvmqBFaUepp6YFXUHzaeZfsxm4swKqFC  https://edgenet.solana.com
+
+# The Afterglow coordinator for your cluster (http or https).
+coordinator = "https://coordinator.example.com"
+
+# Your vote account (base58).
+vote = "REPLACE_WITH_YOUR_VOTE_ACCOUNT"
+
+# Falcon-512 secret key; the public key is beside it at falcon.key.pub. The
+# directory must be writable by the service (it runs as the validator's
+# user): the slot record (<vote>.slot), kept posts and the lock live there.
+#   sudo -u <validator user> afterglow-firedancer keygen --out /var/lib/afterglow/falcon.key
+falcon_key = "/var/lib/afterglow/falcon.key"
+
+# Your cluster's genesis hash (table above). The tap hashes the validator's
+# own genesis.bin; a mismatch stops the sidecar.
+genesis_hash = "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG"
+
+# The validator's own Firedancer config. It names the workspace and the
+# genesis the tap reads, so it must be owned by root or the validator's
+# user and writable by its owner only, as must every directory above it;
+# the sidecar refuses it otherwise.
+fd_config_path = "/etc/firedancer/config.toml"
+
+# Optional: any RPC of the cluster (table above). Only the FalconKey alarm
+# (pending re-registration, key mismatch) and `status` read it; nothing
+# signed comes from it. Without it `check` reports the registration as
+# unknown.
+# rpc = "https://api.devnet.solana.com"
+
+# /health and /metrics (this default; keep it off the public interface).
+metrics_bind = "127.0.0.1:9464"

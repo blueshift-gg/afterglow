@@ -1,0 +1,39 @@
+# afterglow-firedancer: the Afterglow sidecar next to a Firedancer validator.
+# Installed by scripts/install.sh firedancer (as
+# /etc/systemd/system/afterglow-firedancer.service), which sets User= and
+# Group= to the validator's user (the `user` in its Firedancer config).
+[Unit]
+Description=Afterglow sidecar for Firedancer (Falcon-512 checkpoint signer)
+Documentation=https://github.com/blueshift-gg/afterglow#operator-guide
+Wants=network-online.target
+# EDIT: name your validator's unit here (firedancer.service is a
+# placeholder), then `systemctl daemon-reload`. Ordering only: the sidecar
+# restarts its tap, with backoff, until the validator is up.
+After=network-online.target firedancer.service
+
+[Service]
+Type=simple
+# The validator's user, never root: the tap reads the validator's hugetlbfs
+# workspace files, which that user can read. The tap itself is root-owned.
+User=firedancer
+Group=firedancer
+ExecStart=/usr/local/bin/afterglow-firedancer run --config /etc/afterglow/firedancer.toml
+Environment=RUST_LOG=info
+Restart=always
+RestartSec=5
+# The key, the slot record (<vote>.slot), kept posts and the lock. The
+# hugetlbfs mounts stay readable under ProtectSystem=strict: the tap maps
+# them read-only.
+ReadWritePaths=/var/lib/afterglow
+NoNewPrivileges=yes
+ProtectSystem=strict
+# If the validator's config or ledger (genesis.bin) is under /home, use
+# ProtectHome=read-only (install.sh does when it finds them there).
+ProtectHome=yes
+PrivateTmp=yes
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=afterglow-firedancer
+
+[Install]
+WantedBy=multi-user.target

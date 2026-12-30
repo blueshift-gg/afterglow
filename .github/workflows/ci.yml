@@ -62,12 +62,19 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
+      # Alone, each binary builds the sidecar library with only its own
+      # checkpoint source (the workspace build turns both on).
+      - name: Clippy (afterglow-agave alone)
+        run: cargo clippy -p afterglow-agave --all-targets -- -D warnings
+      - name: Clippy (afterglow-firedancer alone)
+        run: cargo clippy -p afterglow-firedancer --all-targets -- -D warnings
       # program/ is not rustfmt-clean (by decision), so it is left out.
       - name: Rustfmt (every crate except program/)
         run: >
           cargo fmt --check
           -p afterglow -p afterglow-core -p afterglow-client
-          -p afterglow-coordinator -p afterglow-sidecar -p afterglow-loadgen
+          -p afterglow-coordinator -p afterglow-sidecar -p afterglow-agave
+          -p afterglow-firedancer -p afterglow-loadgen
 
   idl:
     runs-on: ubuntu-latest
@@ -144,3 +151,17 @@ jobs:
       # SC2086, SC2016) do not.
       - name: ShellCheck
         run: find scripts firedancer-tap -name '*.sh' -print0 | xargs -0 shellcheck --severity=warning
+      - name: install.sh --dry-run
+        run: |
+          scripts/install.sh agave --dry-run
+          scripts/install.sh firedancer --fd-src /opt/firedancer --user firedancer --dry-run
+      # The packaged units, with ExecStart on a binary that exists here and
+      # their users created: systemd-analyze then checks every directive.
+      - name: systemd-analyze verify (units)
+        run: |
+          sudo useradd --system afterglow
+          sudo useradd --system firedancer
+          for u in packaging/systemd/*.service; do
+            sed 's|^ExecStart=[^ ]*|ExecStart=/bin/true|' "$u" >"$RUNNER_TEMP/$(basename "$u")"
+          done
+          systemd-analyze verify "$RUNNER_TEMP"/afterglow-*.service

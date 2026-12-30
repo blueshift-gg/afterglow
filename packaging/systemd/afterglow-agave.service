@@ -1,0 +1,31 @@
+# afterglow-agave: the Afterglow sidecar next to an Agave validator.
+# Installed by scripts/install.sh agave (as /etc/systemd/system/afterglow-agave.service).
+[Unit]
+Description=Afterglow sidecar for Agave (Falcon-512 checkpoint signer)
+Documentation=https://github.com/blueshift-gg/afterglow#operator-guide
+Wants=network-online.target
+# EDIT: name your validator's unit here (solana-validator.service is a
+# placeholder), then `systemctl daemon-reload`. Ordering only: the sidecar
+# waits out a stopped node by itself.
+After=network-online.target solana-validator.service
+
+[Service]
+Type=simple
+User=afterglow
+Group=afterglow
+ExecStart=/usr/local/bin/afterglow-agave run --config /etc/afterglow/agave.toml
+Environment=RUST_LOG=info
+Restart=always
+RestartSec=5
+# The key, the slot record (<vote>.slot), kept posts and the lock.
+ReadWritePaths=/var/lib/afterglow
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=afterglow-agave
+
+[Install]
+WantedBy=multi-user.target
