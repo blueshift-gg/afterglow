@@ -117,7 +117,9 @@ pub fn set_bls_recovery(vote: &Pubkey, enabled: bool, sig: &[u8; FALCON_SIG_LEN]
 /// is the epoch-stakes `current` or `previous` account
 /// ([`afterglow::stakes::STAKES_CURRENT`] / [`afterglow::stakes::STAKES_PREVIOUS`]),
 /// whichever holds the epoch of the message's slot. Fails `Superseded` unless
-/// the message's slot is newer than `Latest.slot`.
+/// the message's slot is newer than `Latest.slot`, and `UnknownSlotHash` (25)
+/// unless this cluster's SlotHashes sysvar holds the message's
+/// `(slot, bank_hash)`: send it while the slot is among the newest 512.
 pub fn open(payer: &Pubkey, table: &Pubkey, message: &[u8; MESSAGE_LEN]) -> Instruction {
     ix(
         vec![

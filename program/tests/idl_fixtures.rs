@@ -17,7 +17,12 @@ use solana_pubkey::Pubkey;
 
 #[test]
 fn write_idl_fixtures() {
-    let m = mollusk();
+    let mut m = mollusk();
+    // This cluster's SlotHashes holds the opened message's (64, 0xab..).
+    m.sysvars_mut().slot_hashes =
+        solana_slot_hashes::SlotHashes::new(&[
+            (64, solana_hash::Hash::new_from_array([0xab; 32])).into()
+        ]);
     let voter = Keypair::new();
     let bls = bls_keypair(&voter);
     let vote = Pubkey::new_unique();

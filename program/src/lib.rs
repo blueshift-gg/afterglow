@@ -71,6 +71,10 @@ pub enum Error {
     /// The quorum's slot is at or below `Latest.slot`: it can no longer be
     /// opened, or collect signatures unless it is already final.
     Superseded,
+    /// `open`: this cluster's SlotHashes sysvar has no entry for the
+    /// message's slot, or holds another bank hash for it (another cluster's
+    /// message, a fork that lost, or a slot older than the 512 kept).
+    UnknownSlotHash,
 }
 
 impl From<Error> for ProgramError {
@@ -95,5 +99,16 @@ pub fn process(program_id: &Address, accounts: &mut [AccountView], data: &[u8]) 
         Some((&INIT_LATEST, rest)) => quorum::init_latest(program_id, accounts, rest),
         Some((&EMIT, rest)) => event::process_emit(accounts, rest),
         _ => Err(Error::BadInstruction.into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn unknown_slot_hash_code_matches_shared_constant() {
+        assert_eq!(
+            super::Error::UnknownSlotHash as u32,
+            afterglow::ERR_UNKNOWN_SLOT_HASH
+        );
     }
 }

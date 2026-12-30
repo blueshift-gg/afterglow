@@ -288,7 +288,8 @@ const instructions = [
     'whichever holds the epoch of the message slot.',
     `The message must be ${MESSAGE_LEN} bytes and start with "afterglow-attestation" || version 2.`,
     'The quorum PDA is ["quorum", slot LE, sha256(message)].',
-    'Fails Superseded unless the message slot is newer than latest.slot.',
+    'Fails Superseded unless the message slot is newer than latest.slot, and UnknownSlotHash unless this',
+    'cluster\'s SlotHashes sysvar holds the message\'s (slot, bank hash) (read with sol_get_sysvar, no account).',
   ], [
     payer('Pays rent and receives it back on close.'),
     instructionAccountNode({ name: 'quorum', isSigner: false, isWritable: true }),
@@ -383,6 +384,7 @@ const errors = [
   ['notOwned', 'The account is not owned by this program'],
   ['alreadyInitialized', 'The account is already initialized'],
   ['superseded', 'The quorum slot is at or below latest.slot'],
+  ['unknownSlotHash', 'The SlotHashes sysvar has no entry for the message slot, or holds another bank hash for it'],
 ].map(([name, message], code) => errorNode({ name, code, message }));
 
 const root = rootNode(

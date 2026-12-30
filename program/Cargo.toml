@@ -35,6 +35,8 @@ solana-keypair = "4"
 solana-program-error = "3"
 solana-pubkey = { version = "4.1", features = ["curve25519"] }
 solana-signer = "4"
+solana-slot-hashes = "4"
+solana-hash = "4"
 solana-vote-interface = "10"
 # Agave 4.5 bumped solana-message to 6 in a minor release, which breaks
 # mollusk-svm 0.18 (built against solana-message 5). Hold the Agave runtime

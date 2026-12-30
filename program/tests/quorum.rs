@@ -2,7 +2,7 @@
 
 mod common;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use afterglow::{FinalizedEvent, Latest, Quorum, SignedEvent, MESSAGE_LEN};
 use common::*;
@@ -11,8 +11,10 @@ use mollusk_svm::result::InstructionResult;
 use mollusk_svm::Mollusk;
 use solana_account::Account;
 use solana_falcon512::Falcon512Pubkey;
+use solana_hash::Hash;
 use solana_instruction::{AccountMeta, Instruction};
 use solana_pubkey::Pubkey;
+use solana_slot_hashes::SlotHashes;
 
 type Sk = pqcrypto_falcon::falcon512::SecretKey;
 
@@ -191,6 +193,9 @@ struct Env {
     /// epoch 0 (the epoch of every slot used below).
     table: Pubkey,
     latest: Pubkey,
+    /// This cluster's SlotHashes, slot -> bank hash (written to Mollusk's
+    /// sysvar newest first).
+    slot_hashes: BTreeMap<u64, [u8; 32]>,
 }
 
 impl Env {
@@ -222,11 +227,37 @@ impl Env {
             vals,
             table: CURRENT,
             latest: latest_pda().0,
+            slot_hashes: BTreeMap::new(),
         };
+        env.set_slot_hashes(&[(0, [0; 32])]);
         env.set_stakes(CURRENT, 0);
         let r = env.run(&init_latest_ix(&env.payer, &env.latest));
         assert!(r.program_result.is_ok(), "{:?}", r.program_result);
         env
+    }
+
+    /// Replaces SlotHashes with `entries`.
+    fn set_slot_hashes(&mut self, entries: &[(u64, [u8; 32])]) {
+        self.slot_hashes = entries.iter().copied().collect();
+        self.sync_slot_hashes();
+    }
+
+    /// Records `msg`'s `(slot, bank_hash)` in SlotHashes, replacing any
+    /// other hash at that slot.
+    fn know(&mut self, msg: &[u8; MESSAGE_LEN]) {
+        let slot = u64::from_le_bytes(msg[54..62].try_into().unwrap());
+        self.slot_hashes
+            .insert(slot, msg[62..94].try_into().unwrap());
+        self.sync_slot_hashes();
+    }
+
+    fn sync_slot_hashes(&mut self) {
+        let entries: Vec<_> = self
+            .slot_hashes
+            .iter()
+            .map(|(&s, h)| (s, Hash::new_from_array(*h)).into())
+            .collect();
+        self.m.sysvars_mut().slot_hashes = SlotHashes::new(&entries);
     }
 
     /// Writes the validator set as the stake account at `key` for `epoch`.
@@ -281,7 +312,10 @@ impl Env {
         self.open_with(msg, &table)
     }
 
+    /// Opens the quorum for `msg` against `table`, first recording `msg`'s
+    /// `(slot, bank_hash)` in SlotHashes.
     fn open_with(&mut self, msg: &[u8; MESSAGE_LEN], table: &Pubkey) -> Pubkey {
+        self.know(msg);
         let slot = u64::from_le_bytes(msg[54..62].try_into().unwrap());
         let q = quorum_pda(slot, msg).0;
         let ix = open_ix(&self.payer, &q, table, &self.latest, msg);
@@ -438,6 +472,7 @@ fn open_twice_fails() {
 fn open_rejects_slot_mismatch() {
     let mut env = Env::new(&small_stakes(), 0);
     let msg = message(64, 1);
+    env.know(&msg);
     let wrong = quorum_pda(65, &msg).0;
     let ix = open_ix(&env.payer, &wrong, &env.table, &env.latest, &msg);
     let r = env.run(&ix);
@@ -495,6 +530,7 @@ fn open_rejects_empty_stakes() {
     let mut env = Env::new(&small_stakes(), 0);
     env.zero_stakes(PREVIOUS);
     let msg = message(64, 1);
+    env.know(&msg);
     let ix = open_ix(
         &env.payer,
         &quorum_pda(64, &msg).0,
@@ -512,6 +548,7 @@ fn open_rejects_zero_total_stake() {
     let mut env = Env::new(&small_stakes(), 0);
     env.accounts.get_mut(&CURRENT).unwrap().data[8..16].fill(0);
     let msg = message(64, 1);
+    env.know(&msg);
     let ix = open_ix(
         &env.payer,
         &quorum_pda(64, &msg).0,
@@ -527,6 +564,7 @@ fn open_rejects_table_of_other_epoch() {
     let mut env = Env::new(&small_stakes(), 0);
     env.set_stakes(PREVIOUS, 1);
     let msg = message(64, 1);
+    env.know(&msg);
     let ix = open_ix(
         &env.payer,
         &quorum_pda(64, &msg).0,
@@ -543,6 +581,7 @@ fn open_rejects_table_not_owned_by_epoch_stakes() {
     let mut env = Env::new(&small_stakes(), 0);
     env.accounts.get_mut(&CURRENT).unwrap().owner = PROGRAM;
     let msg = message(64, 1);
+    env.know(&msg);
     let ix = open_ix(
         &env.payer,
         &quorum_pda(64, &msg).0,
@@ -561,6 +600,7 @@ fn open_rejects_stakes_not_at_current_or_previous() {
     let fake = Pubkey::new_unique();
     env.set_stakes(fake, 0);
     let msg = message(64, 1);
+    env.know(&msg);
     let ix = open_ix(
         &env.payer,
         &quorum_pda(64, &msg).0,
@@ -579,6 +619,7 @@ fn open_rejects_truncated_stakes() {
     let acc = env.accounts.get_mut(&CURRENT).unwrap();
     acc.data.truncate(24 + 40 * 8 - 1);
     let msg = message(64, 1);
+    env.know(&msg);
     let ix = open_ix(
         &env.payer,
         &quorum_pda(64, &msg).0,
@@ -687,6 +728,7 @@ fn open_uses_epoch_schedule() {
     env.set_stakes(CURRENT, 2);
     env.set_stakes(PREVIOUS, 1);
     let msg = message(1_000_000, 1);
+    env.know(&msg);
     let q = quorum_pda(1_000_000, &msg).0;
     assert_err(
         &env.run(&open_ix(&env.payer, &q, &PREVIOUS, &env.latest, &msg)),
@@ -706,6 +748,7 @@ fn open_uses_epoch_schedule() {
         env.set_stakes(CURRENT, epoch);
         env.set_stakes(PREVIOUS, epoch + 1);
         let msg = message(slot, 2);
+        env.know(&msg);
         let q = quorum_pda(slot, &msg).0;
         assert_err(
             &env.run(&open_ix(&env.payer, &q, &PREVIOUS, &env.latest, &msg)),
@@ -987,6 +1030,104 @@ fn open_rejects_fake_latest() {
     assert_err(&env.run(&ix), Error::WrongPda);
 }
 
+fn open_raw(env: &mut Env, msg: &[u8; MESSAGE_LEN]) -> InstructionResult {
+    let slot = u64::from_le_bytes(msg[54..62].try_into().unwrap());
+    let ix = open_ix(
+        &env.payer,
+        &quorum_pda(slot, msg).0,
+        &env.table,
+        &env.latest,
+        msg,
+    );
+    env.run(&ix)
+}
+
+#[test]
+fn open_accepts_slot_hash_present() {
+    let mut env = Env::new(&small_stakes(), 0);
+    env.set_slot_hashes(&[(66, [6; 32]), (65, [5; 32]), (64, [1; 32]), (63, [3; 32])]);
+    let r = open_raw(&mut env, &message(64, 1));
+    assert!(r.program_result.is_ok(), "{:?}", r.program_result);
+}
+
+/// Slot 64 was skipped on this cluster (or the message is another
+/// cluster's): no entry.
+#[test]
+fn open_rejects_unknown_slot() {
+    let mut env = Env::new(&small_stakes(), 0);
+    env.set_slot_hashes(&[(66, [6; 32]), (65, [5; 32]), (63, [3; 32]), (62, [2; 32])]);
+    assert_err(&open_raw(&mut env, &message(64, 1)), Error::UnknownSlotHash);
+    // Newer than the newest entry.
+    assert_err(&open_raw(&mut env, &message(67, 1)), Error::UnknownSlotHash);
+}
+
+#[test]
+fn open_rejects_wrong_bank_hash() {
+    let mut env = Env::new(&small_stakes(), 0);
+    env.set_slot_hashes(&[(65, [5; 32]), (64, [2; 32]), (63, [3; 32])]);
+    assert_err(&open_raw(&mut env, &message(64, 1)), Error::UnknownSlotHash);
+}
+
+/// 512 entries with irregular skips: every listed slot (newest, oldest and
+/// deep ones) is found, every skipped one is not.
+#[test]
+fn open_finds_slot_with_skips() {
+    let mut env = Env::new(&small_stakes(), 0);
+    // Skip slots by a mixed pattern, including a run of 40.
+    let mut entries = Vec::new();
+    let mut slot = 100_000u64;
+    let mut skipped = Vec::new();
+    while entries.len() < 512 {
+        let skip = slot.is_multiple_of(7) || slot % 11 == 3 || (99_600..99_640).contains(&slot);
+        if skip {
+            skipped.push(slot);
+        } else {
+            entries.push((slot, [(slot % 251) as u8; 32]));
+        }
+        slot -= 1;
+    }
+    env.set_slot_hashes(&entries);
+    let mut max_cu = 0;
+    for i in [0usize, 1, 2, 100, 255, 300, 400, 448, 500, 510, 511] {
+        let (s, h) = entries[i];
+        let r = open_raw(&mut env, &message(s, h[0]));
+        assert!(
+            r.program_result.is_ok(),
+            "index {i}: {:?}",
+            r.program_result
+        );
+        // A wrong hash at the same slot fails right after the same search,
+        // before the PDA work: its cost is the check's.
+        let bad = open_raw(&mut env, &message(s, h[0] ^ 1));
+        assert_err(&bad, Error::UnknownSlotHash);
+        max_cu = max_cu.max(bad.compute_units_consumed);
+    }
+    // A slot newer than the newest entry: rejected after the first read.
+    let msg = message(entries[0].0 + 1, 1);
+    let base = open_raw(&mut env, &msg).compute_units_consumed;
+    println!("open's SlotHashes check with skips: max {max_cu} CU vs {base} CU for one read");
+    assert!(max_cu - base < 5_000);
+    for &s in skipped.iter().step_by(7) {
+        assert_err(&open_raw(&mut env, &message(s, 1)), Error::UnknownSlotHash);
+    }
+}
+
+#[test]
+fn open_rejects_slot_older_than_slot_hashes() {
+    let mut env = Env::new(&small_stakes(), 0);
+    let entries: Vec<_> = (0..512u64).map(|i| (10_000 - i, [1; 32])).collect();
+    env.set_slot_hashes(&entries);
+    // The oldest entry is 9,489; 9,488 has aged out.
+    assert!(open_raw(&mut env, &message(9_489, 1))
+        .program_result
+        .is_ok());
+    assert_err(
+        &open_raw(&mut env, &message(9_488, 1)),
+        Error::UnknownSlotHash,
+    );
+    assert_err(&open_raw(&mut env, &message(64, 1)), Error::UnknownSlotHash);
+}
+
 /// A quorum opened before Latest moved past its slot can no longer collect
 /// signatures, final or not: it fails before any signature is checked.
 #[test]
@@ -1011,7 +1152,9 @@ fn verify_nonfinal_quorum_below_latest_fails_superseded() {
     assert_eq!(env.latest(|l| l.slot()), 128);
 }
 
-/// Opens A and B at 128 (different bank hashes) and finalizes A.
+/// Opens A and B at 128 (different bank hashes) and finalizes A. SlotHashes
+/// holds A's hash when A opens and B's when B opens (as across a fork
+/// switch).
 fn two_bank_hashes_at_128(env: &mut Env) -> (Pubkey, Pubkey) {
     let (ma, mb) = (message(128, 1), message(128, 2));
     let a = env.open(&ma);

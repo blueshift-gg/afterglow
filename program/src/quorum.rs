@@ -3,22 +3,25 @@
 //!
 //! Stakes and the rank -> vote mapping come from the live epoch-stakes
 //! program's `current` or `previous` account holding the message slot's
-//! epoch; bit `i` of a quorum's bitmap is rank `i` of that stake set. There
-//! are no age checks: staleness is handled offchain.
+//! epoch; bit `i` of a quorum's bitmap is rank `i` of that stake set. The
+//! only age bound is `open`'s: the message's `(slot, bank_hash)` must be in
+//! this cluster's SlotHashes (the newest 512 slots). Otherwise staleness is
+//! handled offchain.
 
 use pinocchio::{
     cpi::Seed,
     error::ProgramError,
-    sysvars::{rent::Rent, Sysvar},
+    sysvars::{get_sysvar, rent::Rent, slot_hashes::SLOTHASHES_ID, Sysvar},
     AccountView, Address, ProgramResult, Resize,
 };
 use pinocchio_system::instructions::Transfer;
 use afterglow::stakes::{StakeSet, StakesError};
 use afterglow::{
     quorum_len, FalconKey, Quorum, FALCON_SIG_LEN, LATEST_DISC, LATEST_LEN, LATEST_SEED, L_BUMP,
-    L_MESSAGE, L_MESSAGE_HASH, L_QUORUM, L_SLOT, MAX_VERIFY, MESSAGE_HEADER, MESSAGE_LEN,
-    MESSAGE_SLOT, PREPARED_LEN, QUORUM_DISC, QUORUM_SEED, Q_BITMAP, Q_BITMAP_LEN, Q_BUMP, Q_EPOCH,
-    Q_MESSAGE, Q_OPENER, Q_SIGNED, Q_SIGNERS, Q_SLOT, Q_STATUS, Q_TABLE, Q_TOTAL, THRESHOLD_BPS,
+    L_MESSAGE, L_MESSAGE_HASH, L_QUORUM, L_SLOT, MAX_VERIFY, MESSAGE_BANK_HASH, MESSAGE_HEADER,
+    MESSAGE_LEN, MESSAGE_SLOT, PREPARED_LEN, QUORUM_DISC, QUORUM_SEED, Q_BITMAP, Q_BITMAP_LEN,
+    Q_BUMP, Q_EPOCH, Q_MESSAGE, Q_OPENER, Q_SIGNED, Q_SIGNERS, Q_SLOT, Q_STATUS, Q_TABLE, Q_TOTAL,
+    THRESHOLD_BPS,
 };
 use solana_falcon512::{Falcon512PreparedPubkey, Falcon512Signature};
 
@@ -73,6 +76,64 @@ impl EpochSchedule {
                 .unwrap_or(0);
             self.first_normal_epoch + index
         }
+    }
+}
+
+/// One SlotHashes entry: `slot u64 LE ‖ hash[32]`, after a `u64 LE` count.
+const SLOT_HASH_ENTRY: usize = 40;
+
+/// Entry `index` of this cluster's SlotHashes, read with `sol_get_sysvar`.
+fn slot_hash_entry(index: u64) -> Result<[u8; SLOT_HASH_ENTRY], ProgramError> {
+    let mut e = [0u8; SLOT_HASH_ENTRY];
+    get_sysvar(&mut e, &SLOTHASHES_ID, 8 + index as usize * SLOT_HASH_ENTRY)?;
+    Ok(e)
+}
+
+/// Fails `UnknownSlotHash` unless this cluster's SlotHashes sysvar (the
+/// newest 512 `(slot, hash)` pairs, slots strictly decreasing, skipped slots
+/// absent) holds `slot` with `bank_hash`. Reads a few 40-byte entries, never
+/// the whole sysvar.
+///
+/// Entry `i` holds a slot `<= newest - i`, so `slot` can only be at an
+/// index `<= newest - slot`; that index is exact when nothing in between was
+/// skipped and is probed first. Each probe at `i` holding `s` also bounds
+/// the index from the other side: `slot` is at most `slot - s` entries
+/// before `i` (if `s < slot`) or `s - slot` after it (if `s > slot`).
+fn check_slot_hash(slot: u64, bank_hash: &[u8]) -> Result<(), ProgramError> {
+    let mut head = [0u8; 8 + SLOT_HASH_ENTRY];
+    get_sysvar(&mut head, &SLOTHASHES_ID, 0)?;
+    let len = le_u64(&head, 0);
+    let newest = le_u64(&head, 8);
+    if len == 0 || slot > newest {
+        return Err(Error::UnknownSlotHash.into());
+    }
+    let (mut lo, mut hi) = (0, (newest - slot).min(len - 1));
+    let mut i = hi;
+    loop {
+        let e = if i == 0 {
+            head[8..].try_into().unwrap()
+        } else {
+            slot_hash_entry(i)?
+        };
+        let s = le_u64(&e, 0);
+        if s == slot {
+            return if e[8..] == *bank_hash {
+                Ok(())
+            } else {
+                Err(Error::UnknownSlotHash.into())
+            };
+        }
+        if s < slot {
+            hi = i.checked_sub(1).ok_or(Error::UnknownSlotHash)?;
+            lo = lo.max(i.saturating_sub(slot - s));
+        } else {
+            lo = i + 1;
+            hi = hi.min(i.saturating_add(s - slot));
+        }
+        if lo > hi {
+            return Err(Error::UnknownSlotHash.into());
+        }
+        i = lo + (hi - lo) / 2;
     }
 }
 
@@ -182,7 +243,10 @@ pub fn init_latest(
 /// `current` or `previous` (whichever holds the slot's epoch), latest,
 /// system program. Data: the message, which must start with
 /// `MESSAGE_HEADER`. The account's address is recorded in the quorum's
-/// `table` field. Fails `Superseded` if the slot is not newer than Latest's.
+/// `table` field. Fails `Superseded` if the slot is not newer than Latest's,
+/// and `UnknownSlotHash` unless this cluster's SlotHashes sysvar holds the
+/// message's `(slot, bank_hash)`: that binds the quorum to this cluster (the
+/// program id is shared across clusters) and proves the bank hash onchain.
 pub fn open(program_id: &Address, accounts: &mut [AccountView], data: &[u8]) -> ProgramResult {
     let [payer, quorum, table, latest, _system, ..] = accounts else {
         return Err(ProgramError::NotEnoughAccountKeys);
@@ -198,6 +262,7 @@ pub fn open(program_id: &Address, accounts: &mut [AccountView], data: &[u8]) -> 
     if slot <= latest_slot(program_id, latest)? {
         return Err(Error::Superseded.into());
     }
+    check_slot_hash(slot, &data[MESSAGE_BANK_HASH..MESSAGE_BANK_HASH + 32])?;
     let hash = bls::sha256(&[data]);
     let (expected, bump) =
         Address::find_program_address(&[QUORUM_SEED, &slot_le, &hash], program_id);

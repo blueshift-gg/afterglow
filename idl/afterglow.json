@@ -931,7 +931,8 @@
           "whichever holds the epoch of the message slot.",
           "The message must be 94 bytes and start with \"afterglow-attestation\" || version 2.",
           "The quorum PDA is [\"quorum\", slot LE, sha256(message)].",
-          "Fails Superseded unless the message slot is newer than latest.slot."
+          "Fails Superseded unless the message slot is newer than latest.slot, and UnknownSlotHash unless this",
+          "cluster's SlotHashes sysvar holds the message's (slot, bank hash) (read with sol_get_sysvar, no account)."
         ],
         "optionalAccountStrategy": "programId",
         "accounts": [
@@ -1817,6 +1818,12 @@
         "name": "superseded",
         "code": 24,
         "message": "The quorum slot is at or below latest.slot"
+      },
+      {
+        "kind": "errorNode",
+        "name": "unknownSlotHash",
+        "code": 25,
+        "message": "The SlotHashes sysvar has no entry for the message slot, or holds another bank hash for it"
       }
     ]
   }

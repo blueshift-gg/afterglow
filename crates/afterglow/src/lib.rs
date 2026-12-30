@@ -138,6 +138,11 @@ pub const MESSAGE_GENESIS: usize = MESSAGE_HEADER.len();
 pub const MESSAGE_SLOT: usize = MESSAGE_GENESIS + 32;
 pub const MESSAGE_BANK_HASH: usize = MESSAGE_SLOT + 8;
 pub const MESSAGE_LEN: usize = MESSAGE_BANK_HASH + 32;
+
+/// The program's custom error `UnknownSlotHash`: `open` found no
+/// `(slot, bank_hash)` entry for the message in the cluster's SlotHashes
+/// sysvar (the newest 512 slots).
+pub const ERR_UNKNOWN_SLOT_HASH: u32 = 25;
 pub const FALCON_PK_LEN: usize = 897;
 pub const FALCON_SIG_LEN: usize = 666;
 pub const BLS_SIG_LEN: usize = 96;
