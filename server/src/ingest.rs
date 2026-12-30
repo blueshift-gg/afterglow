@@ -22,7 +22,7 @@ use crate::state::{
 /// Why an attestation was not stored. `code()` is the wire code.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reject {
-    /// Not a 126-byte Afterglow v1 message, a 666-byte signature or a
+    /// Not an Afterglow v2 message, a 666-byte signature or a
     /// base58 vote account.
     BadEncoding,
     /// The message is for another cluster.
@@ -39,7 +39,7 @@ pub enum Reject {
     NoStakeSet,
     /// The vote account is not in the epoch's stake set.
     NotStaked,
-    /// The vote account has no registered Falcon key.
+    /// The vote account has no Falcon key registered by the checkpoint slot.
     NotRegistered,
     BadSignature,
     /// This vote already signed `MAX_CANDIDATES_PER_VOTE_WINDOW` other
@@ -202,6 +202,9 @@ async fn check_and_store(
         }
         k
     };
+    if key_used.registered_slot > slot {
+        return Err(Reject::NotRegistered);
+    }
 
     // 6. Store (re-checking under the lock: another post may have raced us,
     // or the key may have changed since we verified: a new generation, even

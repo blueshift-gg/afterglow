@@ -2,8 +2,8 @@
 
 use afterglow::{
     BLS_SIG_LEN, CANCEL_REREGISTER, CLOSE, FALCON_PK_LEN, FALCON_SEED, FALCON_SIG_LEN,
-    FINISH_REREGISTER, HINTS_LEN, INIT_LATEST, LATEST_SEED, MESSAGE_LEN, OPEN, QUORUM_SEED,
-    REGISTER, REQUEST_REREGISTER, ROTATE, SET_BLS_RECOVERY, VERIFY,
+    FINISH_REREGISTER, HINTS_LEN, INIT_LATEST, LATEST_SEED, MESSAGE_LEN, MESSAGE_SLOT, OPEN,
+    QUORUM_SEED, REGISTER, REQUEST_REREGISTER, ROTATE, SET_BLS_RECOVERY, VERIFY,
 };
 use sha2::{Digest, Sha256};
 use solana_instruction::{AccountMeta, Instruction};
@@ -13,9 +13,6 @@ use crate::registration::SignedRegistration;
 
 pub const PROGRAM_ID: Pubkey = Pubkey::new_from_array(afterglow::ID);
 pub const SYSTEM_PROGRAM: Pubkey = Pubkey::new_from_array([0; 32]);
-
-/// Byte offset of the little-endian slot inside an Afterglow checkpoint message.
-pub const MESSAGE_SLOT_OFFSET: usize = 54;
 
 pub fn falcon_key_address(vote: &Pubkey) -> Pubkey {
     Pubkey::find_program_address(&[FALCON_SEED, vote.as_ref()], &PROGRAM_ID).0
@@ -33,11 +30,7 @@ pub fn latest_address() -> Pubkey {
 
 /// The slot an Afterglow checkpoint message commits to.
 pub fn message_slot(message: &[u8; MESSAGE_LEN]) -> u64 {
-    u64::from_le_bytes(
-        message[MESSAGE_SLOT_OFFSET..MESSAGE_SLOT_OFFSET + 8]
-            .try_into()
-            .unwrap(),
-    )
+    u64::from_le_bytes(message[MESSAGE_SLOT..MESSAGE_SLOT + 8].try_into().unwrap())
 }
 
 fn ix(accounts: Vec<AccountMeta>, data: Vec<u8>) -> Instruction {

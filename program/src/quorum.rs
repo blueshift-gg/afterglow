@@ -171,7 +171,7 @@ pub fn init_latest(
 
 /// Accounts: payer (signer, writable), quorum PDA (writable), epoch-stakes
 /// `current` or `previous` (whichever holds the slot's epoch), system
-/// program. Data: the 126-byte message, which must start with
+/// program. Data: the message, which must start with
 /// `MESSAGE_HEADER`. The account's address is recorded in the quorum's
 /// `table` field.
 pub fn open(program_id: &Address, accounts: &mut [AccountView], data: &[u8]) -> ProgramResult {
@@ -244,7 +244,8 @@ fn verify_falcon(msg: &[u8], prepared: &[u8; PREPARED_LEN], sig: &[u8]) -> Resul
 /// open: after a rotation the set lives in `previous`), latest (writable),
 /// then one FalconKey per item. Data: `1..=5 × (rank u16 LE ‖ signature[666])`.
 ///
-/// Ranks already signed are skipped; a bad signature fails the transaction.
+/// Ranks already signed are skipped; for the others, a bad signature or a key
+/// registered after the quorum's slot fails the transaction.
 /// Verifying after the quorum is final is allowed and adds signers. When a
 /// batch makes the quorum final and its slot is newer than Latest's, Latest
 /// records it.
@@ -295,6 +296,10 @@ pub fn verify(program_id: &Address, accounts: &mut [AccountView], data: &[u8]) -
         let (byte, bit) = (Q_BITMAP + rank / 8, 1u8 << (rank % 8));
         if qd[byte] & bit != 0 {
             continue;
+        }
+        // A key has no authority over checkpoints from before it was installed.
+        if fk.registered_slot() > slot {
+            return Err(Error::NotRegistered.into());
         }
         verify_falcon(&msg, fk.prepared_key(), &item[2..])?;
         qd[byte] |= bit;

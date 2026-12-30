@@ -286,7 +286,7 @@
               ],
               "type": {
                 "kind": "fixedSizeTypeNode",
-                "size": 126,
+                "size": 94,
                 "type": {
                   "kind": "bytesTypeNode"
                 }
@@ -411,12 +411,12 @@
               "kind": "structFieldTypeNode",
               "name": "message",
               "docs": [
-                "The finalized checkpoint message: \"afterglow-attestation\" || version 1 || genesisHash[32] || slot u64 LE ||",
-                "blockId[32] || bankHash[32]. All zero before the first quorum. Compare genesisHash with your cluster."
+                "The finalized checkpoint message: \"afterglow-attestation\" || version 2 || genesisHash[32] || slot u64 LE ||",
+                "bankHash[32]. All zero before the first quorum. Compare genesisHash with your cluster."
               ],
               "type": {
                 "kind": "fixedSizeTypeNode",
-                "size": 126,
+                "size": 94,
                 "type": {
                   "kind": "bytesTypeNode"
                 }
@@ -929,7 +929,7 @@
         "docs": [
           "Open a quorum for a checkpoint message against the epoch-stakes program's current or previous account,",
           "whichever holds the epoch of the message slot.",
-          "The message must be 126 bytes and start with \"afterglow-attestation\" || version 1.",
+          "The message must be 94 bytes and start with \"afterglow-attestation\" || version 2.",
           "The quorum PDA is [\"quorum\", slot LE, sha256(message)]."
         ],
         "optionalAccountStrategy": "programId",
@@ -1001,7 +1001,7 @@
             ],
             "type": {
               "kind": "fixedSizeTypeNode",
-              "size": 126,
+              "size": 94,
               "type": {
                 "kind": "bytesTypeNode"
               }
@@ -1021,7 +1021,8 @@
         "name": "verify",
         "docs": [
           "Verify up to 5 Falcon signatures over the quorum message. Accounts after `latest` are the signers' FalconKey",
-          "accounts in item order (remaining accounts). A batch that reaches 60% finalizes the quorum and advances Latest if newer."
+          "accounts in item order (remaining accounts). A new rank needs a key registered by the message slot.",
+          "A batch that reaches 60% finalizes the quorum and advances Latest if newer."
         ],
         "optionalAccountStrategy": "programId",
         "accounts": [
@@ -1312,7 +1313,7 @@
             "kind": "variablePdaSeedNode",
             "name": "messageHash",
             "docs": [
-              "sha256 of the 126-byte message."
+              "sha256 of the message."
             ],
             "type": {
               "kind": "fixedSizeTypeNode",
@@ -1392,7 +1393,7 @@
         "kind": "errorNode",
         "name": "notRegistered",
         "code": 7,
-        "message": "The vote account has no Falcon key"
+        "message": "The vote account has no Falcon key, or none registered by the checkpoint slot"
       },
       {
         "kind": "errorNode",

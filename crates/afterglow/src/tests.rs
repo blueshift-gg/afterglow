@@ -84,7 +84,7 @@ fn falcon_key_roundtrip() {
 fn quorum_roundtrip() {
     let n = 20usize;
     let mut d = vec![0u8; quorum_len(n)];
-    assert_eq!(d.len(), 240 + 3);
+    assert_eq!(d.len(), 208 + 3);
     d[..8].copy_from_slice(&QUORUM_DISC);
     d[Q_SLOT..Q_SLOT + 8].copy_from_slice(&1u64.to_le_bytes());
     d[Q_EPOCH..Q_EPOCH + 8].copy_from_slice(&2u64.to_le_bytes());
@@ -117,6 +117,7 @@ fn quorum_roundtrip() {
 #[test]
 fn latest_roundtrip() {
     let mut d = vec![0u8; LATEST_LEN];
+    assert_eq!(d.len(), 175);
     d[..8].copy_from_slice(&LATEST_DISC);
     d[L_SLOT..L_SLOT + 8].copy_from_slice(&77u64.to_le_bytes());
     d[L_QUORUM..L_QUORUM + 32].copy_from_slice(&[1u8; 32]);

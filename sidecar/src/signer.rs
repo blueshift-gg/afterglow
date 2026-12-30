@@ -7,7 +7,7 @@
 use std::path::{Path, PathBuf};
 
 use afterglow_core::api::AttestationPost;
-use afterglow_core::Attestation;
+use afterglow_core::{Attestation, WINDOW};
 use anyhow::{bail, Context, Result};
 use pqcrypto_falcon::falcon512::{self, PublicKey, SecretKey};
 use pqcrypto_traits::sign::{PublicKey as _, SecretKey as _};
@@ -38,7 +38,7 @@ pub fn public_path(path: &Path) -> PathBuf {
 
 /// The newest slot this vote account has signed, kept on disk at
 /// `<vote>.slot` beside the key file so a restart (or a validator that came
-/// back on another fork) can never sign that slot again, or an older one.
+/// back on another fork) can never sign in that window again, or an older one.
 /// It is per vote, not per key: a rotated key must not sign them either.
 pub struct HighWater {
     path: PathBuf,
@@ -46,6 +46,9 @@ pub struct HighWater {
     /// Locks the key file while the sidecar runs: a second sidecar on the
     /// same key would sign the same slots.
     _key: std::fs::File,
+    /// Locks `<vote>.slot.lock`: nor may one with another key for this vote.
+    /// (`<vote>.slot` itself is replaced on every write.)
+    _vote: std::fs::File,
 }
 
 impl HighWater {
@@ -56,17 +59,19 @@ impl HighWater {
             bail!("{} is in use by another afterglow-sidecar", key.display());
         }
         let path = key.with_file_name(format!("{vote}.slot"));
-        // Fail now, not at the first checkpoint, if the directory is
+        // Taken before anything is written beside the key. Creating it also
+        // fails now, not at the first checkpoint, if the directory is
         // read-only.
-        let probe = path.with_extension("slot.tmp");
-        std::fs::File::create(&probe)
-            .and_then(|_| std::fs::remove_file(&probe))
-            .with_context(|| {
-                format!(
-                    "{}: the sidecar records each slot it signs beside the key, so that directory must be writable",
-                    probe.display()
-                )
-            })?;
+        let lock = path.with_extension("slot.lock");
+        let vote_lock = std::fs::File::create(&lock).with_context(|| {
+            format!(
+                "{}: the sidecar records each slot it signs beside the key, so that directory must be writable",
+                lock.display()
+            )
+        })?;
+        if vote_lock.try_lock().is_err() {
+            bail!("{vote} is in use by another afterglow-sidecar");
+        }
         let slot = match std::fs::read_to_string(&path) {
             Ok(s) => Some(
                 s.trim()
@@ -80,15 +85,21 @@ impl HighWater {
             path,
             slot,
             _key: locked,
+            _vote: vote_lock,
         })
     }
 
-    /// Records `slot` durably and returns true if it is newer than every
-    /// slot signed before; false, with nothing written, if it is not.
+    /// The newest slot signed, if any.
+    pub fn slot(&self) -> Option<u64> {
+        self.slot
+    }
+
+    /// Records `slot` durably and returns true if its window is newer than
+    /// that of every slot signed before; false, with nothing written, if not.
     /// Call it before signing.
     pub fn advance(&mut self, slot: u64) -> Result<bool> {
         use std::io::Write;
-        if self.slot.is_some_and(|s| slot <= s) {
+        if self.slot.is_some_and(|s| slot / WINDOW <= s / WINDOW) {
             return Ok(false);
         }
         let tmp = self.path.with_extension("slot.tmp");
@@ -185,7 +196,7 @@ pub struct Signer {
 }
 
 impl Signer {
-    /// Standard (randomized) Falcon-512 over the 126-byte message, in the
+    /// Standard (randomized) Falcon-512 over the message, in the
     /// 666-byte padded format.
     pub fn sign(&self, a: &Attestation) -> AttestationPost {
         let message = a.message_bytes(&self.genesis);
@@ -214,13 +225,13 @@ mod tests {
         };
         let a = Attestation {
             slot: 63,
-            block_id: [1; 32],
             bank_hash: [2; 32],
         };
         let p = s.sign(&a);
         assert_eq!(p.slot, 63);
         assert_eq!(p.vote, s.vote.to_string());
-        let msg: [u8; 126] = hex::decode(&p.message).unwrap().try_into().unwrap();
+        let msg: [u8; afterglow::MESSAGE_LEN] =
+            hex::decode(&p.message).unwrap().try_into().unwrap();
         assert_eq!(msg, a.message_bytes(&[7; 32]));
         let sig: [u8; 666] = hex::decode(&p.signature).unwrap().try_into().unwrap();
         assert!(signature_valid(&kp.prepared().unwrap(), &msg, &sig));

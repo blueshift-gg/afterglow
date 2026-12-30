@@ -41,7 +41,8 @@ use std::time::{Duration, Instant};
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use afterglow::stakes::{StakeSet, STAKES_CURRENT, STAKES_PREVIOUS};
 use afterglow::{
-    FalconKey, Latest, Quorum, FALCON_SIG_LEN, MESSAGE_LEN, PREPARED_LEN, THRESHOLD_BPS,
+    FalconKey, Latest, Quorum, FALCON_SIG_LEN, MESSAGE_BANK_HASH, MESSAGE_GENESIS, MESSAGE_HEADER,
+    MESSAGE_LEN, MESSAGE_SLOT, PREPARED_LEN, THRESHOLD_BPS,
 };
 use afterglow_client::{
     ix,
@@ -678,7 +679,7 @@ fn local_setup(rpc: &Rpc, ledger: &Path, dir: &Path) -> Res<()> {
     let alpenglow = feature_active(rpc, ALPENGLOW_FEATURE)?;
     println!(
         "feature Alpenglow (SIMD-0326): {}",
-        if alpenglow { "active" } else { "INACTIVE (no block footers)" }
+        if alpenglow { "active" } else { "INACTIVE (TowerBFT)" }
     );
     let (_payer, vals) = local_validators(rpc, ledger, dir, &mut log)?;
     let mut lines = String::new();
@@ -859,7 +860,7 @@ fn local(rpc: &Rpc, ledger: &Path, dir: &Path, epoch_stakes_bin: &Path) -> Res<(
     }
 
     // An Afterglow attestation for a block in the table's epoch:
-    // "afterglow-attestation" ‖ 1 ‖ genesis_hash ‖ slot LE ‖ block_id ‖ bank_hash.
+    // "afterglow-attestation" ‖ 2 ‖ genesis_hash ‖ slot LE ‖ bank_hash.
     let sched = rpc.call("getEpochSchedule", json!([]))?;
     let spe = sched["slotsPerEpoch"].as_u64().ok_or("slotsPerEpoch")?;
     let first_normal_epoch = sched["firstNormalEpoch"].as_u64().unwrap_or(0);
@@ -880,14 +881,14 @@ fn local(rpc: &Rpc, ledger: &Path, dir: &Path, epoch_stakes_bin: &Path) -> Res<(
             .as_str()
             .ok_or("genesis")?,
     )?;
-    let block_id = b58_32(block["blockhash"].as_str().ok_or("blockhash")?)?;
+    // The blockhash stands in for the bank hash: only the program is under
+    // test here, and it checks neither.
+    let blockhash = b58_32(block["blockhash"].as_str().ok_or("blockhash")?)?;
     let mut msg = [0u8; MESSAGE_LEN];
-    msg[..21].copy_from_slice(b"afterglow-attestation");
-    msg[21] = 1;
-    msg[22..54].copy_from_slice(&genesis);
-    msg[54..62].copy_from_slice(&slot.to_le_bytes());
-    msg[62..94].copy_from_slice(&block_id);
-    // bank_hash (94..126) is not exposed over RPC; left zero.
+    msg[..MESSAGE_GENESIS].copy_from_slice(&MESSAGE_HEADER);
+    msg[MESSAGE_GENESIS..MESSAGE_SLOT].copy_from_slice(&genesis);
+    msg[MESSAGE_SLOT..MESSAGE_BANK_HASH].copy_from_slice(&slot.to_le_bytes());
+    msg[MESSAGE_BANK_HASH..].copy_from_slice(&blockhash);
     let quorum = ix::quorum_address(slot, &msg);
     println!("message for slot {slot}, quorum {quorum}");
 

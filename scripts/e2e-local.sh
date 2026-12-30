@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Live end-to-end run on a local Alpenglow test validator: real block footers
-# from the geyser plugin, one sidecar per vote account, the server finalizing
+# Live end-to-end run on a local Alpenglow test validator: one sidecar per
+# vote account reading finalized SlotHashes over RPC, the server finalizing
 # quorums onchain, the epoch-stakes crank keeping `current` up to date.
 #
 # Usage: scripts/e2e-local.sh <work-dir>
@@ -9,14 +9,7 @@
 #   EPOCH_STAKES_DIR  checkout of blueshift-gg/epoch-stakes-program, built with
 #                     `cargo build-sbf --manifest-path program/Cargo.toml` and
 #                     `cargo build --release -p epoch-stakes-crank` (required)
-#   PLUGIN_LIB        plugin library built for the installed solana-test-validator's
-#                     Agave release. Default: the script builds it with
-#                     `--no-default-features --features agave-4-4` (Agave 4.4.x,
-#                     the solana-cli 4.4.1 test validator) into target/agave-4-4/.
-#                     A plugin built for another release crashes the validator
-#                     at load; see the README's plugin section.
-#   SOCK_DIR          directory for the plugin/sidecar sockets; Unix socket paths
-#                     are limited to ~104 bytes (default: <work-dir>/sock)
+#   PROFILE           cargo build profile (default release)
 #   SLOTS_PER_EPOCH   default 128
 #   ADVANCES          how many times `GET /v1/latest` must advance (default 3)
 #   TIMEOUT           seconds to wait for registration and for the advances
@@ -29,8 +22,6 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 WORK="$(mkdir -p "${1:?usage: e2e-local.sh <work-dir>}" && cd "$1" && pwd)"
 : "${EPOCH_STAKES_DIR:?set EPOCH_STAKES_DIR to a built epoch-stakes-program checkout}"
-EXT=so; [ "$(uname)" = Darwin ] && EXT=dylib
-SOCK_DIR=${SOCK_DIR:-$WORK/sock}
 SPE=${SLOTS_PER_EPOCH:-128}
 ADVANCES=${ADVANCES:-3}
 TIMEOUT=${TIMEOUT:-900}
@@ -41,22 +32,14 @@ SERVER=http://127.0.0.1:$SERVER_PORT
 LEDGER=$WORK/ledger
 KEYS=$WORK/keys
 LOGS=$WORK/logs
-BIN=$ROOT/target/release
+BIN=$ROOT/target/${PROFILE:-release}
 E2E=$BIN/examples/e2e
-CRANK=$EPOCH_STAKES_DIR/target/release/epoch-stakes-crank
+CRANK=$EPOCH_STAKES_DIR/target/${PROFILE:-release}/epoch-stakes-crank
 STAKES_SO=$EPOCH_STAKES_DIR/target/deploy/epoch_stakes_program.so
 NAMES="val0 val1 val2 val3 bootstrap"
-mkdir -p "$KEYS" "$LOGS" "$SOCK_DIR"
+mkdir -p "$KEYS" "$LOGS"
 
-if [ -z "${PLUGIN_LIB:-}" ]; then
-  # The workspace default (agave-4-5) would crash a 4.4.x test validator.
-  echo "building the plugin for Agave 4.4.x (--no-default-features --features agave-4-4)"
-  CARGO_TARGET_DIR="$ROOT/target/agave-4-4" cargo build --release --manifest-path "$ROOT/Cargo.toml" \
-    -p afterglow-plugin --no-default-features --features agave-4-4
-  PLUGIN_LIB=$ROOT/target/agave-4-4/release/libafterglow_plugin.$EXT
-fi
-
-for f in "$PLUGIN_LIB" "$CRANK" "$STAKES_SO" "$BIN/afterglow-server" "$BIN/afterglow-sidecar" "$E2E" \
+for f in "$CRANK" "$STAKES_SO" "$BIN/afterglow-server" "$BIN/afterglow-sidecar" "$E2E" \
          "$ROOT/target/deploy/afterglow_program.so"; do
   [ -e "$f" ] || { echo "missing $f (build first, see README)" >&2; exit 1; }
 done
@@ -75,22 +58,12 @@ cleanup() {
 trap cleanup EXIT INT TERM
 log() { echo "[$(date +%T)] $*"; }
 
-# One plugin instance per sidecar (each needs a distinct `name`).
-CONFIGS=()
-for n in $NAMES; do
-  cat >"$WORK/plugin-$n.json" <<EOF
-{ "libpath": "$PLUGIN_LIB", "name": "afterglow-$n", "socket": "$SOCK_DIR/$n.sock", "max_queue": 4096 }
-EOF
-  CONFIGS+=("$WORK/plugin-$n.json")
-done
-
 log "starting solana-test-validator (--alpenglow, $SPE slots per epoch)"
 solana-test-validator --alpenglow --reset --quiet --ledger "$LEDGER" --slots-per-epoch "$SPE" \
   --rpc-port "$RPC_PORT" --faucet-port $((RPC_PORT + 2)) --gossip-port $((RPC_PORT + 3)) \
   --dynamic-port-range $((RPC_PORT + 10))-$((RPC_PORT + 60)) \
   --bpf-program 9N2YhE1G6m2ZVUj7VTeG1NTEsnQZdgq1zp2pa72xggRc "$ROOT/target/deploy/afterglow_program.so" \
-  --bpf-program Stakes3chUwJJn6hX3Ts5oBP9nJCjd6HRRLyFa1mzYH "$STAKES_SO" \
-  --geyser-plugin-config "${CONFIGS[@]}" >"$LOGS/validator.out" 2>&1 &
+  --bpf-program Stakes3chUwJJn6hX3Ts5oBP9nJCjd6HRRLyFa1mzYH "$STAKES_SO" >"$LOGS/validator.out" 2>&1 &
 PIDS+=($!)
 until solana -u "$RPC" slot >/dev/null 2>&1; do
   kill -0 "${PIDS[0]}" 2>/dev/null || { echo "validator exited:" >&2; tail -20 "$LOGS/validator.out" >&2; exit 1; }
@@ -139,7 +112,7 @@ while read -r name vote voter; do
 server = "$SERVER"
 vote = "$vote"
 falcon_key = "$KEYS/$name.falcon"
-socket = "$SOCK_DIR/$name.sock"
+rpc = "$RPC"
 genesis_hash = "$GENESIS"
 metrics_bind = "127.0.0.1:$((SERVER_PORT + 1 + i))"
 EOF
