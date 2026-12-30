@@ -284,10 +284,12 @@ Metrics (`afterglow_sidecar_*`): `windows_signed`, `posts_ok`,
 advanced in 30 s, or if checkpoints have waited on the rooted check for
 120 s without one passing (`rooted check failing for <n>s`).
 
-The sidecar keeps every attestation it posted for 640 slots. When the
-coordinator's `boot_id` changes (it restarted and lost its in-memory
-candidates), it posts them again; this re-sends existing signatures and never
-signs anything twice. Once the coordinator answers `lock_recommended: true`,
+The sidecar keeps every attestation it posted for 640 slots, also in
+`<vote>.posts.json` beside the slot record, so they survive its own restart
+(an unreadable file is ignored with a warning). When the coordinator answers
+with a `boot_id` it has not seen before (it restarted and lost its in-memory
+candidates), it posts them again, skipping any still being delivered; this
+re-sends existing signatures and never signs anything twice. Once the coordinator answers `lock_recommended: true`,
 the sidecar logs, at warn level and once per run, the `disable-bls-recovery`
 command that locks the key (see the advice below).
 

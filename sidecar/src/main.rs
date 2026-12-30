@@ -264,8 +264,12 @@ async fn run(cfg: Config) -> Result<()> {
         cfg.falcon_key.display(),
         cfg.coordinator
     );
-    let mut poster =
-        Poster::new(&cfg.coordinator, tip_rx, metrics.clone()).with_lock_command(lock_command);
+    // Beside the slot record (`<vote>.slot`), so a restart can still re-post
+    // what it signed before.
+    let store = cfg.falcon_key.with_file_name(format!("{vote}.posts.json"));
+    let mut poster = Poster::new(&cfg.coordinator, tip_rx, metrics.clone())
+        .with_lock_command(lock_command)
+        .with_store(store);
     tracing::info!(%vote, coordinator = %cfg.coordinator, "afterglow-sidecar running");
 
     // SIGTERM is what `systemctl stop` sends.

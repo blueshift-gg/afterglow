@@ -1,11 +1,13 @@
 //! Delivery of signed attestations to the Afterglow server.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::path::PathBuf;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use afterglow_core::api::{AttestationAccepted, AttestationPost};
+use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
@@ -47,11 +49,15 @@ pub fn expired(slot: u64, tip: u64) -> bool {
 /// errors and [`retryable`] statuses are retried with exponential backoff
 /// until the coordinator accepts or the attestation's slot is [`EXPIRY_SLOTS`] old.
 ///
-/// Every post is kept until its slot expires. The coordinator holds its
-/// candidates in memory only, so when an answer carries another `boot_id`
-/// than the last one seen (it restarted), every kept post is sent again.
-/// Re-posting an existing signature is not re-signing: nothing here touches
-/// the double-sign guard.
+/// Every post is kept until its slot expires, in memory and (with
+/// [`Poster::with_store`]) on disk beside the slot record. The coordinator
+/// holds its candidates in memory only, so when an answer carries a
+/// `boot_id` never seen before (it restarted), every kept post not already
+/// being delivered is sent again. That is bounded however answers' boot ids
+/// alternate (two coordinators behind one balancer): at most one round of
+/// re-posts per distinct boot id, and never two deliveries of one slot at a
+/// time. Re-posting an existing signature is not re-signing: nothing here
+/// touches the double-sign guard.
 pub struct Poster {
     ctx: Ctx,
     /// Checkpoint slots that have (or had) a post task, kept until expiry so
@@ -73,14 +79,71 @@ struct Ctx {
     lock_command: Arc<str>,
 }
 
+/// Boot ids remembered, so answers alternating between known ones re-post
+/// nothing.
+const BOOT_IDS_KEPT: usize = 16;
+
 #[derive(Default)]
 struct Shared {
     /// Every post made, by slot, until the slot expires.
     kept: BTreeMap<u64, AttestationPost>,
     /// The coordinator's boot id in the last answer that carried one.
     boot_id: Option<String>,
+    /// Boot ids seen (newest last), at most [`BOOT_IDS_KEPT`].
+    seen_boot_ids: VecDeque<String>,
+    /// Slots with a delivery running.
+    in_flight: HashSet<u64>,
     /// Times the lock hint was logged (at most once per process).
     lock_hints: u32,
+    /// Where `kept` and `boot_id` are saved.
+    store: Option<PathBuf>,
+}
+
+/// The on-disk form of what a restart must not lose.
+#[derive(Default, Serialize, Deserialize)]
+struct Saved {
+    boot_id: Option<String>,
+    posts: Vec<AttestationPost>,
+}
+
+impl Shared {
+    /// Writes `kept` and `boot_id` to the store (temp file, then rename). A
+    /// failure is logged and never blocks signing.
+    fn save(&self) {
+        let Some(path) = &self.store else {
+            return;
+        };
+        let saved = Saved {
+            boot_id: self.boot_id.clone(),
+            posts: self.kept.values().cloned().collect(),
+        };
+        let tmp = path.with_extension("tmp");
+        let r = serde_json::to_vec(&saved)
+            .map_err(std::io::Error::other)
+            .and_then(|b| std::fs::write(&tmp, b))
+            .and_then(|_| std::fs::rename(&tmp, path));
+        if let Err(e) = r {
+            tracing::warn!("saving posted attestations to {}: {e}", path.display());
+        }
+    }
+
+    fn remember_boot_id(&mut self, id: &str) {
+        self.seen_boot_ids.push_back(id.to_owned());
+        while self.seen_boot_ids.len() > BOOT_IDS_KEPT {
+            self.seen_boot_ids.pop_front();
+        }
+    }
+}
+
+/// Clears a slot's in-flight mark when its delivery ends (or is dropped).
+struct InFlight(Arc<Mutex<Shared>>, u64);
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        if let Ok(mut g) = self.0.lock() {
+            g.in_flight.remove(&self.1);
+        }
+    }
 }
 
 impl Poster {
@@ -110,6 +173,41 @@ impl Poster {
         self
     }
 
+    /// Keep posts in `path` too (beside the slot record), and load the ones
+    /// a previous run saved. A missing or unreadable file starts empty.
+    pub fn with_store(self, path: PathBuf) -> Self {
+        let saved = match std::fs::read(&path) {
+            Ok(b) => serde_json::from_slice::<Saved>(&b).unwrap_or_else(|e| {
+                tracing::warn!(
+                    "{}: unreadable ({e}); starting with no saved posts",
+                    path.display()
+                );
+                Saved::default()
+            }),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Saved::default(),
+            Err(e) => {
+                tracing::warn!(
+                    "reading {}: {e}; starting with no saved posts",
+                    path.display()
+                );
+                Saved::default()
+            }
+        };
+        {
+            let mut g = self.ctx.shared.lock().unwrap();
+            if !saved.posts.is_empty() {
+                tracing::info!(posts = saved.posts.len(), "loaded posted attestations");
+            }
+            g.kept = saved.posts.into_iter().map(|p| (p.slot, p)).collect();
+            if let Some(b) = &saved.boot_id {
+                g.remember_boot_id(b);
+            }
+            g.boot_id = saved.boot_id;
+            g.store = Some(path);
+        }
+        self
+    }
+
     #[cfg(test)]
     pub fn with_backoff(mut self, min: Duration, max: Duration) -> Self {
         self.ctx.min_backoff = min;
@@ -131,18 +229,27 @@ impl Poster {
             return None;
         }
         let slot = p.slot;
-        {
+        let guard = {
             let mut g = self.ctx.shared.lock().unwrap();
             g.kept.retain(|&s, _| !expired(s, tip));
             g.kept.insert(slot, p.clone());
-        }
-        let task = spawn_delivery(self.ctx.clone(), p);
+            g.save();
+            if !g.in_flight.insert(slot) {
+                return None;
+            }
+            InFlight(self.ctx.shared.clone(), slot)
+        };
+        let task = spawn_delivery(self.ctx.clone(), p, guard);
         Some(self.tasks.entry(slot).or_insert(task))
     }
 }
 
-fn spawn_delivery(ctx: Ctx, p: AttestationPost) -> JoinHandle<PostOutcome> {
-    tokio::spawn(deliver(ctx, p))
+/// `guard` marks `p.slot` in flight until the delivery ends.
+fn spawn_delivery(ctx: Ctx, p: AttestationPost, guard: InFlight) -> JoinHandle<PostOutcome> {
+    tokio::spawn(async move {
+        let _guard = guard;
+        deliver(ctx, p).await
+    })
 }
 
 impl Ctx {
@@ -161,7 +268,15 @@ impl Ctx {
         if g.boot_id.as_deref() == Some(a.boot_id.as_str()) {
             return;
         }
-        let Some(old) = g.boot_id.replace(a.boot_id.clone()) else {
+        let old = g.boot_id.replace(a.boot_id.clone());
+        let known = g.seen_boot_ids.contains(&a.boot_id);
+        if !known {
+            g.remember_boot_id(&a.boot_id);
+        }
+        g.save();
+        // First answer of this run with nothing saved, or a boot id already
+        // re-posted to (answers alternating between coordinators).
+        let Some(old) = old.filter(|_| !known) else {
             return;
         };
         let tip = *self.tip.borrow();
@@ -172,6 +287,16 @@ impl Ctx {
             .filter(|p| p.slot != slot)
             .cloned()
             .collect();
+        // Not a slot whose delivery is still running: it reaches the new
+        // coordinator anyway.
+        let again: Vec<(AttestationPost, InFlight)> = again
+            .into_iter()
+            .filter(|p| g.in_flight.insert(p.slot))
+            .map(|p| {
+                let guard = InFlight(self.shared.clone(), p.slot);
+                (p, guard)
+            })
+            .collect();
         drop(g);
         tracing::info!(
             old,
@@ -180,8 +305,8 @@ impl Ctx {
             "the coordinator restarted; re-posting the signatures it lost"
         );
         self.metrics.reposts.fetch_add(again.len() as u64, Relaxed);
-        for p in again {
-            spawn_delivery(self.clone(), p);
+        for (p, guard) in again {
+            spawn_delivery(self.clone(), p, guard);
         }
     }
 }
@@ -494,6 +619,121 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(count(&slots, 63), 1, "expired: not re-posted");
         assert_eq!(count(&slots, 700), 1);
+    }
+
+    #[tokio::test]
+    async fn alternating_boot_ids_do_not_multiply_reposts() {
+        // Two coordinators behind one load balancer: answers alternate.
+        let n = Arc::new(AtomicUsize::new(0));
+        let slots: Arc<std::sync::Mutex<Vec<u64>>> = Default::default();
+        let (n2, s2) = (n.clone(), slots.clone());
+        let app = Router::new().route(
+            "/v1/attestations",
+            post(move |Json(p): Json<AttestationPost>| {
+                s2.lock().unwrap().push(p.slot);
+                let boot = if n2.fetch_add(1, Relaxed) % 2 == 0 {
+                    "a"
+                } else {
+                    "b"
+                };
+                let body = AttestationAccepted {
+                    signed_stake: 1,
+                    total_stake: 2,
+                    boot_id: boot.into(),
+                    lock_recommended: false,
+                };
+                async move { (StatusCode::ACCEPTED, Json(body)) }
+            }),
+        );
+        let url = serve(app).await;
+        let (_tip_tx, tip) = watch::channel(600);
+        let (mut p, _m) = poster(&url, tip);
+        let posted: Vec<u64> = (0..8).map(|i| 63 + 64 * i).collect();
+        for &slot in &posted {
+            p.post(sample(slot)).unwrap();
+            delivered(&mut p, slot).await;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        // Each slot: its own post, plus at most one re-post per new boot id.
+        for &slot in &posted {
+            assert!(
+                count(&slots, slot) <= 3,
+                "slot {slot}: {}",
+                count(&slots, slot)
+            );
+        }
+        let total = slots.lock().unwrap().len();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(slots.lock().unwrap().len(), total, "settled");
+    }
+
+    #[tokio::test]
+    async fn kept_posts_survive_sidecar_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("vote.posts.json");
+        let bodies: Arc<std::sync::Mutex<Vec<AttestationPost>>> = Default::default();
+        let boot = Arc::new(std::sync::Mutex::new("a".to_string()));
+        let (b2, bo2) = (bodies.clone(), boot.clone());
+        let app = Router::new().route(
+            "/v1/attestations",
+            post(move |Json(p): Json<AttestationPost>| {
+                b2.lock().unwrap().push(p);
+                let body = AttestationAccepted {
+                    signed_stake: 1,
+                    total_stake: 2,
+                    boot_id: bo2.lock().unwrap().clone(),
+                    lock_recommended: false,
+                };
+                async move { (StatusCode::ACCEPTED, Json(body)) }
+            }),
+        );
+        let url = serve(app).await;
+        let signed = AttestationPost {
+            vote: "v".into(),
+            slot: 63,
+            message: "ab".repeat(40),
+            signature: "cd".repeat(666),
+        };
+        {
+            let (_tip_tx, tip) = watch::channel(100);
+            let (p, _m) = poster(&url, tip);
+            let mut p = p.with_store(store.clone());
+            p.post(signed.clone()).unwrap();
+            delivered(&mut p, 63).await;
+        }
+        // Restarted sidecar; then the coordinator restarts too.
+        let (_tip_tx, tip) = watch::channel(200);
+        let (p, m) = poster(&url, tip);
+        let mut p = p.with_store(store.clone());
+        *boot.lock().unwrap() = "b".into();
+        p.post(sample(127)).unwrap();
+        delivered(&mut p, 127).await;
+        wait_until("re-post", || async {
+            bodies
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|b| b.slot == 63)
+                .count()
+                == 2
+        })
+        .await;
+        let again: Vec<_> = bodies
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|b| b.slot == 63)
+            .cloned()
+            .collect();
+        assert_eq!(again[1], signed, "byte-identical");
+        assert_eq!(m.reposts.load(Relaxed), 1);
+
+        // A corrupt store starts empty.
+        std::fs::write(&store, b"{nope").unwrap();
+        let (_tip_tx, tip) = watch::channel(200);
+        let (p, _m) = poster(&url, tip);
+        let p = p.with_store(store.clone());
+        assert!(p.ctx.shared.lock().unwrap().kept.is_empty());
     }
 
     #[tokio::test]
