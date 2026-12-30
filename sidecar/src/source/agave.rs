@@ -1,5 +1,5 @@
-//! Finalized checkpoints, read from the operator's own node over standard
-//! JSON-RPC.
+//! The `agave` adapter: finalized checkpoints read from the operator's own
+//! node over standard JSON-RPC (spec 6.1).
 
 use afterglow_core::{closes_window, Attestation};
 use anyhow::{bail, ensure, Context, Result};
@@ -7,13 +7,31 @@ use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use serde_json::json;
 use solana_slot_hashes::SlotHashes;
 
-use crate::commands::rpc_call;
+use super::{Checkpoint, CheckpointSource};
+use crate::commands::{fetch_genesis_hash, rpc_call};
 
-/// A window's checkpoint, and the slot of the block that closed the window.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Checkpoint {
-    pub attestation: Attestation,
-    pub child: u64,
+/// Today's RPC path, unchanged: `SlotHashes` at `finalized`, the `getBlocks`
+/// rooted check and `getGenesisHash`, all from the node's own RPC.
+pub struct Agave {
+    pub rpc: String,
+}
+
+impl CheckpointSource for Agave {
+    async fn finalized(
+        &mut self,
+        cursor: Option<u64>,
+        baseline: u64,
+    ) -> Result<(u64, Vec<Checkpoint>)> {
+        finalized(&self.rpc, cursor, baseline).await
+    }
+
+    async fn rooted(&mut self, slots: &[u64]) -> Result<bool> {
+        rooted(&self.rpc, slots).await
+    }
+
+    async fn genesis_hash(&mut self) -> Result<[u8; 32]> {
+        fetch_genesis_hash(&self.rpc).await
+    }
 }
 
 /// The newest slot in the finalized `SlotHashes`, and the checkpoint of every

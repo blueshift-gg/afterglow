@@ -21,10 +21,11 @@ use solana_pubkey::Pubkey;
 use tokio::signal::unix::{signal, SignalKind};
 use tokio::sync::watch;
 
-use crate::config::{parse_hash, Config};
+use crate::config::{parse_hash, Client, Config};
 use crate::poster::Poster;
 use crate::run::{run_loop, serve_http, Metrics};
 use crate::signer::{FalconKeypair, HighWater, Signer};
+use crate::source::{agave::Agave, firedancer::Firedancer};
 
 const DEFAULT_CONFIG: &str = "/etc/afterglow/sidecar.toml";
 /// How often `run` looks at its own FalconKey.
@@ -223,13 +224,15 @@ async fn run(cfg: Config) -> Result<()> {
     let vote = cfg.vote_pubkey()?;
     let falcon = FalconKeypair::load(&cfg.falcon_key)?;
     let genesis = parse_hash(&cfg.genesis_hash)?;
-    anyhow::ensure!(
-        commands::fetch_genesis_hash(&cfg.rpc)
-            .await
-            .context("fetching genesis hash")?
-            == genesis,
-        "`rpc` is on another cluster than `genesis_hash`"
-    );
+    if let Some(rpc) = &cfg.rpc {
+        anyhow::ensure!(
+            commands::fetch_genesis_hash(rpc)
+                .await
+                .context("fetching genesis hash")?
+                == genesis,
+            "`rpc` is on another cluster than `genesis_hash`"
+        );
+    }
     let registered = falcon.prepared()?;
     let mut mark = HighWater::load(&cfg.falcon_key, &vote)?;
     let signer = Signer {
@@ -239,8 +242,7 @@ async fn run(cfg: Config) -> Result<()> {
     };
     let metrics = Arc::new(Metrics::default());
     serve_http(cfg.metrics_bind, metrics.clone()).await?;
-    {
-        let rpc = cfg.rpc.clone();
+    if let Some(rpc) = cfg.rpc.clone() {
         let metrics = metrics.clone();
         tokio::spawn(async move {
             loop {
@@ -257,6 +259,10 @@ async fn run(cfg: Config) -> Result<()> {
                 tokio::time::sleep(KEY_CHECK_EVERY).await;
             }
         });
+    } else {
+        tracing::warn!(
+            "no `rpc`: the FalconKey alarm (pending re-registration, key mismatch) is off"
+        );
     }
     let (tip_tx, tip_rx) = watch::channel(0u64);
     let lock_command = format!(
@@ -278,7 +284,20 @@ async fn run(cfg: Config) -> Result<()> {
     // SIGTERM is what `systemctl stop` sends.
     let mut term = signal(SignalKind::terminate()).context("SIGTERM handler")?;
     let result = tokio::select! {
-        r = run_loop(&cfg.rpc, &signer, &mut mark, &mut poster, &tip_tx, &metrics) => r,
+        r = async {
+            match cfg.client {
+                Client::Agave => {
+                    let rpc = cfg.rpc.clone().context("`rpc` is required")?;
+                    run_loop(&mut Agave { rpc }, &signer, &mut mark, &mut poster, &tip_tx, &metrics).await
+                }
+                Client::Firedancer => {
+                    let tap = cfg.fd_tap_path.clone().context("`fd_tap_path` is required")?;
+                    let fd = cfg.fd_config_path.clone().context("`fd_config_path` is required")?;
+                    let mut source = Firedancer::process(tap, fd, metrics.clone());
+                    run_loop(&mut source, &signer, &mut mark, &mut poster, &tip_tx, &metrics).await
+                }
+            }
+        } => r,
         _ = tokio::signal::ctrl_c() => Ok(()),
         _ = term.recv() => Ok(()),
     };

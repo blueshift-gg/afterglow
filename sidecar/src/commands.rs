@@ -117,7 +117,11 @@ pub async fn status(cfg: &crate::config::Config) -> Result<String> {
     use sha2::{Digest, Sha256};
     let vote = cfg.vote_pubkey()?;
     let loaded = crate::signer::prepared_key(&load_public(&cfg.falcon_key)?)?;
-    let st = fetch_falcon_key(&cfg.rpc, &vote).await?;
+    let rpc = cfg
+        .rpc
+        .as_deref()
+        .context("`status` needs `rpc` in the config")?;
+    let st = fetch_falcon_key(rpc, &vote).await?;
     let posts =
         crate::poster::load_posts(&cfg.falcon_key.with_file_name(format!("{vote}.posts.json")));
     let finalized = last_finalized_signed(&cfg.coordinator, posts).await;
