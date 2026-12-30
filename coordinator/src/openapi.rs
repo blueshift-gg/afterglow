@@ -139,7 +139,7 @@ fn health() {}
 /// error); `epochs_without_stake_set_total` (epochs whose stake set was found
 /// missing, each counted once). Gauges: `candidates` (held now, set at scrape
 /// time); `finalize_latency_slots` (slots from the last finalized checkpoint to
-/// the tip when it finalized); `payer_balance_lamports` (as last read). All are
+/// the tip when it finalized); `payer_balance_lamports` (as last read; absent without a payer). All are
 /// in-memory atomics and reset on restart.
 #[utoipa::path(get, path = "/metrics", tag = "operations", responses(
     (status = 200, description = "Metrics in Prometheus text format.", content_type = "text/plain; version=0.0.4", body = String),

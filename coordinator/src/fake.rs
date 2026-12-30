@@ -133,6 +133,9 @@ pub struct FakeState {
     /// The next this many `quorum_account` reads find nothing.
     pub miss_quorum_reads: usize,
     pub balance: u64,
+    pub balance_reads: u64,
+    /// `verify` transactions land, but their status stays pending.
+    pub hide_verifies: bool,
     pub block_height: u64,
     /// Number of `latest_blockhash` calls (each returns a new hash).
     pub blockhashes: u64,
@@ -172,6 +175,8 @@ impl FakeChain {
                 fail_tags: HashSet::new(),
                 unknown_slot_hashes: HashSet::new(),
                 balance: 0,
+                balance_reads: 0,
+                hide_verifies: false,
                 block_height: 0,
                 blockhashes: 0,
                 blocks_per_call: 0,
@@ -673,7 +678,9 @@ impl Chain for FakeChain {
                 s.falcon_keys = w.falcon_keys;
                 s.key_meta = w.key_meta;
             }
-            let status = if sent.ok {
+            let status = if s.hide_verifies && sent.tags().contains(&afterglow::VERIFY) {
+                TxStatus::Pending
+            } else if sent.ok {
                 TxStatus::Ok
             } else {
                 TxStatus::Failed(sent.error.and_then(program_error_code))
@@ -729,7 +736,10 @@ impl Chain for FakeChain {
     }
 
     async fn balance(&self, _addr: &Pubkey) -> Result<u64> {
-        Ok(self.with(|s| s.balance))
+        Ok(self.with(|s| {
+            s.balance_reads += 1;
+            s.balance
+        }))
     }
 }
 

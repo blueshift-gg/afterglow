@@ -1,7 +1,7 @@
 //! Prometheus text metrics (plain atomics; no global recorder).
 
 use std::fmt::Write as _;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
 use crate::ingest::Reject;
 
@@ -29,6 +29,9 @@ pub struct Metrics {
     pub finalize_latency_slots: AtomicU64,
     /// The payer's balance in lamports, as last read.
     pub payer_balance: AtomicU64,
+    /// Whether it was ever read. Until then (always, without a payer) the
+    /// gauge is left out: 0 would look like an empty payer.
+    pub payer_balance_read: AtomicBool,
 }
 
 impl Metrics {
@@ -86,6 +89,9 @@ impl Metrics {
             ),
             ("payer_balance_lamports", "gauge", &self.payer_balance),
         ] {
+            if name == "payer_balance_lamports" && !self.payer_balance_read.load(Relaxed) {
+                continue;
+            }
             let _ = writeln!(s, "# TYPE afterglow_coordinator_{name} {kind}");
             let _ = writeln!(s, "afterglow_coordinator_{name} {}", v.load(Relaxed));
         }

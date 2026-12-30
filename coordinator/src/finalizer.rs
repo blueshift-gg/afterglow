@@ -4,8 +4,12 @@
 //! batch of up to five at once (the program skips ranks already set, so
 //! their order does not matter).
 //!
-//! One finalization runs at a time, always for the newest eligible
-//! candidate; older ones are abandoned once a newer one finalizes. A failed
+//! One finalization runs at a time, for the newest eligible candidate; older
+//! ones are abandoned once a newer one finalizes. The exception: an attempt
+//! that opened its quorum and ended with transactions unconfirmed is resumed
+//! first, up to [`MAX_RESUMES`] times. A window can be shorter than the
+//! confirm timeout, so under congestion always moving on to the newest would
+//! pay for quorums and finish none. A failed
 //! `verify` (one bad signature fails the whole transaction) refetches the
 //! batch's keys: signers whose key changed or was registered after the
 //! checkpoint, or whose signature no longer verifies, are dropped from the
@@ -38,7 +42,7 @@ use solana_pubkey::Pubkey;
 use solana_signature::Signature;
 
 use crate::chain::{Chain, OwnedStakeSet};
-use crate::state::{meets, CandidateKey, Inner, Opened, State};
+use crate::state::{meets, Candidate, CandidateKey, Inner, Opened, State};
 use crate::tx::{send, Payer, Sent};
 
 /// A quorum the finalizer made final.
@@ -78,6 +82,10 @@ pub async fn ensure_latest(state: &State, chain: &impl Chain, payer: &Payer) -> 
         other => bail!("init_latest: {other:?}"),
     }
 }
+
+/// How often in a row an unfinished quorum is resumed before a newer
+/// candidate gets its turn.
+const MAX_RESUMES: u32 = 3;
 
 /// How one finalization attempt ended.
 enum Outcome {
@@ -123,25 +131,35 @@ pub async fn tick(state: &State, chain: &impl Chain, payer: &Payer) -> Option<Fi
     };
     match outcome {
         Outcome::Done(f) => {
-            {
+            let counted = {
                 let mut g = state.lock();
+                // `State::tip` may have seen it in `Latest` and counted it.
+                let counted = g
+                    .candidates
+                    .get(&key)
+                    .is_some_and(|c| c.status == CheckpointState::Finalized);
                 g.finished(&key, f.tx.map(|t| t.to_string()));
                 g.finalize_failures.remove(&key);
                 if let Some(o) = g.opened.get_mut(&f.quorum) {
                     o.final_seen = true;
                 }
-            }
-            state.metrics.finalized.fetch_add(1, Relaxed);
-            if let Ok(now) = chain.slot().await {
-                state
-                    .metrics
-                    .finalize_latency_slots
-                    .store(now.saturating_sub(f.slot), Relaxed);
+                counted
+            };
+            if !counted {
+                let now = chain.slot().await.unwrap_or(tip.slot);
+                state.count_finalized(f.slot, now);
             }
             tracing::info!(slot = f.slot, quorum = %f.quorum, verify_txs = f.verify_txs, "finalized");
             Some(f)
         }
-        Outcome::Retry => None,
+        Outcome::Retry => {
+            let mut g = state.lock();
+            if g.opened.contains_key(&ix::quorum_address(key.0, &message)) {
+                let before = g.resume.filter(|(k, _)| *k == key).map_or(0, |(_, n)| n);
+                g.resume = Some((key, before + 1));
+            }
+            None
+        }
         Outcome::Superseded => {
             let mut g = state.lock();
             g.finalize_failures.remove(&key);
@@ -204,20 +222,31 @@ async fn retry_init_latest(state: &State, chain: &impl Chain, payer: &Payer) {
 }
 
 impl Inner {
-    /// The newest final-offchain candidate after `latest_slot` that is not
-    /// backing off: `(key, message, epoch)`.
+    /// The candidate to work on: the one to resume, else the newest
+    /// final-offchain one after `latest_slot`, unless it is backing off:
+    /// `(key, message, epoch)`.
     fn pick(
         &self,
         latest_slot: u64,
         now: Instant,
     ) -> Option<(CandidateKey, [u8; MESSAGE_LEN], u64)> {
-        self.candidates
-            .range((latest_slot.saturating_add(1), [0; 32])..)
-            .rev()
-            .find(|(k, c)| {
-                c.status == CheckpointState::FinalOffchain
-                    && meets(c.signed_stake, c.total_stake)
-                    && self.finalize_failures.get(k).is_none_or(|f| f.ready(now))
+        let eligible = |k: &CandidateKey, c: &Candidate| {
+            k.0 > latest_slot
+                && c.status == CheckpointState::FinalOffchain
+                && meets(c.signed_stake, c.total_stake)
+                && self.finalize_failures.get(k).is_none_or(|f| f.ready(now))
+        };
+        let resumed = self
+            .resume
+            .filter(|(_, n)| *n <= MAX_RESUMES)
+            .and_then(|(k, _)| self.candidates.get_key_value(&k))
+            .filter(|(k, c)| eligible(k, c));
+        resumed
+            .or_else(|| {
+                self.candidates
+                    .range((latest_slot.saturating_add(1), [0; 32])..)
+                    .rev()
+                    .find(|(k, c)| eligible(k, c))
             })
             .map(|(k, c)| (*k, c.message, c.epoch))
     }

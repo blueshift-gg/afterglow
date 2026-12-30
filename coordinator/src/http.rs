@@ -362,15 +362,11 @@ async fn health<C: Chain>(AxState(app): AxState<Arc<App<C>>>) -> Response {
     if let Some(payer) = &app.payer {
         // A failed read is left to the slot check: RPC that stays down goes
         // red there.
-        match app.chain.balance(&payer.pubkey()).await {
-            Ok(b) => {
-                app.state.metrics.payer_balance.store(b, Relaxed);
-                let low = app.state.cfg().low_balance_lamports;
-                if b < low {
-                    return unhealthy(format!("payer balance {b} lamports is below {low}"));
-                }
+        if let Some(b) = app.state.payer_balance(&app.chain, &payer.pubkey()).await {
+            let low = app.state.cfg().low_balance_lamports;
+            if b < low {
+                return unhealthy(format!("payer balance {b} lamports is below {low}"));
             }
-            Err(e) => tracing::warn!("health: payer balance: {e:#}"),
         }
     }
     "ok\n".into_response()

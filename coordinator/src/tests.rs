@@ -53,6 +53,7 @@ fn test_config() -> StateConfig {
     StateConfig {
         tip_ttl: Duration::ZERO,
         missing_stake_set_ttl: Duration::ZERO,
+        balance_ttl: Duration::ZERO,
         paid_ip_rate: (1000, 1000),
         paid_rate: (1000, 1000),
         ..StateConfig::default()
@@ -1059,6 +1060,64 @@ async fn skips_older_candidate_when_newer_reaches_threshold() {
     // The older one is never attempted.
     assert_eq!(finalizer::tick(&e.state, &e.chain, &p).await, None);
     assert_eq!(e.sent().len(), 3);
+}
+
+/// A quorum whose transactions were not confirmed in time is finished before
+/// a newer candidate is started: otherwise each attempt would be abandoned
+/// for the next window's, and nothing would ever finalize.
+#[tokio::test]
+async fn unconfirmed_attempt_is_resumed_before_a_newer_candidate() {
+    let e = Env::new(&[10; 10]);
+    init_latest(&e);
+    e.sign(0..10, TIP - 10, 1).await;
+    let mut p = payer();
+    p.confirm_timeout = Duration::from_millis(20);
+    e.chain.with(|c| c.drop_sends = usize::MAX);
+    assert_eq!(finalizer::tick(&e.state, &e.chain, &p).await, None);
+    e.sign(0..10, TIP, 2).await;
+    e.chain.with(|c| c.drop_sends = 0);
+    let f = finalizer::tick(&e.state, &e.chain, &p).await.unwrap();
+    assert_eq!(f.slot, TIP - 10);
+    // Then the newer one.
+    let f = finalizer::tick(&e.state, &e.chain, &p).await.unwrap();
+    assert_eq!(f.slot, TIP);
+}
+
+/// But not for ever: a quorum that never confirms gives way.
+#[tokio::test]
+async fn resuming_an_attempt_is_bounded() {
+    let e = Env::new(&[10; 10]);
+    init_latest(&e);
+    e.sign(0..10, TIP - 10, 1).await;
+    let mut p = payer();
+    p.confirm_timeout = Duration::from_millis(20);
+    e.chain.with(|c| c.drop_sends = usize::MAX);
+    assert_eq!(finalizer::tick(&e.state, &e.chain, &p).await, None);
+    e.sign(0..10, TIP, 2).await;
+    for _ in 0..4 {
+        assert_eq!(finalizer::tick(&e.state, &e.chain, &p).await, None);
+    }
+    e.chain.with(|c| c.drop_sends = 0);
+    let f = finalizer::tick(&e.state, &e.chain, &p).await.unwrap();
+    assert_eq!(f.slot, TIP);
+}
+
+/// The last `verify` lands after its confirm timeout: the next tick only sees
+/// `Latest` there already, and it still counts, once.
+#[tokio::test]
+async fn late_landing_finalization_is_counted_once() {
+    let e = Env::new(&[10; 10]);
+    init_latest(&e);
+    e.sign(0..10, TIP, 1).await;
+    let mut p = payer();
+    p.confirm_timeout = Duration::from_millis(20);
+    e.chain.with(|c| c.hide_verifies = true);
+    assert_eq!(finalizer::tick(&e.state, &e.chain, &p).await, None);
+    assert_eq!(e.chain.with(|c| c.latest.unwrap().slot), TIP);
+    for _ in 0..2 {
+        assert_eq!(finalizer::tick(&e.state, &e.chain, &p).await, None);
+    }
+    assert_eq!(e.state.metrics.finalized.load(Relaxed), 1);
 }
 
 #[tokio::test]
@@ -2501,6 +2560,38 @@ async fn health_red_on_stale_slot_and_low_balance() {
     app.chain.with(|c| c.balance = 100);
     let (s, body) = call(&r, get("/health")).await;
     assert_eq!(s, StatusCode::OK, "{body}");
+}
+
+/// `/health` is public: a loop on it must not become a loop on the RPC.
+#[tokio::test]
+async fn health_does_not_read_the_balance_per_request() {
+    let Env { chain, .. } = Env::new(&[1]);
+    chain.with(|c| c.balance = 100);
+    let app = Arc::new(App {
+        state: State::new(StateConfig {
+            low_balance_lamports: 100,
+            balance_ttl: Duration::from_secs(3600),
+            ..test_config()
+        }),
+        chain,
+        payer: Some(payer()),
+    });
+    let r = router(app.clone());
+    for _ in 0..50 {
+        let (s, body) = call(&r, get("/health")).await;
+        assert_eq!(s, StatusCode::OK, "{body}");
+    }
+    assert_eq!(app.chain.with(|c| c.balance_reads), 1);
+}
+
+/// The TOML error quotes the offending line, which may hold an API key.
+#[test]
+fn config_errors_do_not_quote_the_file() {
+    let e =
+        crate::config::Config::parse("\nrpc_url = \"https://x/?api-key=SECRET\"\n").unwrap_err();
+    let e = format!("{e:#}");
+    assert!(!e.contains("SECRET"), "{e}");
+    assert!(e.contains("line 2") && e.contains("rpc_url"), "{e}");
 }
 
 // ---------------------------------------------------------------- boot id, shutdown

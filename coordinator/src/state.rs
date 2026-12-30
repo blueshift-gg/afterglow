@@ -144,6 +144,9 @@ pub struct Inner {
     pub opened: BTreeMap<Pubkey, Opened>,
     /// Candidates whose finalization failed, and when to try again.
     pub finalize_failures: HashMap<CandidateKey, Failures>,
+    /// The candidate whose last attempt ended with its quorum opened but
+    /// unfinished, and how many attempts in a row did.
+    pub resume: Option<(CandidateKey, u32)>,
     /// When `init_latest` may next be tried (it is missing).
     pub init_latest_after: Option<Instant>,
     /// Paid submissions: (vote, who authorized it) → the epoch of the latest.
@@ -236,6 +239,9 @@ pub struct StateConfig {
     pub trusted_proxies: TrustedProxies,
     /// `/health` is red when RPC showed no new slot for this long.
     pub slot_stale_after: Duration,
+    /// How long the payer's balance is reused: `/health` is public, and must
+    /// not cost an RPC call per request.
+    pub balance_ttl: Duration,
     /// `/health` is red while the payer holds fewer lamports than this.
     pub low_balance_lamports: u64,
 }
@@ -258,6 +264,7 @@ impl Default for StateConfig {
             finalize_max_failures: 5,
             trusted_proxies: TrustedProxies::default(),
             slot_stale_after: Duration::from_secs(60),
+            balance_ttl: Duration::from_secs(5),
             low_balance_lamports: 1_000_000_000,
         }
     }
@@ -279,6 +286,8 @@ pub struct State {
     pub finalizing: tokio::sync::Mutex<()>,
     /// Held by the tip or stake-set fetch in flight.
     fetching: tokio::sync::Mutex<()>,
+    /// The payer's balance: when it was last asked for, and the last answer.
+    balance: tokio::sync::Mutex<(Option<Instant>, Option<u64>)>,
     pub metrics: Metrics,
     /// Random per process (16 bytes, hex), in every attestation answer so
     /// sidecars notice a restart and re-post what this process lost.
@@ -309,6 +318,7 @@ impl State {
             paid_limiter: RateLimiter::new(cfg.paid_rate.0, cfg.paid_rate.1),
             finalizing: tokio::sync::Mutex::new(()),
             fetching: tokio::sync::Mutex::new(()),
+            balance: tokio::sync::Mutex::new((None, None)),
             cfg,
             metrics: Metrics::default(),
             boot_id: new_boot_id(),
@@ -345,6 +355,32 @@ impl State {
             .unwrap_or(cap)
             .min(cap);
         f.retry_at = Some(now + delay);
+    }
+
+    /// The payer's balance, asked for at most once per `balance_ttl` whether
+    /// or not RPC answers; `None` before the first answer.
+    pub async fn payer_balance(&self, chain: &impl Chain, payer: &Pubkey) -> Option<u64> {
+        let mut b = self.balance.lock().await;
+        if b.0.is_none_or(|at| at.elapsed() >= self.cfg.balance_ttl) {
+            match chain.balance(payer).await {
+                Ok(n) => {
+                    b.1 = Some(n);
+                    self.metrics.payer_balance.store(n, Relaxed);
+                    self.metrics.payer_balance_read.store(true, Relaxed);
+                }
+                Err(e) => tracing::warn!("payer balance: {e:#}"),
+            }
+            b.0 = Some(Instant::now());
+        }
+        b.1
+    }
+
+    /// Counts a checkpoint this coordinator's quorum made final.
+    pub(crate) fn count_finalized(&self, slot: u64, tip: u64) {
+        self.metrics.finalized.fetch_add(1, Relaxed);
+        self.metrics
+            .finalize_latency_slots
+            .store(tip.saturating_sub(slot), Relaxed);
     }
 
     /// Current slot and `Latest`, refetched when older than `tip_ttl`. A
@@ -385,7 +421,10 @@ impl State {
         };
         g.tip = Some(t);
         if let Some(l) = latest {
-            g.follow_latest(&l);
+            // Ours, but its last `verify` landed unseen.
+            if g.follow_latest(&l) && g.opened.contains_key(&l.quorum) {
+                self.count_finalized(l.slot, slot);
+            }
         }
         g.purge(slot);
         Ok(t)
@@ -622,7 +661,8 @@ impl Inner {
     /// `Latest` as last read: its candidate is finalized (and stays so once
     /// `Latest` moves on); every other one at or below its slot that is not
     /// is superseded (the program never finalizes at or below `Latest`).
-    fn follow_latest(&mut self, latest: &LatestInfo) {
+    /// Whether that made its candidate finalized just now.
+    fn follow_latest(&mut self, latest: &LatestInfo) -> bool {
         let won = (latest.slot, latest.message_hash);
         let mut changed = Vec::new();
         let mut proven = Vec::new();
@@ -641,9 +681,11 @@ impl Inner {
         for k in proven {
             self.prove_signers(&k);
         }
+        let newly = changed.contains(&won);
         for k in changed {
             self.publish(&k, None);
         }
+        newly
     }
 
     /// The generation of `vote`'s cached key.

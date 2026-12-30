@@ -76,7 +76,13 @@ impl Config {
     }
 
     pub fn parse(text: &str) -> Result<Self> {
-        let c: Config = toml::from_str(text)?;
+        // Without the line `toml` quotes: it may hold an RPC URL's API key.
+        let c: Config = toml::from_str(text).map_err(|e| {
+            let line = e
+                .span()
+                .map_or(0, |s| text[..s.start].matches('\n').count() + 1);
+            anyhow::anyhow!("line {line}: {}", e.message())
+        })?;
         if let Some(g) = &c.genesis_hash {
             parse_hash(g)?;
         }

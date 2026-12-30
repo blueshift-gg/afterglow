@@ -47,10 +47,7 @@ pub async fn tick(state: &State, chain: &impl Chain, payer: Option<&Payer>) -> R
         state.metrics.candidates.store(n, Relaxed);
     }
     let Some(payer) = payer else { return Ok(0) };
-    match chain.balance(&payer.pubkey()).await {
-        Ok(b) => state.metrics.payer_balance.store(b, Relaxed),
-        Err(e) => tracing::warn!("rpc: {e:#}"),
-    }
+    state.payer_balance(chain, &payer.pubkey()).await;
     let Some(latest) = chain.latest().await? else {
         return Ok(0);
     };
