@@ -88,9 +88,9 @@ cannot be recovered.
 - **Snapshot boot.** A node started from a snapshot has up to 512 `SlotHashes` entries it did not
   compute (they come from the snapshot's producer), and nothing over RPC says reliably where they
   end. So the sidecar only signs a checkpoint when both the checkpoint block and the block that
-  closes its window are newer than the baseline: the newest finalized slot it saw on its previous
-  successful poll. On start, and after any failed poll, it takes a new baseline
-  and signs nothing until a later block arrives. Every block it signs from was therefore replayed
+  closes its window are newer than the baseline. The baseline is the newest finalized slot of the first
+  successful poll of a session; a session starts when the sidecar starts and again after any
+  failed poll (a restarting node is unreachable for minutes, so it always ends a session). Every block it signs from was therefore replayed
   while the sidecar watched. This drops Leo's catch-up of windows that closed while the sidecar was
   down (6.2): a restart costs a few checkpoints, never a signature over a hash the node did not
   compute.
