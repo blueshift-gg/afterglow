@@ -162,7 +162,7 @@ jobs:
       # Warnings and errors fail the job; info-level style notes (SC2012,
       # SC2086, SC2016) do not.
       - name: ShellCheck
-        run: find scripts firedancer-tap -name '*.sh' -print0 | xargs -0 shellcheck --severity=warning
+        run: find scripts firedancer-tap k8s -name '*.sh' -print0 | xargs -0 shellcheck --severity=warning
       - name: install.sh --dry-run
         run: |
           scripts/install.sh agave --dry-run
@@ -181,3 +181,25 @@ jobs:
           out=$(systemd-analyze verify "$RUNNER_TEMP"/afterglow-*.service 2>&1) || { echo "$out"; exit 1; }
           echo "$out"
           if grep -q 'afterglow-' <<<"$out"; then exit 1; fi
+
+  # The manifests of every service and network, rendered as k8s/deploy.sh
+  # applies them.
+  k8s:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Render and validate
+        run: |
+          out="$RUNNER_TEMP/k8s"
+          mkdir "$out"
+          for env in k8s/networks/*.env; do
+            network=$(basename "$env" .env)
+            for service in coordinator api; do
+              k8s/deploy.sh --render "$service" "$network" "example/$service:0" >"$out/$service-$network.yaml"
+            done
+          done
+          NAMESPACE=example envsubst <k8s/setup/namespace.yaml >"$out/namespace.yaml"
+          docker run --rm -v "$out:/m:ro" "$KUBECONFORM" -strict -summary /m
+        env:
+          KUBECONFORM: ghcr.io/yannh/kubeconform@sha256:6b90a5f23d846140ce0194fe050b1995e546eba938f3a6bf10c039dd5e24588f

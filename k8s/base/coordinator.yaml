@@ -1,0 +1,151 @@
+# afterglow-coordinator on one network, in its own namespace. Rendered and
+# applied by k8s/deploy.sh.
+# Exactly one replica, replaced rather than rolled: candidates are held in
+# memory and one payer finalizes. Sidecars re-post what a restart loses.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: afterglow-coordinator
+  labels:
+    app: afterglow-coordinator
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: afterglow-coordinator
+  template:
+    metadata:
+      labels:
+        app: afterglow-coordinator
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8080"
+        prometheus.io/path: "/metrics"
+        # Restarts the pod when only a secret changed.
+        afterglow/secrets-sha: "${SECRETS_SHA}"
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: afterglow-coordinator
+          image: ${IMAGE}
+          ports:
+            - containerPort: 8080
+              name: http
+          env:
+            - name: RUST_LOG
+              value: "info"
+          volumeMounts:
+            - name: config
+              mountPath: /etc/afterglow
+              readOnly: true
+          # Both probes only check that the process serves at all. /health must
+          # not be a probe: a low balance or a slow RPC would restart the pod
+          # forever, and a red pod must still serve its reason.
+          # The port opens only after the first RPC answers and, on a new network,
+          # after init_latest confirms.
+          startupProbe:
+            tcpSocket:
+              port: 8080
+            periodSeconds: 5
+            failureThreshold: 60
+          livenessProbe:
+            tcpSocket:
+              port: 8080
+            periodSeconds: 20
+          resources:
+            requests:
+              memory: "64Mi"
+              cpu: "50m"
+            limits:
+              memory: "512Mi"
+              cpu: "500m"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+      volumes:
+        # coordinator.toml (it holds the RPC URL) and payer.json.
+        - name: config
+          secret:
+            secretName: afterglow-coordinator
+            defaultMode: 0440
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: afterglow-coordinator
+  labels:
+    app: afterglow-coordinator
+spec:
+  type: ClusterIP
+  ports:
+    - port: 80
+      targetPort: 8080
+      protocol: TCP
+      name: http
+  selector:
+    app: afterglow-coordinator
+---
+# /metrics is not routed: Prometheus scrapes the pod by annotation.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: afterglow-coordinator
+  labels:
+    app: afterglow-coordinator
+  annotations:
+    # Cluster-wide issuer (k8s/setup/cluster-issuer.yaml), so this namespace
+    # needs no copy of the Cloudflare token.
+    cert-manager.io/issuer: afterglow-origin-ca
+    cert-manager.io/issuer-kind: ClusterOriginIssuer
+    cert-manager.io/issuer-group: cert-manager.k8s.cloudflare.com
+    nginx.ingress.kubernetes.io/ssl-redirect: "true"
+    nginx.ingress.kubernetes.io/force-ssl-redirect: "true"
+spec:
+  ingressClassName: nginx
+  tls:
+    - hosts:
+        - ${HOST}
+      secretName: afterglow-coordinator-tls
+  rules:
+    - host: ${HOST}
+      http:
+        paths:
+          - path: /v1
+            pathType: Prefix
+            backend:
+              service:
+                name: afterglow-coordinator
+                port:
+                  number: 80
+          - path: /docs
+            pathType: Prefix
+            backend:
+              service:
+                name: afterglow-coordinator
+                port:
+                  number: 80
+          - path: /openapi.json
+            pathType: Exact
+            backend:
+              service:
+                name: afterglow-coordinator
+                port:
+                  number: 80
+          - path: /health
+            pathType: Exact
+            backend:
+              service:
+                name: afterglow-coordinator
+                port:
+                  number: 80

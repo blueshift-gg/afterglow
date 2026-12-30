@@ -1,0 +1,12 @@
+# Applied once per cluster by an admin. Uses the cloudflare-api-token secret
+# the infrastructure repo already keeps in the origin-ca-issuer namespace.
+apiVersion: cert-manager.k8s.cloudflare.com/v1
+kind: ClusterOriginIssuer
+metadata:
+  name: afterglow-origin-ca
+spec:
+  requestType: OriginECC
+  auth:
+    tokenRef:
+      name: cloudflare-api-token
+      key: api-token

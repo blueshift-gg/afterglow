@@ -12,6 +12,19 @@
 
 **Depends on:** `2026-12-30-afterglow-core.md` and `2026-12-30-afterglow-api.md` complete.
 
+> **Superseded in part, 2026-12-31.** Dean: nothing we deploy may affect
+> anything else we deploy. Tasks 1 and 2 are done differently from the text
+> below, and `k8s/README.md` is now the rollout guide:
+> - one workflow, release tag, namespace, deployer, GitHub environment and set
+>   of secrets per service and network; a push to `master` deploys nothing;
+> - hosts are one level deep (`afterglow-api-devnet.blueshift.gg`), because
+>   Cloudflare's certificate does not cover deeper names;
+> - Task 3 Step 1: the database is created by hand, not through the
+>   infrastructure repo, whose workflow would upgrade the shared Postgres;
+> - Task 3 Step 2 (the program) is done: README, Deployments;
+> - still to do: CI that tests a new coordinator against the last released
+>   sidecar and API, once there is a release.
+
 ## Global Constraints
 
 - Every step that changes a live system (deploying the program, applying manifests, creating databases, setting GitHub secrets, funding keys) is done **only after asking the user**, step by step. Mainnet steps are out of this plan entirely (spec 9: mainnet only with Dean).

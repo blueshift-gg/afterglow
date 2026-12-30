@@ -1,0 +1,13 @@
+target
+**/node_modules
+.git
+.github
+.superpowers
+docs
+monitoring
+# Keys never enter a build context, tracked or not.
+deploy/*.json
+**/*keypair*.json
+**/*.falcon
+**/*.falcon.pub
+**/.env

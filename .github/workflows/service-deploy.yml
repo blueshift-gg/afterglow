@@ -1,0 +1,76 @@
+# Deploy one released version of one service to one network. Called by
+# coordinator.yml and api.yml.
+name: Deploy one service
+
+on:
+  workflow_call:
+    inputs:
+      service:
+        required: true
+        type: string
+      network:
+        required: true
+        type: string
+      version:
+        required: true
+        type: string
+
+jobs:
+  deploy:
+    # The workflow that holds the secrets is master's.
+    if: github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: ${{ inputs.service }}-${{ inputs.network }}
+    concurrency:
+      group: deploy-${{ inputs.service }}-${{ inputs.network }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      packages: read
+    env:
+      SERVICE: ${{ inputs.service }}
+      NETWORK: ${{ inputs.network }}
+      VERSION: ${{ inputs.version }}
+      IMAGE: ghcr.io/${{ github.repository_owner }}/afterglow-${{ inputs.service }}
+    steps:
+      # The manifests of the release itself, so a rollback restores them too.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: refs/tags/${{ inputs.service }}-v${{ inputs.version }}
+          fetch-depth: 0
+
+      - name: Check the release is on master
+        run: git merge-base --is-ancestor HEAD origin/master
+
+      - uses: azure/setup-kubectl@bda439f5f36b99b262ebdcd3613869bddb064c8e # v5.2.0
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Find the image
+        id: image
+        run: |
+          digest=$(docker buildx imagetools inspect "$IMAGE:$VERSION" --format '{{.Manifest.Digest}}')
+          [[ "$digest" == sha256:* ]] || { echo "no digest for $IMAGE:$VERSION" >&2; exit 1; }
+          echo "ref=$IMAGE@$digest" >>"$GITHUB_OUTPUT"
+
+      - name: Deploy
+        env:
+          IMAGE_REF: ${{ steps.image.outputs.ref }}
+          # Not called KUBE_CONFIG: a missing one must fail, not fall back to
+          # an organization secret that can change the whole cluster.
+          DEPLOY_KUBECONFIG: ${{ secrets.DEPLOY_KUBECONFIG }}
+          RPC_URL: ${{ secrets.RPC_URL }}
+          PAYER_KEYPAIR: ${{ secrets.PAYER_KEYPAIR }}
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          WS_URL: ${{ secrets.WS_URL }}
+        run: |
+          if [ -z "$DEPLOY_KUBECONFIG" ]; then echo "DEPLOY_KUBECONFIG is not set in the environment $SERVICE-$NETWORK" >&2; exit 1; fi
+          umask 077
+          export KUBECONFIG="$RUNNER_TEMP/kubeconfig"
+          printf '%s' "$DEPLOY_KUBECONFIG" >"$KUBECONFIG"
+          k8s/deploy.sh "$SERVICE" "$NETWORK" "$IMAGE_REF"

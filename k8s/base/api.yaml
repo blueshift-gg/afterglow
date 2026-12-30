@@ -1,0 +1,162 @@
+# afterglow-api on one network, in its own namespace. Rendered and applied by
+# k8s/deploy.sh.
+# Exactly one replica, replaced rather than rolled: it is the only writer of
+# its index. It resumes from the cursor in Postgres.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: afterglow-api
+  labels:
+    app: afterglow-api
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: afterglow-api
+  template:
+    metadata:
+      labels:
+        app: afterglow-api
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8080"
+        prometheus.io/path: "/metrics"
+        # Restarts the pod when only a secret changed.
+        afterglow/secrets-sha: "${SECRETS_SHA}"
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: afterglow-api
+          image: ${IMAGE}
+          ports:
+            - containerPort: 8080
+              name: http
+          env:
+            - name: RUST_LOG
+              value: "info"
+            - name: PORT
+              value: "8080"
+            - name: COORDINATOR_URL
+              value: "${COORDINATOR_URL}"
+            - name: INDEX_FROM_SLOT
+              value: "${INDEX_FROM_SLOT}"
+            - name: RPC_URL
+              valueFrom:
+                secretKeyRef:
+                  name: afterglow-api
+                  key: rpc-url
+            # Empty: RPC_URL with ws(s)://.
+            - name: WS_URL
+              valueFrom:
+                secretKeyRef:
+                  name: afterglow-api
+                  key: ws-url
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: afterglow-api
+                  key: database-url
+          # Both probes only check that the process serves at all. /health must
+          # not be a probe: a low balance or a slow RPC would restart the pod
+          # forever, and a red pod must still serve its reason.
+          # The port opens after the database migrations.
+          startupProbe:
+            tcpSocket:
+              port: 8080
+            periodSeconds: 5
+            failureThreshold: 60
+          livenessProbe:
+            tcpSocket:
+              port: 8080
+            periodSeconds: 20
+          resources:
+            requests:
+              memory: "64Mi"
+              cpu: "50m"
+            limits:
+              memory: "512Mi"
+              cpu: "500m"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: afterglow-api
+  labels:
+    app: afterglow-api
+spec:
+  type: ClusterIP
+  ports:
+    - port: 80
+      targetPort: 8080
+      protocol: TCP
+      name: http
+  selector:
+    app: afterglow-api
+---
+# /metrics is not routed: Prometheus scrapes the pod by annotation.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: afterglow-api
+  labels:
+    app: afterglow-api
+  annotations:
+    # Cluster-wide issuer (k8s/setup/cluster-issuer.yaml), so this namespace
+    # needs no copy of the Cloudflare token.
+    cert-manager.io/issuer: afterglow-origin-ca
+    cert-manager.io/issuer-kind: ClusterOriginIssuer
+    cert-manager.io/issuer-group: cert-manager.k8s.cloudflare.com
+    nginx.ingress.kubernetes.io/ssl-redirect: "true"
+    nginx.ingress.kubernetes.io/force-ssl-redirect: "true"
+spec:
+  ingressClassName: nginx
+  tls:
+    - hosts:
+        - ${HOST}
+      secretName: afterglow-api-tls
+  rules:
+    - host: ${HOST}
+      http:
+        paths:
+          - path: /v1
+            pathType: Prefix
+            backend:
+              service:
+                name: afterglow-api
+                port:
+                  number: 80
+          - path: /docs
+            pathType: Prefix
+            backend:
+              service:
+                name: afterglow-api
+                port:
+                  number: 80
+          - path: /openapi.json
+            pathType: Exact
+            backend:
+              service:
+                name: afterglow-api
+                port:
+                  number: 80
+          - path: /health
+            pathType: Exact
+            backend:
+              service:
+                name: afterglow-api
+                port:
+                  number: 80

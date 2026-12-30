@@ -1,0 +1,48 @@
+# Release and deploy afterglow-api, and nothing else. A push to a branch
+# never deploys.
+#   1. Push a tag api-vX.Y.Z on master: tests, builds and pushes that image.
+#   2. Run this workflow by hand with a version and a network: deploys that
+#      image to that one network. An older version is a rollback.
+# Secrets: the GitHub environment api-<network> (k8s/README.md).
+name: API
+
+on:
+  push:
+    tags: ["api-v*"]
+  workflow_dispatch:
+    inputs:
+      network:
+        description: Network to deploy to
+        required: true
+        type: choice
+        options: [devnet]
+      version:
+        description: Released version, e.g. 0.1.0
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    if: github.event_name == 'push'
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/service-release.yml
+    with:
+      service: api
+
+  deploy:
+    if: github.event_name == 'workflow_dispatch'
+    permissions:
+      contents: read
+      packages: read
+    uses: ./.github/workflows/service-deploy.yml
+    with:
+      service: api
+      network: ${{ inputs.network }}
+      version: ${{ inputs.version }}
+    # The environment's: DEPLOY_KUBECONFIG, RPC_URL, DATABASE_URL, WS_URL (optional).
+    secrets: inherit
