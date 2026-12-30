@@ -262,7 +262,8 @@ layout). Rebuild it whenever you upgrade Firedancer:
 
 ```sh
 # in your Firedancer checkout, after its ./deps.sh, as for the validator:
-/path/to/afterglow/firedancer-tap/build.sh .   # prints the binary's path
+bin=$(/path/to/afterglow/firedancer-tap/build.sh .)   # prints the binary's path
+sudo install -o root -g root -m 0755 "$bin" /usr/local/bin/afterglow-fd-tap
 ```
 
 `build.sh` copies `firedancer-tap/` to `src/app/afterglow-fd-tap/` and runs
@@ -271,9 +272,18 @@ sidecar as root or as the validator's user (the tap must read the
 validator's hugetlbfs files; it drops to the validator's user after
 mapping them). The validator needs no RPC tile for the sidecar.
 
+The sidecar signs whatever the tap reports, so **install the tap
+root-owned and read-only, and never point `fd_tap_path` at the build
+tree.** At startup the sidecar resolves symlinks and refuses a tap that is
+not owned by root or the sidecar's user, is writable by group or others,
+or sits under a directory (up to `/`) with either fault. The tap logs to
+stderr only (the sidecar's log); it never writes the validator's
+`[log] path`. To keep its own log file, pass `--log-path` when running it
+by hand.
+
 ```toml
 client = "firedancer"
-fd_tap_path = "/opt/firedancer/build/native/gcc/bin/afterglow-fd-tap"
+fd_tap_path = "/usr/local/bin/afterglow-fd-tap"   # root-owned, 0755
 fd_config_path = "/etc/firedancer/config.toml"   # the validator's own config
 # rpc = "http://127.0.0.1:8899"   # optional: any RPC of the cluster, read only
 #                                 # for the FalconKey alarm (pending
@@ -810,7 +820,8 @@ them `finalized`.
 - **Stake.** Its vote account (node = authorized voter = identity, BLS key
   derived from it) had 900,000 SOL delegated, 47.3% once active. The
   bootstrap held 52.7%, so no checkpoint finalizes without Firedancer.
-- **Tap.** Built with `firedancer-tap/build.sh` against the same checkout.
+- **Tap.** Built with `firedancer-tap/build.sh` against the same checkout,
+  installed root-owned (0755) by `cluster.sh prep`.
   Driver: [`scripts/fd/cluster.sh`](scripts/fd/cluster.sh), host shared with
   other users.
 
@@ -855,6 +866,16 @@ Results:
   Firedancer needed.
 - `down`: listening ports, hugepages, mounts, sysctls and `/root`'s ACL all
   as before.
+
+**Rerun after the final review fixes** (08:39 exit 0). The tap was
+installed root-owned (0755) by `prep` and passed the sidecar's path check;
+it booted with its own log path (`/dev/null`, stderr only). Same steps:
+vote account creation diverged again (slot 412). Gate: 3135, 3199 and 3263
+finalized with Firedancer needed (others 59.6%). Restart: slot record 3263,
+baseline 3318, first new signature 3327, nothing signed twice. Tap kill:
+the sidecar waited 3 s (the respawn backoff), and a new tap attached 6 s
+after the kill. New baseline 3382, then 3391, 3455 and 3519 finalized with
+Firedancer needed. `down`: all as before.
 
 Two Firedancer interop findings, both fail-safe:
 

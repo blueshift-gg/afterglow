@@ -250,18 +250,19 @@ so each pair `(child, parent)` says that `parent` is the last block of its 64-sl
 `child` is in a later window. The sidecar signs `(parent.slot, parent.bank_hash)` for each such
 pair. It never uses the response's context slot.
 
-**Rooted check (new).** Before signing a checkpoint, the sidecar confirms that its node actually
-rooted the checkpoint's slot and the closing child's slot, not just that RPC calls them finalized:
-both slots must appear in `getBlocks` at `finalized` commitment (served from the blockstore's
-rooted slots, which Agave writes only in `set_root`, and Firedancer only after replay). If either
-is missing it waits and retries; it never signs from a bank the node did not root.
+**Rooted check (new, `agave` adapter).** Before signing a checkpoint, the sidecar confirms that its
+node actually rooted the checkpoint's slot and the closing child's slot, not just that RPC calls
+them finalized: both slots must appear in `getBlocks` at `finalized` commitment (served from the
+blockstore's rooted slots, which Agave writes only in `set_root`). If either is missing it waits
+and retries; it never signs from a bank the node did not root. The `firedancer` adapter has no
+RPC check; its links come only from root advances (below).
 
 Why this is enough (checked in Agave's code, 2026-12-30): `getBlocks` at `finalized` lists only
 blockstore roots (`rpc/src/rpc.rs:1480-1485`), which production code marks only in votor's
 `set_root` (`votor/src/root_utils.rs:148`). BankForks holds one bank per slot and `set_root` prunes
 every bank that does not descend from the new root (`runtime/src/bank_forks.rs:659-697`). So
 whatever bank RPC serves at `finalized` descends from the node's root, and for any rooted slot its
-`SlotHashes` entry is the rooted bank's hash. Firedancer's `finalized` bank is its root already.
+`SlotHashes` entry is the rooted bank's hash.
 
 Agave needs `--rpc-port` (bind it to localhost).
 
@@ -314,7 +315,19 @@ the genesis the validator booted from (its genesis tile loads it and checks
 file means no genesis in `hello`, and the sidecar never signs.
 
 `/health` is red while the tap is down, when no root advanced for 30 s, or when signing is stuck.
-`rpc` is optional with `client = "firedancer"`: it is read only for the FalconKey alarm.
+A failed tap is restarted after 3 s, doubling to at most 60 s; a tap that says hello and delivers a
+root resets the delay. `rpc` is optional with `client = "firedancer"`: it is read only for the
+FalconKey alarm and `status` (which reports that part as unavailable without it).
+
+The tap is a trust boundary: the sidecar typically runs as root and signs what the tap reports. At
+startup it refuses an `fd_tap_path` that, after resolving symlinks, is not owned by root or the
+sidecar's user, is writable by group or others, or sits under a directory (up to `/`) with those
+faults; a root-owned sticky directory such as `/tmp` is allowed. Install it with `install -o root
+-g root -m 0755`, not from the build tree. The tap drops to the validator's uid/gid after joining
+the workspace, and logs to stderr only (or to its own `--log-path`); it never opens the validator's
+`[log] path`, which Firedancer's `fd_main` would (appending to the validator's log, or for `"-"`
+writing to stdout, the record stream). Strings from the tap are stripped of control characters
+before they are logged.
 
 The tap is coupled to Firedancer's build (struct layouts, topology); an upstream read-only consumer
 API, or a `getBlocks` in the RPC tile, would remove that coupling (`scripts/fd/UPSTREAM-getBlocks.md`).

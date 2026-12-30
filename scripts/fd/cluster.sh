@@ -55,7 +55,11 @@ AFTERGLOW=${AFTERGLOW:-$WORK/afterglow}
 STAKES=${STAKES:-$WORK/epoch-stakes-program}
 C=$WORK/cluster
 FD=$(ls "$FD_DIR"/build/native/*/*/bin/firedancer-dev | head -1)
-TAP=$(ls "$FD_DIR"/build/native/*/*/bin/afterglow-fd-tap | head -1)
+TAP_BUILT=$(ls "$FD_DIR"/build/native/*/*/bin/afterglow-fd-tap | head -1)
+# The sidecar refuses a tap others could replace (spec 6.1), so prep installs
+# a root-owned 0755 copy; on a host of your own use /usr/local/bin. Never the
+# build tree.
+TAP=$WORK/bin/afterglow-fd-tap
 BIN=$AFTERGLOW/target/release
 RPC=http://127.0.0.1:28899
 COORD=http://127.0.0.1:28180
@@ -146,6 +150,8 @@ prep)
     [ -f "$C/$n.pid" ] && kill -0 "$(cat "$C/$n.pid")" 2>/dev/null && { echo "$n still runs: run down first" >&2; exit 1; }
   done
   rm -rf "$C"; mkdir -p "$C"
+  mkdir -p -m 0755 "$WORK/bin"
+  install -o root -g root -m 0755 "$TAP_BUILT" "$TAP"
   [ -d "$LOGS" ] && mv "$LOGS" "$LOGS-$(date +%Y%m%d-%H%M%S)"
   mkdir -p "$LOGS/fd"
   for port in 28001 28180 28181 28182 28899 28900 17999 18001 18003 18004 18005 18010 18701 18702 18899 18902 19001 19007; do

@@ -23,7 +23,7 @@ On an x86_64 Linux host, as root (Firedancer drops to `nobody`):
 git clone https://github.com/firedancer-io/firedancer && cd firedancer
 git checkout v26.12.2 && git submodule update --init --recursive
 ./deps.sh check && make -j firedancer-dev
-/path/to/afterglow/firedancer-tap/build.sh .
+/path/to/afterglow/firedancer-tap/build.sh .   # cluster.sh prep installs it root-owned
 # In this repository (and epoch-stakes-program @ a14dd59, built):
 scripts/check-sbf-frames.sh
 cargo build --release -p afterglow-sidecar -p afterglow-coordinator --bins
