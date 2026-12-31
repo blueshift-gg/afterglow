@@ -1,7 +1,7 @@
 //! The `agave` adapter: finalized checkpoints read from the operator's own
 //! node over standard JSON-RPC (spec 6.1).
 
-use afterglow_core::{closes_window, Attestation};
+use afterglow_core::{Attestation, Cadence};
 use anyhow::{bail, ensure, Context, Result};
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use serde_json::json;
@@ -21,8 +21,9 @@ impl CheckpointSource for Agave {
         &mut self,
         cursor: Option<u64>,
         baseline: u64,
+        cadence: &Cadence,
     ) -> Result<(u64, Vec<Checkpoint>)> {
-        finalized(&self.rpc, cursor, baseline).await
+        finalized(&self.rpc, cursor, baseline, cadence).await
     }
 
     async fn rooted(&mut self, slots: &[u64]) -> Result<bool> {
@@ -35,7 +36,7 @@ impl CheckpointSource for Agave {
 }
 
 /// The newest slot in the finalized `SlotHashes`, and the checkpoint of every
-/// window closed by a block after `cursor` (when given) whose checkpoint
+/// window of `cadence` closed by a block after `cursor` (when given) whose checkpoint
 /// block is after `baseline`, oldest first.
 ///
 /// `baseline` keeps a session from signing anything it did not watch the
@@ -59,6 +60,7 @@ pub async fn finalized(
     rpc: &str,
     cursor: Option<u64>,
     baseline: u64,
+    cadence: &Cadence,
 ) -> Result<(u64, Vec<Checkpoint>)> {
     let r = rpc_call(
         rpc,
@@ -89,7 +91,7 @@ pub async fn finalized(
         {
             break;
         }
-        if closes_window(parent.slot, child.slot) {
+        if cadence.closes_window(parent.slot, child.slot) {
             checkpoints.push(Checkpoint {
                 attestation: Attestation {
                     slot: parent.slot,
@@ -124,8 +126,21 @@ pub async fn rooted(rpc: &str, slots: &[u64]) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testutil::Node;
+    use crate::testutil::{Node, CADENCE_128, CHECKPOINTS_128};
     use std::sync::atomic::Ordering::Relaxed;
+
+    /// Under a switch from 64 to 128 at 5120, over a chain with a gap
+    /// (5180..=5190): the last block of each window on either side.
+    #[tokio::test]
+    async fn finalized_follows_the_cadence() {
+        let node = Node::new([1; 32], 5400, |s| [s as u8; 32]);
+        *node.missing.lock().unwrap() = (5180..=5190).collect();
+        let rpc = node.serve().await;
+        let c = CADENCE_128;
+        let (_, got) = finalized(&rpc, None, 4999, &c).await.unwrap();
+        let slots: Vec<_> = got.iter().map(|c| c.attestation.slot).collect();
+        assert_eq!(slots, CHECKPOINTS_128);
+    }
 
     #[tokio::test]
     async fn finalized_filters_by_cursor_and_baseline() {
@@ -136,17 +151,21 @@ mod tests {
                 .map(|c| (c.attestation.slot, c.child))
                 .collect::<Vec<_>>()
         };
-        let (newest, c) = finalized(&rpc, None, 0).await.unwrap();
+        let (newest, c) = finalized(&rpc, None, 0, &Cadence::DEFAULT).await.unwrap();
         assert_eq!(newest, 300);
         assert_eq!(slots(&c), [(62, 65), (127, 128), (191, 192), (255, 256)]);
         // The checkpoint block must be after the baseline...
-        let (_, c) = finalized(&rpc, None, 127).await.unwrap();
+        let (_, c) = finalized(&rpc, None, 127, &Cadence::DEFAULT).await.unwrap();
         assert_eq!(slots(&c), [(191, 192), (255, 256)]);
         // ...and the closing block after the cursor.
-        let (_, c) = finalized(&rpc, Some(192), 0).await.unwrap();
+        let (_, c) = finalized(&rpc, Some(192), 0, &Cadence::DEFAULT)
+            .await
+            .unwrap();
         assert_eq!(slots(&c), [(255, 256)]);
         assert_eq!(c[0].attestation.bank_hash, [255; 32]);
-        let (_, c) = finalized(&rpc, Some(300), 0).await.unwrap();
+        let (_, c) = finalized(&rpc, Some(300), 0, &Cadence::DEFAULT)
+            .await
+            .unwrap();
         assert!(c.is_empty());
     }
 
@@ -183,7 +202,7 @@ mod tests {
         };
         assert_eq!((n, entry(0).0, entry(n - 1).0), (282, 281, 0));
 
-        let (newest, c) = finalized(&rpc, None, 0).await.unwrap();
+        let (newest, c) = finalized(&rpc, None, 0, &Cadence::DEFAULT).await.unwrap();
         assert_eq!(newest, 281);
         let got: Vec<_> = c.iter().map(|c| (c.attestation.slot, c.child)).collect();
         assert_eq!(got, [(63, 64), (127, 128), (191, 192), (255, 256)]);
@@ -194,7 +213,7 @@ mod tests {
                 (c.attestation.slot, hash)
             );
         }
-        let (_, c) = finalized(&rpc, None, 200).await.unwrap();
+        let (_, c) = finalized(&rpc, None, 200, &Cadence::DEFAULT).await.unwrap();
         assert_eq!(c.len(), 1, "baseline 200 leaves only 255");
 
         let genesis = fetch_genesis_hash(&rpc).await.unwrap();

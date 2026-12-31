@@ -27,7 +27,7 @@ use std::sync::atomic::Ordering::Relaxed;
 use std::sync::Arc;
 use std::time::Duration;
 
-use afterglow_core::{closes_window, Attestation};
+use afterglow_core::{Attestation, Cadence};
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use tokio::process::Child;
 use tokio::sync::mpsc;
@@ -273,11 +273,16 @@ impl Chain {
         Ok(())
     }
 
-    fn checkpoints(&self, cursor: Option<u64>, baseline: u64) -> Vec<Checkpoint> {
+    fn checkpoints(
+        &self,
+        cursor: Option<u64>,
+        baseline: u64,
+        cadence: &Cadence,
+    ) -> Vec<Checkpoint> {
         self.links
             .iter()
             .filter(|l| cursor.is_none_or(|c| l.child > c) && l.parent_slot > baseline)
-            .filter(|l| closes_window(l.parent_slot, l.child))
+            .filter(|l| cadence.closes_window(l.parent_slot, l.child))
             .map(|l| Checkpoint {
                 attestation: Attestation {
                     slot: l.parent_slot,
@@ -602,13 +607,14 @@ impl CheckpointSource for Firedancer {
         &mut self,
         cursor: Option<u64>,
         baseline: u64,
+        cadence: &Cadence,
     ) -> Result<(u64, Vec<Checkpoint>)> {
         self.drain().await?;
         ensure!(self.chain.hello, "waiting for the tap's hello");
         let Some((newest, _)) = self.chain.root else {
             bail!("no root advanced since the tap attached");
         };
-        Ok((newest, self.chain.checkpoints(cursor, baseline)))
+        Ok((newest, self.chain.checkpoints(cursor, baseline, cadence)))
     }
 
     /// Every link came from a `root_advanced` walk: rooted by construction.
@@ -734,7 +740,7 @@ pub mod tests {
         let m = Arc::new(Metrics::default());
         let mut fd = taps.source(m.clone());
         // The first call starts the tap; nothing has arrived yet.
-        assert!(fd.finalized(None, 0).await.is_err());
+        assert!(fd.finalized(None, 0, &Cadence::DEFAULT).await.is_err());
         assert_eq!(taps.count(), 1);
         (taps, fd, m)
     }
@@ -743,28 +749,46 @@ pub mod tests {
     async fn fd_root_advance_emits_rooted_links_in_order() {
         let (taps, mut fd, m) = started().await;
         taps.send([hello(), completed(10, 9)]);
-        let e = fd.finalized(None, 0).await.unwrap_err();
+        let e = fd.finalized(None, 0, &Cadence::DEFAULT).await.unwrap_err();
         assert!(e.to_string().contains("no root"), "{e:#}");
         assert_eq!(m.source_down.load(Relaxed), 0, "hello received");
         taps.send(run_of(11, 70));
         taps.send([root(70)]);
-        let (newest, c) = fd.finalized(None, 0).await.unwrap();
+        let (newest, c) = fd.finalized(None, 0, &Cadence::DEFAULT).await.unwrap();
         assert_eq!(newest, 70);
         // The walk stopped at 10, the first block the tap saw.
         assert_eq!(pairs(&c), [(63, 64)]);
         assert_eq!(c[0].attestation.bank_hash, bank(63, 0));
         taps.send(run_of(71, 200));
         taps.send([root(130), root(200)]);
-        let (newest, c) = fd.finalized(Some(70), 0).await.unwrap();
+        let (newest, c) = fd.finalized(Some(70), 0, &Cadence::DEFAULT).await.unwrap();
         assert_eq!(newest, 200);
         assert_eq!(pairs(&c), [(127, 128), (191, 192)]);
         // Cursor and baseline filter as for Agave.
-        let (_, c) = fd.finalized(Some(128), 0).await.unwrap();
+        let (_, c) = fd.finalized(Some(128), 0, &Cadence::DEFAULT).await.unwrap();
         assert_eq!(pairs(&c), [(191, 192)]);
-        let (_, c) = fd.finalized(None, 127).await.unwrap();
+        let (_, c) = fd.finalized(None, 127, &Cadence::DEFAULT).await.unwrap();
         assert_eq!(pairs(&c), [(191, 192)]);
         assert_eq!(fd.genesis_hash().await.unwrap(), GENESIS);
         assert!(fd.rooted(&[191, 192]).await.unwrap());
+    }
+
+    /// The same chain and switch as Agave's `finalized_follows_the_cadence`:
+    /// the same checkpoints.
+    #[tokio::test]
+    async fn fd_follows_the_cadence() {
+        use crate::testutil::{CADENCE_128, CHECKPOINTS_128};
+        let (taps, mut fd, _) = started().await;
+        taps.send([hello(), completed(5000, 4999), root(5000)]);
+        taps.send(run_of(5001, 5179));
+        taps.send([completed(5191, 5179)]);
+        taps.send(run_of(5192, 5400));
+        taps.send([root(5400)]);
+        let (newest, c) = fd.finalized(None, 4999, &CADENCE_128).await.unwrap();
+        assert_eq!(newest, 5400);
+        let slots: Vec<_> = c.iter().map(|c| c.attestation.slot).collect();
+        // 5000 opens the session's chain, so the walk starts after it.
+        assert_eq!(slots, CHECKPOINTS_128);
     }
 
     #[tokio::test]
@@ -780,7 +804,7 @@ pub mod tests {
             completed(131, 129),
         ]);
         taps.send([root(131)]);
-        let (newest, c) = fd.finalized(None, 0).await.unwrap();
+        let (newest, c) = fd.finalized(None, 0, &Cadence::DEFAULT).await.unwrap();
         assert_eq!(newest, 131);
         assert_eq!(pairs(&c), [(62, 66), (70, 129)]);
         assert_eq!(c[1].attestation.bank_hash, bank(70, 0));
@@ -798,7 +822,7 @@ pub mod tests {
             completed_on(128, 0, 127, 1),
             root(128),
         ]);
-        let (_, c) = fd.finalized(None, 0).await.unwrap();
+        let (_, c) = fd.finalized(None, 0, &Cadence::DEFAULT).await.unwrap();
         assert_eq!(pairs(&c), [(127, 128)]);
         assert_eq!(c[0].attestation.bank_hash, bank(127, 1));
         assert_ne!(bank(127, 0), bank(127, 1));
@@ -810,20 +834,23 @@ pub mod tests {
         taps.send([hello()]);
         taps.send(run_of(1, 70));
         taps.send([root(70)]);
-        assert!(fd.finalized(None, 0).await.is_ok());
+        assert!(fd.finalized(None, 0, &Cadence::DEFAULT).await.is_ok());
         taps.send([Record::Gap {
             expected_seq: 5,
             found_seq: 70_000,
         }]);
-        let e = fd.finalized(Some(70), 0).await.unwrap_err();
+        let e = fd
+            .finalized(Some(70), 0, &Cadence::DEFAULT)
+            .await
+            .unwrap_err();
         assert!(format!("{e:#}").contains("Gap"), "{e:#}");
         assert_eq!(m.fd_session_resets.load(Relaxed), 1);
         assert_eq!(m.source_down.load(Relaxed), 1);
         // The next call starts a new tap, which knows nothing yet.
-        assert!(fd.finalized(None, 0).await.is_err());
+        assert!(fd.finalized(None, 0, &Cadence::DEFAULT).await.is_err());
         assert_eq!(taps.count(), 2);
         taps.send([hello(), completed(140, 139), root(140)]);
-        let (newest, c) = fd.finalized(None, 0).await.unwrap();
+        let (newest, c) = fd.finalized(None, 0, &Cadence::DEFAULT).await.unwrap();
         assert_eq!((newest, c.len()), (140, 0));
     }
 
@@ -833,14 +860,17 @@ pub mod tests {
         taps.send([hello()]);
         taps.send(run_of(1, 70));
         taps.send([root(70)]);
-        assert!(fd.finalized(None, 0).await.is_ok());
+        assert!(fd.finalized(None, 0, &Cadence::DEFAULT).await.is_ok());
         taps.end("tap exited (exit status: 1)");
-        let e = fd.finalized(Some(70), 0).await.unwrap_err();
+        let e = fd
+            .finalized(Some(70), 0, &Cadence::DEFAULT)
+            .await
+            .unwrap_err();
         assert!(format!("{e:#}").contains("TapExited"), "{e:#}");
         // A tap whose stream just closes, too.
-        assert!(fd.finalized(None, 0).await.is_err());
+        assert!(fd.finalized(None, 0, &Cadence::DEFAULT).await.is_err());
         taps.txs.lock().unwrap().clear();
-        let e = fd.finalized(None, 0).await.unwrap_err();
+        let e = fd.finalized(None, 0, &Cadence::DEFAULT).await.unwrap_err();
         assert!(format!("{e:#}").contains("closed"), "{e:#}");
         assert_eq!(m.fd_session_resets.load(Relaxed), 2);
         assert_eq!(m.fd_tap_starts.load(Relaxed), 2);
@@ -854,16 +884,16 @@ pub mod tests {
             genesis_hash: Some(GENESIS),
             fd_version: "future".into(),
         }]);
-        let e = fd.finalized(None, 0).await.unwrap_err();
+        let e = fd.finalized(None, 0, &Cadence::DEFAULT).await.unwrap_err();
         assert!(format!("{e:#}").contains("format version 2"), "{e:#}");
         assert_eq!(m.fd_session_resets.load(Relaxed), 1);
         // Records before hello, and a second hello, are errors too.
-        assert!(fd.finalized(None, 0).await.is_err());
+        assert!(fd.finalized(None, 0, &Cadence::DEFAULT).await.is_err());
         taps.send([root(5)]);
-        assert!(fd.finalized(None, 0).await.is_err());
-        assert!(fd.finalized(None, 0).await.is_err());
+        assert!(fd.finalized(None, 0, &Cadence::DEFAULT).await.is_err());
+        assert!(fd.finalized(None, 0, &Cadence::DEFAULT).await.is_err());
         taps.send([hello(), hello()]);
-        assert!(fd.finalized(None, 0).await.is_err());
+        assert!(fd.finalized(None, 0, &Cadence::DEFAULT).await.is_err());
         assert_eq!(m.fd_session_resets.load(Relaxed), 3);
     }
 
@@ -877,7 +907,7 @@ pub mod tests {
             block_id: id(70, 0),
             bank_hash: [9; 32],
         }]);
-        let e = fd.finalized(None, 0).await.unwrap_err();
+        let e = fd.finalized(None, 0, &Cadence::DEFAULT).await.unwrap_err();
         assert!(format!("{e:#}").contains("BankHashMismatch"), "{e:#}");
         assert_eq!(m.fd_bank_hash_mismatches.load(Relaxed), 1);
     }
@@ -900,7 +930,7 @@ pub mod tests {
             let (taps, mut fd, m) = started().await;
             taps.send([hello()]);
             taps.send(records);
-            assert!(fd.finalized(None, 0).await.is_err());
+            assert!(fd.finalized(None, 0, &Cadence::DEFAULT).await.is_err());
             assert_eq!(m.fd_session_resets.load(Relaxed), 1);
         }
     }
@@ -911,7 +941,7 @@ pub mod tests {
         taps.send([hello()]);
         taps.send(run_of(1, 5000));
         taps.send([root(5000)]);
-        let (_, c) = fd.finalized(None, 0).await.unwrap();
+        let (_, c) = fd.finalized(None, 0, &Cadence::DEFAULT).await.unwrap();
         assert!(
             c.iter().all(|c| c.child >= 5000 - KEEP_SLOTS),
             "{:?}",
@@ -950,41 +980,41 @@ pub mod tests {
         let mut fd = taps
             .source(m.clone())
             .with_backoff(BACKOFF_MIN, BACKOFF_MAX);
-        assert!(fd.finalized(None, 0).await.is_err());
+        assert!(fd.finalized(None, 0, &Cadence::DEFAULT).await.is_err());
         assert_eq!(taps.count(), 1);
         let mut n = 1;
         for delay in [3u64, 6, 12, 24, 48, 60, 60] {
             taps.end("tap exited (exit status: 1)");
-            assert!(fd.finalized(None, 0).await.is_err()); // the session ends
+            assert!(fd.finalized(None, 0, &Cadence::DEFAULT).await.is_err()); // the session ends
             tokio::time::advance(Duration::from_millis(delay * 1000 - 100)).await;
-            let e = fd.finalized(None, 0).await.unwrap_err();
+            let e = fd.finalized(None, 0, &Cadence::DEFAULT).await.unwrap_err();
             assert!(e.to_string().contains("restarting the tap in"), "{e:#}");
             assert_eq!(taps.count(), n, "respawned before {delay} s");
             assert_eq!(m.source_down.load(Relaxed), 1, "health stays red");
             tokio::time::advance(Duration::from_millis(100)).await;
-            assert!(fd.finalized(None, 0).await.is_err()); // spawned, no hello yet
+            assert!(fd.finalized(None, 0, &Cadence::DEFAULT).await.is_err()); // spawned, no hello yet
             n += 1;
             assert_eq!(taps.count(), n, "not respawned after {delay} s");
         }
         // A healthy tap: hello and a root. Its failure waits 3 s again.
         taps.send([hello(), completed(10, 9), root(10)]);
-        assert!(fd.finalized(None, 0).await.is_ok());
+        assert!(fd.finalized(None, 0, &Cadence::DEFAULT).await.is_ok());
         assert_eq!(m.source_down.load(Relaxed), 0);
         taps.end("tap exited");
-        assert!(fd.finalized(None, 0).await.is_err());
+        assert!(fd.finalized(None, 0, &Cadence::DEFAULT).await.is_err());
         tokio::time::advance(Duration::from_millis(2900)).await;
-        assert!(fd.finalized(None, 0).await.is_err());
+        assert!(fd.finalized(None, 0, &Cadence::DEFAULT).await.is_err());
         assert_eq!(taps.count(), n);
         tokio::time::advance(Duration::from_millis(100)).await;
-        assert!(fd.finalized(None, 0).await.is_err());
+        assert!(fd.finalized(None, 0, &Cadence::DEFAULT).await.is_err());
         assert_eq!(taps.count(), n + 1);
         // A hello alone is not healthy yet: the delay keeps growing.
         taps.send([hello()]);
-        assert!(fd.finalized(None, 0).await.is_err());
+        assert!(fd.finalized(None, 0, &Cadence::DEFAULT).await.is_err());
         taps.end("tap exited");
-        assert!(fd.finalized(None, 0).await.is_err());
+        assert!(fd.finalized(None, 0, &Cadence::DEFAULT).await.is_err());
         tokio::time::advance(Duration::from_millis(5900)).await;
-        assert!(fd.finalized(None, 0).await.is_err());
+        assert!(fd.finalized(None, 0, &Cadence::DEFAULT).await.is_err());
         assert_eq!(taps.count(), n + 1, "hello alone reset the backoff");
     }
 
@@ -1151,18 +1181,18 @@ pub mod tests {
             }),
             m.clone(),
         );
-        let e = fd.finalized(None, 0).await.unwrap_err();
+        let e = fd.finalized(None, 0, &Cadence::DEFAULT).await.unwrap_err();
         assert!(format!("{e:#}").contains("No such file"), "{e:#}");
         assert_eq!(tries.load(Relaxed), 1);
         let mut n = 1;
         for delay in [3u64, 6, 12, 24, 48, 60, 60] {
             tokio::time::advance(Duration::from_millis(delay * 1000 - 100)).await;
-            let e = fd.finalized(None, 0).await.unwrap_err();
+            let e = fd.finalized(None, 0, &Cadence::DEFAULT).await.unwrap_err();
             assert!(e.to_string().contains("restarting the tap in"), "{e:#}");
             assert_eq!(tries.load(Relaxed), n, "retried before {delay} s");
             assert_eq!(m.source_down.load(Relaxed), 1, "health stays red");
             tokio::time::advance(Duration::from_millis(100)).await;
-            assert!(fd.finalized(None, 0).await.is_err());
+            assert!(fd.finalized(None, 0, &Cadence::DEFAULT).await.is_err());
             n += 1;
             assert_eq!(tries.load(Relaxed), n, "not retried after {delay} s");
         }
@@ -1239,7 +1269,7 @@ pub mod tests {
         // A long finality stall: blocks keep coming, roots do not.
         for chunk in (1..=20_000u64).collect::<Vec<_>>().chunks(5000) {
             taps.send(run_of(chunk[0], *chunk.last().unwrap()));
-            let e = fd.finalized(None, 0).await.unwrap_err();
+            let e = fd.finalized(None, 0, &Cadence::DEFAULT).await.unwrap_err();
             assert!(e.to_string().contains("no root"), "{e:#}");
         }
         assert!(
@@ -1249,7 +1279,7 @@ pub mod tests {
         );
         // Roots resume: the walk stops at the oldest block kept.
         taps.send([root(20_000)]);
-        let (newest, c) = fd.finalized(None, 0).await.unwrap();
+        let (newest, c) = fd.finalized(None, 0, &Cadence::DEFAULT).await.unwrap();
         assert_eq!(newest, 20_000);
         assert!(!c.is_empty());
         assert!(c
@@ -1262,7 +1292,7 @@ pub mod tests {
         let (taps, mut fd, m) = started().await;
         taps.send([hello()]);
         taps.bad("unknown record type 9");
-        let e = fd.finalized(None, 0).await.unwrap_err();
+        let e = fd.finalized(None, 0, &Cadence::DEFAULT).await.unwrap_err();
         assert!(format!("{e:#}").contains("BadRecord"), "{e:#}");
         assert_eq!(m.fd_session_resets.load(Relaxed), 1);
     }
@@ -1287,7 +1317,7 @@ pub mod tests {
     async fn until_err(fd: &mut Firedancer) -> anyhow::Error {
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
-            if let Err(e) = fd.finalized(None, 0).await {
+            if let Err(e) = fd.finalized(None, 0, &Cadence::DEFAULT).await {
                 if !e.to_string().contains("hello") && !e.to_string().contains("no root") {
                     return e;
                 }
@@ -1364,7 +1394,7 @@ pub mod tests {
         let mut fd = Firedancer::process(tap, "/etc/fd.toml".into(), m.clone());
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
         let (newest, c) = loop {
-            if let Ok(r) = fd.finalized(None, 0).await {
+            if let Ok(r) = fd.finalized(None, 0, &Cadence::DEFAULT).await {
                 break r;
             }
             assert!(
@@ -1375,7 +1405,7 @@ pub mod tests {
         };
         assert_eq!((newest, pairs(&c)), (70, vec![(63, 64)]));
         let e = loop {
-            match fd.finalized(Some(70), 0).await {
+            match fd.finalized(Some(70), 0, &Cadence::DEFAULT).await {
                 Ok(_) => tokio::time::sleep(std::time::Duration::from_millis(20)).await,
                 Err(e) => break e,
             }

@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use afterglow::{FALCON_SIG_LEN, MESSAGE_BANK_HASH, MESSAGE_LEN, PREPARED_LEN, THRESHOLD_BPS};
 use afterglow_core::api::{CheckpointState, CheckpointStatus};
-use afterglow_core::{CANDIDATE_LIFETIME, WINDOW};
+use afterglow_core::{Cadence, CANDIDATE_LIFETIME};
 use anyhow::Result;
 use solana_pubkey::Pubkey;
 
@@ -25,7 +25,7 @@ use crate::stream::Events;
 /// moved on). Candidates live [`CANDIDATE_LIFETIME`] slots.
 pub const CLOSE_DELAY: u64 = 640;
 /// At most this many distinct `(slot, message)` candidates per vote per
-/// 64-slot window (`slot / 64`).
+/// window of the coordinator's cadence.
 pub const MAX_CANDIDATES_PER_VOTE_WINDOW: usize = 2;
 /// Stake sets kept (highest epochs).
 const STAKE_SETS_KEPT: usize = 4;
@@ -131,8 +131,11 @@ pub struct Tip {
 pub struct Inner {
     /// Ordered by slot, so per-slot lookups and purges are range operations.
     pub candidates: BTreeMap<CandidateKey, Candidate>,
-    /// (vote, window) → the candidates it has signed in that window.
+    /// (vote, first slot of a window) → the candidates it has signed in
+    /// that window of `cadence`.
     pub vote_windows: HashMap<(Pubkey, u64), Vec<CandidateKey>>,
+    /// The coordinator's checkpoint cadence (`StateConfig::cadence`).
+    pub cadence: Cadence,
     falcon_keys: HashMap<Pubkey, KeyEntry>,
     /// Last generation handed out (global, so never reused for any vote).
     last_generation: u64,
@@ -244,6 +247,15 @@ pub struct StateConfig {
     pub balance_ttl: Duration,
     /// `/health` is red while the payer holds fewer lamports than this.
     pub low_balance_lamports: u64,
+    /// The checkpoint cadence announced at `GET /v1/cadence`; a vote's
+    /// candidate allowance is per window of it.
+    pub cadence: Cadence,
+    /// Refuse posts whose slot is not a checkpoint of `cadence` (from
+    /// `SlotHashes`). Always on in a deployment; off only for fakes that
+    /// post arbitrary slots (tests, loadgen).
+    pub check_checkpoints: bool,
+    /// How long a fetched `SlotHashes` is reused.
+    pub slot_hashes_ttl: Duration,
 }
 
 impl Default for StateConfig {
@@ -251,7 +263,8 @@ impl Default for StateConfig {
         Self {
             tip_ttl: Duration::from_millis(400),
             missing_stake_set_ttl: Duration::from_secs(2),
-            // Sidecars post every 64 slots (about 26 s): a shorter TTL is
+            // Sidecars post once a window (64 slots, about 26 s, by
+            // default): a shorter TTL is
             // one `getAccountInfo` for every post.
             falcon_key_ttl: Duration::from_secs(600),
             refetch_backoff: Duration::from_secs(5),
@@ -266,9 +279,15 @@ impl Default for StateConfig {
             slot_stale_after: Duration::from_secs(60),
             balance_ttl: Duration::from_secs(5),
             low_balance_lamports: 1_000_000_000,
+            cadence: Cadence::DEFAULT,
+            check_checkpoints: true,
+            slot_hashes_ttl: Duration::from_secs(2),
         }
     }
 }
+
+/// `SlotHashes` entries, newest first.
+pub type SlotHashes = Arc<Vec<(u64, [u8; 32])>>;
 
 pub struct State {
     inner: Arc<Mutex<Inner>>,
@@ -286,6 +305,9 @@ pub struct State {
     pub finalizing: tokio::sync::Mutex<()>,
     /// Held by the tip or stake-set fetch in flight.
     fetching: tokio::sync::Mutex<()>,
+    /// The last `SlotHashes` read and when, and the fetch in flight.
+    slot_hashes: Mutex<Option<(Instant, SlotHashes)>>,
+    slot_hashes_fetching: tokio::sync::Mutex<()>,
     /// The payer's balance: when it was last asked for, and the last answer.
     balance: tokio::sync::Mutex<(Option<Instant>, Option<u64>)>,
     pub metrics: Metrics,
@@ -302,8 +324,49 @@ impl State {
         &self.cfg.trusted_proxies
     }
 
+    /// The checkpoint cadence this coordinator announces and admits on.
+    pub fn cadence(&self) -> Cadence {
+        self.cfg.cadence
+    }
+
+    /// Whether posts must be checkpoints of the cadence.
+    pub fn checks_checkpoints(&self) -> bool {
+        self.cfg.check_checkpoints
+    }
+
+    /// The cluster's finalized `SlotHashes`, newest first, reused for
+    /// `slot_hashes_ttl`. One fetch at a time: the rest use the last one, or
+    /// wait for the first, so a burst of posts costs one RPC call.
+    pub async fn slot_hashes(&self, chain: &impl Chain) -> Result<SlotHashes> {
+        let fresh = |at: &Instant| at.elapsed() < self.cfg.slot_hashes_ttl;
+        let cached = self.slot_hashes.lock().unwrap().clone();
+        if let Some((_, h)) = cached.as_ref().filter(|(at, _)| fresh(at)) {
+            return Ok(h.clone());
+        }
+        let _one = match (self.slot_hashes_fetching.try_lock(), &cached) {
+            (Ok(g), _) => g,
+            (Err(_), Some((_, h))) => return Ok(h.clone()),
+            (Err(_), None) => self.slot_hashes_fetching.lock().await,
+        };
+        if let Some((_, h)) = self
+            .slot_hashes
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|(at, _)| fresh(at))
+        {
+            return Ok(h.clone());
+        }
+        let h: SlotHashes = Arc::new(chain.slot_hashes().await?);
+        *self.slot_hashes.lock().unwrap() = Some((Instant::now(), h.clone()));
+        Ok(h)
+    }
+
     pub fn new(cfg: StateConfig) -> Self {
-        let inner = Arc::new(Mutex::new(Inner::default()));
+        let inner = Arc::new(Mutex::new(Inner {
+            cadence: cfg.cadence,
+            ..Inner::default()
+        }));
         inner
             .lock()
             .unwrap()
@@ -318,6 +381,8 @@ impl State {
             paid_limiter: RateLimiter::new(cfg.paid_rate.0, cfg.paid_rate.1),
             finalizing: tokio::sync::Mutex::new(()),
             fetching: tokio::sync::Mutex::new(()),
+            slot_hashes: Mutex::new(None),
+            slot_hashes_fetching: tokio::sync::Mutex::new(()),
             balance: tokio::sync::Mutex::new((None, None)),
             cfg,
             metrics: Metrics::default(),
@@ -728,8 +793,9 @@ impl Inner {
         let candidates = &self.candidates;
         self.finalize_failures
             .retain(|k, _| candidates.contains_key(k));
+        let cadence = self.cadence;
         self.vote_windows
-            .retain(|(_, window), _| (window + 1) * WINDOW > oldest);
+            .retain(|(_, start), _| cadence.window_end(*start) > oldest);
         let candidates = &self.candidates;
         self.events.retain(|k| candidates.contains_key(k));
     }
@@ -757,7 +823,7 @@ impl Inner {
         c.signed_stake = c.signed_stake.saturating_sub(s.stake);
         c.update_offchain();
         self.publish(key, None);
-        let w = (s.vote, key.0 / WINDOW);
+        let w = (s.vote, self.cadence.window_start(key.0));
         if let Some(ks) = self.vote_windows.get_mut(&w) {
             ks.retain(|k| k != key);
             if ks.is_empty() {
@@ -790,7 +856,7 @@ impl Inner {
                 changed.push(*key);
                 let ks = self
                     .vote_windows
-                    .entry((*vote, key.0 / WINDOW))
+                    .entry((*vote, self.cadence.window_start(key.0)))
                     .or_default();
                 ks.retain(|k| k != key);
             }
@@ -824,14 +890,15 @@ mod tests {
         let v = Pubkey::new_unique();
         for slot in [63, 127, 1000] {
             g.candidates.insert((slot, [0; 32]), c.clone());
-            g.vote_windows.insert((v, slot / 64), vec![(slot, [0; 32])]);
+            let start = g.cadence.window_start(slot);
+            g.vote_windows.insert((v, start), vec![(slot, [0; 32])]);
         }
         g.purge(127 + CANDIDATE_LIFETIME);
         let mut left: Vec<_> = g.candidates.keys().map(|k| k.0).collect();
         left.sort();
         assert_eq!(left, vec![127, 1000]);
         assert!(!g.vote_windows.contains_key(&(v, 0)));
-        assert!(g.vote_windows.contains_key(&(v, 1)));
+        assert!(g.vote_windows.contains_key(&(v, 64)));
     }
 
     fn aged(

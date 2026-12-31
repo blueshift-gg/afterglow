@@ -12,7 +12,7 @@
 
 use std::future::Future;
 
-use afterglow_core::Attestation;
+use afterglow_core::{Attestation, Cadence};
 use anyhow::Result;
 
 #[cfg(feature = "agave")]
@@ -55,14 +55,15 @@ pub struct Checkpoint {
 
 /// A source of rooted checkpoints for one node.
 pub trait CheckpointSource {
-    /// The newest rooted slot, and the checkpoint of every window closed by a
-    /// block after `cursor` (when given) whose checkpoint block is after
-    /// `baseline`, oldest first. An error ends the session: the next success
-    /// sets a new baseline.
+    /// The newest rooted slot, and the checkpoint of every window of
+    /// `cadence` closed by a block after `cursor` (when given) whose
+    /// checkpoint block is after `baseline`, oldest first. An error ends the
+    /// session: the next success sets a new baseline.
     fn finalized(
         &mut self,
         cursor: Option<u64>,
         baseline: u64,
+        cadence: &Cadence,
     ) -> impl Future<Output = Result<(u64, Vec<Checkpoint>)>> + Send;
 
     /// True only if the node rooted every one of `slots`. `Ok(false)` holds the

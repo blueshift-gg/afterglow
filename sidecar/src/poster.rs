@@ -105,6 +105,8 @@ struct Ctx {
     shared: Arc<Mutex<Shared>>,
     /// The command the lock hint tells the operator to run.
     lock_command: Arc<str>,
+    /// Woken when the coordinator restarts (a new boot id after another).
+    on_restart: Option<Arc<tokio::sync::Notify>>,
 }
 
 /// How long a boot id probe may take.
@@ -205,6 +207,7 @@ impl Poster {
                 max_backoff: Duration::from_secs(10),
                 shared: Arc::default(),
                 lock_command: "afterglow-sidecar disable-bls-recovery".into(),
+                on_restart: None,
             },
             tasks: BTreeMap::new(),
         }
@@ -213,6 +216,13 @@ impl Poster {
     /// The command the lock hint names (with this sidecar's key and vote).
     pub fn with_lock_command(mut self, command: String) -> Self {
         self.ctx.lock_command = command.into();
+        self
+    }
+
+    /// Wake `notify` whenever the coordinator restarts: a redeploy is when a
+    /// changed cadence takes effect, so the cadence watcher refetches then.
+    pub fn with_restart_notify(mut self, notify: Arc<tokio::sync::Notify>) -> Self {
+        self.ctx.on_restart = Some(notify);
         self
     }
 
@@ -405,6 +415,11 @@ impl Ctx {
             return;
         }
         let old = g.boot_id.replace(boot_id.to_owned());
+        if old.is_some() {
+            if let Some(n) = &self.on_restart {
+                n.notify_one();
+            }
+        }
         let known = g.seen_boot_ids.iter().any(|b| b == boot_id);
         if !known {
             g.remember_boot_id(boot_id);
@@ -754,6 +769,28 @@ mod tests {
     async fn delivered(p: &mut Poster, slot: u64) {
         let task = p.tasks.remove(&slot).unwrap();
         assert_eq!(task.await.unwrap(), PostOutcome::Accepted);
+    }
+
+    /// A coordinator restart is when a new cadence takes effect: the
+    /// poster wakes the cadence watcher then, not at its next timer.
+    #[tokio::test]
+    async fn restart_wakes_the_cadence_refresh() {
+        let (url, boot, _) = booting_server("a").await;
+        let (_tip_tx, tip) = watch::channel(300);
+        let (p, _) = poster(&url, tip);
+        let refresh = Arc::new(tokio::sync::Notify::new());
+        let mut p = p.with_restart_notify(refresh.clone());
+        p.post(sample(63)).unwrap();
+        delivered(&mut p, 63).await;
+        // The first boot id of a run is no restart.
+        let woken = tokio::time::timeout(Duration::from_millis(100), refresh.notified()).await;
+        assert!(woken.is_err(), "woken by the first boot id");
+        *boot.lock().unwrap() = "b".into();
+        p.post(sample(127)).unwrap();
+        delivered(&mut p, 127).await;
+        tokio::time::timeout(Duration::from_secs(5), refresh.notified())
+            .await
+            .expect("not woken by the restart");
     }
 
     #[tokio::test]

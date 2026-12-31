@@ -9,7 +9,7 @@ use std::time::Instant;
 use afterglow::{FALCON_SIG_LEN, MESSAGE_LEN};
 use afterglow_client::quorum::signature_valid;
 use afterglow_core::api::{AttestationPost, CheckpointState};
-use afterglow_core::{Attestation, CANDIDATE_LIFETIME, MESSAGE_HEADER, WINDOW};
+use afterglow_core::{Attestation, Cadence, CANDIDATE_LIFETIME, MESSAGE_HEADER};
 use sha2::{Digest, Sha256};
 use solana_pubkey::Pubkey;
 
@@ -30,7 +30,7 @@ pub enum Reject {
     SlotMismatch,
     /// More than `CANDIDATE_LIFETIME` slots behind the tip.
     TooOld,
-    /// More than `WINDOW` slots ahead of the tip.
+    /// More than `MAX_LEAD_SLOTS` slots ahead of the tip.
     TooNew,
     /// Not after the onchain `Latest` slot.
     NotNewerThanLatest,
@@ -42,17 +42,23 @@ pub enum Reject {
     NotRegistered,
     BadSignature,
     /// This vote already signed `MAX_CANDIDATES_PER_VOTE_WINDOW` other
-    /// candidates in this 64-slot window.
+    /// candidates in this window of the coordinator's cadence.
     TooManyCandidates,
     RateLimited,
     /// RPC failed (retry later).
     ChainUnavailable,
     /// The vote's key changed while the post was being checked (retry).
     KeyChanged,
+    /// The slot is not the last block of its window on this coordinator's
+    /// cadence, or not a block of this chain.
+    NotACheckpoint,
+    /// The block closing the slot's window is not in this coordinator's
+    /// finalized `SlotHashes` yet (retry).
+    NotYetClosed,
 }
 
 impl Reject {
-    pub const ALL: [Reject; 14] = [
+    pub const ALL: [Reject; 16] = [
         Reject::BadEncoding,
         Reject::WrongGenesis,
         Reject::SlotMismatch,
@@ -67,6 +73,8 @@ impl Reject {
         Reject::RateLimited,
         Reject::ChainUnavailable,
         Reject::KeyChanged,
+        Reject::NotACheckpoint,
+        Reject::NotYetClosed,
     ];
 
     pub fn code(self) -> &'static str {
@@ -85,6 +93,8 @@ impl Reject {
             Reject::RateLimited => "RateLimited",
             Reject::ChainUnavailable => "ChainUnavailable",
             Reject::KeyChanged => "KeyChanged",
+            Reject::NotACheckpoint => "NotACheckpoint",
+            Reject::NotYetClosed => "NotYetClosed",
         }
     }
 }
@@ -117,6 +127,53 @@ pub async fn accept(
     r
 }
 
+/// Whether a slot is its window's checkpoint, judged from `SlotHashes`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Checkpointness {
+    /// The last block of its window: the next block is in a later window.
+    Checkpoint,
+    /// A block followed by another in the same window, or (not newer than
+    /// the newest entry, yet absent) not a block of this chain.
+    NotACheckpoint,
+    /// The newest entry, or newer: the block closing its window is not
+    /// visible yet.
+    NotYetClosed,
+    /// Older than the oldest entry: beyond what this coordinator can judge.
+    /// (Its tip and its `SlotHashes` may come from different RPC nodes.)
+    BeforeHorizon,
+}
+
+/// `entries` are `SlotHashes`, newest first, so each entry's child is the
+/// one before it.
+pub fn classify(entries: &[(u64, [u8; 32])], slot: u64, cadence: &Cadence) -> Checkpointness {
+    let Some(&(newest, _)) = entries.first() else {
+        return Checkpointness::NotYetClosed;
+    };
+    if slot >= newest {
+        return Checkpointness::NotYetClosed;
+    }
+    if entries.last().is_some_and(|&(oldest, _)| slot < oldest) {
+        return Checkpointness::BeforeHorizon;
+    }
+    // Newest first: descending slots.
+    match entries.binary_search_by(|(s, _)| slot.cmp(s)) {
+        Ok(i) => {
+            let child = entries[i - 1].0;
+            if cadence.closes_window(slot, child) {
+                Checkpointness::Checkpoint
+            } else {
+                Checkpointness::NotACheckpoint
+            }
+        }
+        Err(_) => Checkpointness::NotACheckpoint,
+    }
+}
+
+/// A checkpoint is a finalized slot, so a post can be ahead of the
+/// coordinator's processed tip only by RPC lag: up to this many slots. Not a
+/// cadence.
+pub const MAX_LEAD_SLOTS: u64 = 64;
+
 fn unavailable(e: anyhow::Error) -> Reject {
     tracing::warn!("rpc: {e:#}");
     Reject::ChainUnavailable
@@ -147,11 +204,22 @@ async fn check_and_store(
         return Err(Reject::TooOld);
     }
     // A checkpoint is a finalized slot: ahead of our tip only by RPC lag.
-    if slot > tip.slot.saturating_add(WINDOW) {
+    if slot > tip.slot.saturating_add(MAX_LEAD_SLOTS) {
         return Err(Reject::TooNew);
     }
     if tip.latest.is_some_and(|l| slot <= l.slot) {
         return Err(Reject::NotNewerThanLatest);
+    }
+    // Only the cadence's checkpoints are verified: the debounce. From a
+    // cached `SlotHashes`, before any signature work.
+    if state.checks_checkpoints() {
+        let hashes = state.slot_hashes(chain).await.map_err(unavailable)?;
+        match classify(&hashes, slot, &state.cadence()) {
+            Checkpointness::Checkpoint => {}
+            Checkpointness::NotACheckpoint => return Err(Reject::NotACheckpoint),
+            Checkpointness::NotYetClosed => return Err(Reject::NotYetClosed),
+            Checkpointness::BeforeHorizon => return Err(Reject::TooOld),
+        }
     }
 
     // 3. Stake.
@@ -182,7 +250,7 @@ async fn check_and_store(
 
     // Cheap checks before verifying: a repeat, or one candidate too many.
     let key: CandidateKey = (slot, Sha256::digest(message).into());
-    let window = slot / WINDOW;
+    let window = state.cadence().window_start(slot);
     if let Some(done) = state.lock().admit(&key, rank, vote, window, Some(&sig)) {
         return done;
     }

@@ -22,6 +22,8 @@ use anyhow::{Context, Result};
 use serde::Deserialize;
 
 use crate::proxy::TrustedProxies;
+use afterglow_core::Cadence;
+
 use crate::state::StateConfig;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -58,6 +60,9 @@ pub struct Config {
     /// `/health` answers 503 while the payer holds fewer lamports.
     #[serde(default = "default_low_balance")]
     pub low_balance_lamports: u64,
+    /// The checkpoint cadence, from `CADENCE` only.
+    #[serde(skip)]
+    pub cadence: Cadence,
 }
 
 fn default_low_balance() -> u64 {
@@ -100,6 +105,7 @@ impl Config {
     /// | `PAYER` | `payer` (a keypair file's path) |
     /// | `PRIORITY_FEE` | `priority_fee` |
     /// | `LOW_BALANCE_LAMPORTS` | `low_balance_lamports` |
+    /// | `CADENCE` | `cadence`: the window in slots, 32 to 4096 (default 64) |
     pub fn from_sources(file: Option<&str>, env: impl Fn(&str) -> Option<String>) -> Result<Self> {
         let get = |k: &str| env(k).filter(|v| !v.is_empty());
         let mut c = match file {
@@ -138,6 +144,8 @@ impl Config {
         if let Some(v) = number("LOW_BALANCE_LAMPORTS")? {
             c.low_balance_lamports = v;
         }
+        let window = get("CADENCE").unwrap_or_else(|| "64".into());
+        c.cadence = Cadence::parse_env(&window).with_context(|| format!("CADENCE={window:?}"))?;
         Ok(c)
     }
 
@@ -151,6 +159,7 @@ impl Config {
             paid_rate: self.paid_rate.unwrap_or(d.paid_rate),
             trusted_proxies: self.trusted_proxies.clone(),
             low_balance_lamports: self.low_balance_lamports,
+            cadence: self.cadence,
             ..d
         }
     }
@@ -177,6 +186,31 @@ pub fn parse_hash(s: &str) -> Result<[u8; 32]> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn cadence_from_env() {
+        use afterglow_core::Cadence;
+        let env = |k: &str| match k {
+            "RPC_URL" => Some("http://x".into()),
+            "CADENCE" => Some("128".into()),
+            _ => None,
+        };
+        let c = super::Config::from_sources(None, env).unwrap();
+        assert_eq!(c.cadence, Cadence { window: 128 });
+        assert_eq!(c.state_config().cadence, c.cadence);
+        let bad = |k: &str| match k {
+            "RPC_URL" => Some("http://x".into()),
+            "CADENCE" => Some("16".into()),
+            _ => None,
+        };
+        let e = super::Config::from_sources(None, bad).unwrap_err();
+        assert!(format!("{e:#}").contains("CADENCE"), "{e:#}");
+        let none = |k: &str| (k == "RPC_URL").then(|| "http://x".to_string());
+        assert_eq!(
+            super::Config::from_sources(None, none).unwrap().cadence,
+            Cadence::DEFAULT
+        );
+    }
+
     use super::*;
 
     #[test]

@@ -55,6 +55,8 @@ spec:
               value: "${PRIORITY_FEE}"
             - name: LOW_BALANCE_LAMPORTS
               value: "${LOW_BALANCE_LAMPORTS}"
+            - name: CADENCE
+              value: "${CADENCE}"
             - name: PAYER
               value: /etc/afterglow/payer.json
           volumeMounts:

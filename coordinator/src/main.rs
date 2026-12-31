@@ -99,6 +99,7 @@ async fn main() -> Result<()> {
         tokio::time::sleep(RPC_RETRY).await;
     };
     tracing::info!(slot = tip.slot, latest = ?tip.latest.map(|l| l.slot), "connected");
+    tracing::info!(window = cfg.cadence.window, "checkpoint cadence");
 
     if let Some(payer) = &app.payer {
         tracing::info!(payer = %payer.pubkey(), priority_fee = payer.priority_fee, "finalizing");

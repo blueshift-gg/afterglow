@@ -12,6 +12,7 @@ use tokio::time::MissedTickBehavior;
 
 use tokio::signal::unix::{signal, SignalKind};
 
+use crate::cadence::CadenceHandle;
 use crate::config::{parse_hash, Client, Config};
 use crate::poster::{expired, Poster};
 use crate::signer::{FalconKeypair, HighWater, Signer};
@@ -242,6 +243,10 @@ struct Session {
 /// before each signature, and failing to write it ends the loop, as does a
 /// node that is no longer on the signer's cluster. `tip` is the poster's
 /// expiry clock, and `/health` goes stale while the tip stands still.
+///
+/// Windows are those of the coordinator's `cadence`, read at every poll and
+/// fetched again at the start of each session. Until one is known nothing
+/// is read or signed.
 pub async fn run_loop<S: CheckpointSource>(
     source: &mut S,
     signer: &Signer,
@@ -249,21 +254,29 @@ pub async fn run_loop<S: CheckpointSource>(
     poster: &mut Poster,
     tip: &watch::Sender<u64>,
     metrics: &Metrics,
+    cadence: &mut CadenceHandle,
 ) -> Result<()> {
     let mut poll = tokio::time::interval(POLL_EVERY);
     poll.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut session: Option<Session> = None;
+    let mut waiting_logged = false;
     tracing::info!(mark = ?mark.slot(), "newest slot signed before");
     loop {
         poll.tick().await;
         // In the background: a coordinator restart is noticed within a poll.
         poster.probe_boot_id();
+        let Some(cad) = *cadence.rx.borrow_and_update() else {
+            if !std::mem::replace(&mut waiting_logged, true) {
+                tracing::info!("waiting for the coordinator's cadence (GET /v1/cadence)");
+            }
+            continue;
+        };
         let (cursor, baseline) = match session {
             Some(s) => (Some(s.cursor), s.baseline),
             // The first poll of a session signs nothing.
             None => (None, u64::MAX),
         };
-        let (newest, checkpoints) = match source.finalized(cursor, baseline).await {
+        let (newest, checkpoints) = match source.finalized(cursor, baseline, &cad).await {
             Ok(r) => r,
             Err(e) => {
                 // A wait the source logged once already is not logged per poll.
@@ -317,6 +330,8 @@ pub async fn run_loop<S: CheckpointSource>(
             .compare_exchange(0, newest, Relaxed, Relaxed);
         let Some(s) = session.as_mut() else {
             metrics.sessions.fetch_add(1, Relaxed);
+            // The coordinator may have changed its cadence while we were away.
+            cadence.refresh.notify_one();
             tracing::info!(
                 baseline = newest,
                 "new session; signing windows closed after it"
@@ -347,7 +362,7 @@ pub async fn run_loop<S: CheckpointSource>(
         s.cursor = newest;
         for c in checkpoints {
             let a = c.attestation;
-            if !mark.advance(a.slot)? {
+            if !mark.advance(a.slot, &cad)? {
                 // After a restart onto a fork, or behind the mark.
                 tracing::info!(slot = a.slot, "window already signed; not signing again");
                 continue;
@@ -446,8 +461,10 @@ where
     // Beside the slot record (`<vote>.slot`), so a restart can still re-post
     // what it signed before.
     let store = cfg.falcon_key.with_file_name(format!("{vote}.posts.json"));
+    let mut cadence = CadenceHandle::spawn(reqwest::Client::new(), cfg.coordinator.clone());
     let mut poster = Poster::new(&cfg.coordinator, tip_rx, metrics.clone())
         .with_lock_command(lock_command)
+        .with_restart_notify(cadence.refresh.clone())
         .with_store(store);
     // What was still retrying when the last run ended goes out again now,
     // whether or not the coordinator restarted.
@@ -457,7 +474,7 @@ where
     // SIGTERM is what `systemctl stop` sends.
     let mut term = signal(SignalKind::terminate()).context("SIGTERM handler")?;
     let result = tokio::select! {
-        r = run_loop(&mut source, &signer, &mut mark, &mut poster, &tip_tx, &metrics) => r,
+        r = run_loop(&mut source, &signer, &mut mark, &mut poster, &tip_tx, &metrics, &mut cadence) => r,
         _ = tokio::signal::ctrl_c() => Ok(()),
         _ = term.recv() => Ok(()),
     };
@@ -586,6 +603,7 @@ mod tests {
         /// The mock coordinator's boot id: set it to "restart" it.
         boot: Arc<Mutex<String>>,
         dir: tempfile::TempDir,
+        cadence: CadenceHandle,
     }
 
     const GENESIS: [u8; 32] = [0x6E; 32];
@@ -641,6 +659,7 @@ mod tests {
             posts,
             boot,
             dir,
+            cadence: CadenceHandle::fixed(afterglow_core::Cadence::DEFAULT),
         }
     }
 
@@ -663,10 +682,11 @@ mod tests {
                 poster,
                 tip,
                 metrics,
+                cadence,
                 ..
             } = self;
             tokio::select! {
-                r = run_loop(source, signer, mark, poster, tip, metrics) => panic!("{r:?}"),
+                r = run_loop(source, signer, mark, poster, tip, metrics, cadence) => panic!("{r:?}"),
                 _ = script => {}
             }
         }
@@ -776,6 +796,7 @@ mod tests {
                 &mut r.poster,
                 &r.tip,
                 &r.metrics,
+                &mut r.cadence,
             ),
         )
         .await;
@@ -800,6 +821,50 @@ mod tests {
             "exactly one POST per window"
         );
         assert_eq!(r.signed(), 4);
+    }
+
+    /// Windows of the coordinator's cadence, not of 64: under 128 only 127
+    /// and 255 close a window (not 62 or 191).
+    #[tokio::test]
+    async fn signs_on_a_non_64_cadence() {
+        let mut r = rig().await;
+        r.cadence = CadenceHandle::fixed(afterglow_core::Cadence { window: 128 });
+        let m = r.metrics.clone();
+        let node = Node::new(GENESIS, 10, same);
+        let rpc = node.serve().await;
+        r.drive(&rpc, async {
+            node.polls_after(1).await;
+            node.tip.store(300, Relaxed);
+            reaches(&m, 2).await;
+        })
+        .await;
+        assert_eq!(r.posted().await, [(127, 127), (255, 255)]);
+    }
+
+    /// Until the coordinator's cadence is known nothing is read or signed;
+    /// once it is, a session starts and signs what closes after it.
+    #[tokio::test]
+    async fn signs_nothing_until_a_cadence_is_known() {
+        let mut r = rig().await;
+        let (tx, rx) = watch::channel(None);
+        let refresh = r.cadence.refresh.clone();
+        r.cadence = CadenceHandle { rx, refresh };
+        let m = r.metrics.clone();
+        let node = Node::new(GENESIS, 10, same);
+        let rpc = node.serve().await;
+        r.drive(&rpc, async {
+            tokio::time::sleep(POLL_EVERY * 4).await;
+            node.tip.store(200, Relaxed);
+            tokio::time::sleep(POLL_EVERY * 4).await;
+            assert_eq!(node.polls.load(Relaxed), 0, "no poll without a cadence");
+            assert_eq!(m.windows_signed.load(Relaxed), 0);
+            tx.send(Some(afterglow_core::Cadence::DEFAULT)).unwrap();
+            node.polls_after(1).await;
+            node.tip.store(330, Relaxed);
+            reaches(&m, 2).await;
+        })
+        .await;
+        assert_eq!(r.posted().await, [(255, 255), (319, 319u64 as u8)]);
     }
 
     #[tokio::test]
@@ -887,7 +952,10 @@ mod tests {
     async fn health_red_when_nothing_is_signed() {
         let mut r = rig().await;
         // A slot record from another cluster, far ahead of this one.
-        assert!(r.mark.advance(1_000_000).unwrap());
+        assert!(r
+            .mark
+            .advance(1_000_000, &afterglow_core::Cadence::DEFAULT)
+            .unwrap());
         let url = serve(http_router(r.metrics.clone())).await;
         let health = || {
             let url = url.clone();
@@ -1343,7 +1411,7 @@ mod tests {
             };
             let ended = tokio::time::timeout(Duration::from_secs(10), async {
                 tokio::select! {
-                    r = run_loop(&mut fd, &r.signer, &mut r.mark, &mut r.poster, &r.tip, &r.metrics) => r,
+                    r = run_loop(&mut fd, &r.signer, &mut r.mark, &mut r.poster, &r.tip, &r.metrics, &mut r.cadence) => r,
                     _ = feed => unreachable!(),
                 }
             })

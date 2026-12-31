@@ -135,6 +135,25 @@ curl https://devnet.afterglow.blueshift.gg/api/health
 curl https://devnet.afterglow.blueshift.gg/api/v1/summary
 ```
 
+## Changing the cadence
+
+Sidecars sign one checkpoint per window of the coordinator's cadence:
+`CADENCE` in `k8s/networks/<network>.env`, a window in slots counted from
+genesis (32 to 4,096; 64 on every network now). It is meant to be set once
+and changed rarely. To change it, edit `CADENCE`, merge to master and run
+the coordinator workflow with the running version. The coordinator logs the
+cadence it serves; check it with `curl https://<host>/v1/cadence`.
+
+Sidecars notice the restart (a new boot id) on their next post or probe and
+refetch at once, and refetch every minute anyway. In between, posts on the
+old windows, and old checkpoints re-sent to the restarted coordinator, are
+refused as `NotACheckpoint`: a change costs about one window's checkpoint,
+which the next one supersedes. Going from 64 to a multiple of 64 keeps every
+new boundary on an old one.
+
+A sidecar too old to read `/v1/cadence` signs every 64 slots; on another
+cadence most of its posts are refused as `NotACheckpoint`.
+
 ## Then: a sidecar on a devnet validator
 
 Install it as in the main README ("Install and run"), with

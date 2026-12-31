@@ -8,7 +8,7 @@
 use std::path::{Path, PathBuf};
 
 use afterglow_core::api::AttestationPost;
-use afterglow_core::{Attestation, WINDOW};
+use afterglow_core::{Attestation, Cadence};
 use anyhow::{bail, Context, Result};
 use pqcrypto_falcon::falcon512::{self, SecretKey};
 use pqcrypto_traits::sign::{PublicKey as _, SecretKey as _};
@@ -81,12 +81,17 @@ impl HighWater {
         self.slot
     }
 
-    /// Records `slot` durably and returns true if its window is newer than
-    /// that of every slot signed before; false, with nothing written, if not.
-    /// Call it before signing.
-    pub fn advance(&mut self, slot: u64) -> Result<bool> {
+    /// Records `slot` durably and returns true if its window of `cadence`
+    /// starts after that of the newest slot signed before; false, with
+    /// nothing written, if not. Call it before signing. Both windows are
+    /// taken on the cadence in force now, so a schedule that changed while
+    /// the sidecar was down still allows one signature per window of it.
+    pub fn advance(&mut self, slot: u64, cadence: &Cadence) -> Result<bool> {
         use std::io::Write;
-        if self.slot.is_some_and(|s| slot / WINDOW <= s / WINDOW) {
+        if self
+            .slot
+            .is_some_and(|s| cadence.window_start(slot) <= cadence.window_start(s))
+        {
             return Ok(false);
         }
         let tmp = self.path.with_extension("slot.tmp");
@@ -201,6 +206,46 @@ impl Signer {
 mod tests {
     use super::*;
     use afterglow_client::quorum::signature_valid;
+    use afterglow_core::Cadence;
+
+    fn mark_in(dir: &tempfile::TempDir, vote: &Pubkey) -> HighWater {
+        let key = dir.path().join("falcon.key");
+        if !key.exists() {
+            std::fs::write(&key, b"").unwrap();
+        }
+        HighWater::load(&key, vote).unwrap()
+    }
+
+    /// The cadence changes from 64 to 128 between two signatures: windows
+    /// are judged on the cadence in force.
+    #[test]
+    fn guard_holds_when_the_cadence_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut m = mark_in(&dir, &Pubkey::new_unique());
+        assert!(m.advance(5119, &Cadence::DEFAULT).unwrap());
+        let c = Cadence { window: 128 };
+        assert!(m.advance(5180, &c).unwrap()); // window 5120..5248
+                                               // The same 128-slot window: 5183, and 5200 (another 64-slot one).
+        assert!(!m.advance(5183, &c).unwrap());
+        assert!(!m.advance(5200, &c).unwrap());
+        assert!(!m.advance(5119, &c).unwrap());
+        assert!(m.advance(5375, &c).unwrap());
+    }
+
+    #[test]
+    fn guard_after_restart_on_a_new_cadence() {
+        let dir = tempfile::tempdir().unwrap();
+        let vote = Pubkey::new_unique();
+        let mut m = mark_in(&dir, &vote);
+        assert!(m.advance(5119, &Cadence::DEFAULT).unwrap());
+        drop(m);
+        let mut m = mark_in(&dir, &vote);
+        let c = Cadence { window: 128 };
+        // 5100 shares 5119's 128-slot window (4992..5120).
+        assert!(!m.advance(5100, &c).unwrap());
+        assert!(!m.advance(5119, &c).unwrap());
+        assert!(m.advance(5247, &c).unwrap());
+    }
 
     #[test]
     fn signed_post_verifies_against_prepared_key() {

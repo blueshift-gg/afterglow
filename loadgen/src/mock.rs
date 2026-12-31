@@ -87,6 +87,9 @@ impl Mock {
             ip_rate: (1_000_000, 1_000_000),
             vote_fetch_rate: (1_000_000, 1_000_000),
             refetch_rate: (1_000_000, 1_000_000),
+            // The fake chain models no blocks, and the load posts window
+            // starts, not checkpoints: the check is not what is measured.
+            check_checkpoints: false,
             ..StateConfig::default()
         };
         let payer = Payer {
