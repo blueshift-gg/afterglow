@@ -216,7 +216,8 @@ fn lock(key: &Path, vote: &solana_pubkey::Pubkey, binary: &str) -> Result<String
     }
 }
 
-/// The coordinator answers `GET /v1/boot`.
+/// The coordinator answers `GET /v1/boot`, and serves a cadence `run` would
+/// sign on.
 async fn boot(coordinator: &str) -> Result<String> {
     let url = format!("{}/v1/boot", coordinator.trim_end_matches('/'));
     let shown = format!("{}/v1/boot", redact_url(coordinator));
@@ -236,7 +237,15 @@ async fn boot(coordinator: &str) -> Result<String> {
         .json()
         .await
         .map_err(|e| anyhow!("GET {shown}: not a boot id: {}", e.without_url()))?;
-    Ok(format!("{shown} answers, boot id {}", b.boot_id))
+    let c = crate::cadence::fetch(&client, coordinator).await?;
+    let mut cadence = format!(
+        "signing the last block of every {} slots, counted from slot {}",
+        c.window, c.from_slot
+    );
+    if let Some(n) = c.next {
+        cadence += &format!("; every {} from slot {}", n.window, n.from_slot);
+    }
+    Ok(format!("{shown} answers, boot id {}; {cadence}", b.boot_id))
 }
 
 /// The vote's `FalconKey` holds the local key.
@@ -275,9 +284,10 @@ pub async fn agave_source(rpc: &str, genesis: [u8; 32]) -> Result<String> {
         );
     }
     // The two calls `run` signs from.
-    let (newest, _) = crate::source::agave::finalized(rpc, None, u64::MAX)
-        .await
-        .context("reading SlotHashes")?;
+    let (newest, _) =
+        crate::source::agave::finalized(rpc, None, u64::MAX, &afterglow_core::Cadence::DEFAULT)
+            .await
+            .context("reading SlotHashes")?;
     crate::source::agave::rooted(rpc, &[newest])
         .await
         .context("getBlocks at `finalized`, which every signature waits for")?;
@@ -487,6 +497,12 @@ mod tests {
             ]
         );
         assert!(r.to_string().contains("ok       registration: "), "\n{r}");
+        // No /v1/cadence: an older coordinator, on the default cadence.
+        assert!(
+            r.to_string()
+                .contains("signing the last block of every 64 slots, counted from slot 0"),
+            "\n{r}"
+        );
 
         // Key files: the public half belongs to another key.
         let w = world().await;
@@ -563,6 +579,39 @@ mod tests {
         let mut w = world().await;
         w.cfg.coordinator = serve(Router::new()).await;
         fails(&agave(&w.cfg).await, "coordinator", "404");
+        // A cadence out of bounds is refused.
+        let mut w = world().await;
+        w.cfg.coordinator = serve(
+            Router::new()
+                .route("/v1/boot", get(|| async { Json(json!({"boot_id": "b"})) }))
+                .route(
+                    "/v1/cadence",
+                    get(|| async { Json(json!({"window": 8, "from_slot": 0, "next": null})) }),
+                ),
+        )
+        .await;
+        fails(&agave(&w.cfg).await, "coordinator", "window");
+        // A scheduled change is shown.
+        let mut w = world().await;
+        w.cfg.coordinator = serve(
+            Router::new()
+                .route("/v1/boot", get(|| async { Json(json!({"boot_id": "b"})) }))
+                .route(
+                    "/v1/cadence",
+                    get(|| async {
+                        Json(json!({"window": 64, "from_slot": 0,
+                                    "next": {"window": 128, "from_slot": 5120}}))
+                    }),
+                ),
+        )
+        .await;
+        let r = agave(&w.cfg).await;
+        assert!(r.failed().is_empty(), "\n{r}");
+        assert!(
+            r.to_string()
+                .contains("every 64 slots, counted from slot 0; every 128 from slot 5120"),
+            "\n{r}"
+        );
 
         // Registration: no FalconKey, then another key; unknown without rpc.
         let mut w = world().await;

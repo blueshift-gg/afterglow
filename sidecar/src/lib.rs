@@ -10,6 +10,7 @@
 //! the key commands. A binary adds only its config and its checkpoint
 //! source, which the `agave` and `firedancer` features turn on.
 
+pub mod cadence;
 pub mod check;
 pub mod cli;
 pub mod commands;
