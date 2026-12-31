@@ -725,8 +725,10 @@ Where its data comes from:
   Falcon key's history). Failed transactions are skipped. History starts at
   `INDEX_FROM_SLOT`, the network's v2 program upgrade.
 - **Snapshots** every 60 s: the epoch-stakes `current` and `previous` sets
-  (each epoch stored once) and every `FalconKey` account by
-  `getProgramAccounts`. Keys registered before `INDEX_FROM_SLOT` get their
+  (each epoch stored once) and the `FalconKey` account of every known vote
+  account, read at its PDA with `getMultipleAccounts` (`getProgramAccounts`
+  is gone in Agave 5.0). Known: every vote account `getVoteAccounts` lists,
+  every vote in a stored stake set, and every vote of the last snapshot. Keys registered before `INDEX_FROM_SLOT` get their
   history seeded from that snapshot once the indexer has caught up.
 - **Coordinator** `GET /v1/stream`, passed through, for checkpoints still
   collecting or final offchain.

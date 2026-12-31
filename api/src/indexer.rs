@@ -17,8 +17,9 @@
 //! it never applies anything itself), when the websocket fails or is
 //! silent for [`SILENCE`], and after each snapshot. **Snapshots** (every
 //! [`SNAPSHOT_EVERY`]): the epoch-stakes `current` and `previous` accounts,
-//! storing each epoch's set once, and every `FalconKey` account by
-//! `getProgramAccounts`, for `/v1/validators` and seeding.
+//! storing each epoch's set once, and the `FalconKey` account of every
+//! known vote account, read at its PDA (`getProgramAccounts` is gone in
+//! Agave 5.0), for `/v1/validators` and seeding.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
@@ -268,10 +269,25 @@ impl<C: Chain> Indexer<C> {
         Ok(())
     }
 
-    /// Reads every `FalconKey` account into [`Self::keys`], and keeps the
-    /// snapshot for [`Self::seed`].
+    /// Reads the `FalconKey` account of every known vote account into
+    /// [`Self::keys`], and keeps the snapshot for [`Self::seed`]. Known: what
+    /// `getVoteAccounts` lists, every vote in a stored stake set, and every
+    /// vote of the last snapshot (so a key stays visible after its vote
+    /// account leaves RPC's list). A key whose vote account is in none of
+    /// these has no stake to report.
     pub async fn snapshot_keys(&self) -> Result<()> {
-        let (slot, accounts) = self.chain.falcon_keys().await?;
+        let mut votes: std::collections::BTreeSet<Pubkey> =
+            self.chain.vote_accounts().await?.into_iter().collect();
+        for epoch in self.store.stake_set_epochs().await? {
+            if let Some(set) = self.store.stake_set(epoch).await? {
+                votes.extend(set.entries.iter().map(|(v, _)| *v));
+            }
+        }
+        if let Some(last) = self.keys.read().unwrap().as_ref() {
+            votes.extend(last.keys.keys().copied());
+        }
+        let votes: Vec<Pubkey> = votes.into_iter().collect();
+        let (slot, accounts) = self.chain.falcon_keys(&votes).await?;
         let snap = parse_keys(slot, &accounts);
         *self.unseeded.lock().unwrap() = Some(snap.clone());
         *self.keys.write().unwrap() = Some(snap);
@@ -718,6 +734,54 @@ mod tests {
         d
     }
 
+    /// Without `getProgramAccounts` (gone in Agave 5.0), keys are read at
+    /// their PDAs: for every vote account RPC lists, every vote in a stored
+    /// stake set, and every vote of the last snapshot.
+    #[tokio::test]
+    async fn key_snapshot_reads_the_keys_of_known_vote_accounts() {
+        let chain = Arc::new(FakeChain::new());
+        let (listed, staked, dropped, unknown) = (pk(1), pk(2), pk(3), pk(4));
+        let st = KeyState {
+            registered_slot: 5,
+            bls_recovery: true,
+            pending_epoch: None,
+            counter: 1,
+        };
+        chain.0.lock().unwrap().votes = vec![listed, dropped];
+        chain.0.lock().unwrap().stake_sets = vec![stake_data(2, &[(staked, 10)])];
+        chain.0.lock().unwrap().keys = (
+            50,
+            [listed, staked, dropped, unknown]
+                .iter()
+                .map(|v| falcon_key_data(v, st))
+                .collect(),
+        );
+        let (_store, ix) = setup(chain.clone(), 0).await;
+        ix.snapshot_stakes().await.unwrap();
+        ix.snapshot_keys().await.unwrap();
+        let found = |ix: &Indexer<FakeChain>| {
+            let mut v: Vec<Pubkey> = ix
+                .keys
+                .read()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .keys
+                .keys()
+                .copied()
+                .collect();
+            v.sort();
+            v
+        };
+        let mut want = vec![listed, staked, dropped];
+        want.sort();
+        assert_eq!(found(&ix), want);
+        // `dropped` leaves getVoteAccounts: still read, from the last snapshot.
+        chain.0.lock().unwrap().votes = vec![listed];
+        ix.snapshot_keys().await.unwrap();
+        assert_eq!(found(&ix), want);
+    }
+
     #[tokio::test]
     async fn key_snapshot_seeds_keys_older_than_the_history() {
         let chain = Arc::new(FakeChain::new());
@@ -752,6 +816,7 @@ mod tests {
             pending_epoch: None,
             counter: 1,
         };
+        chain.0.lock().unwrap().votes = vec![old, quiet, new];
         chain.0.lock().unwrap().keys = (
             190,
             vec![
