@@ -57,7 +57,7 @@ pub struct Params {
     pub genesis: [u8; 32],
     /// Slot of the first window; later windows are `window` slots apart.
     pub base_slot: u64,
-    /// Slots per window: the coordinator's cadence at `base_slot`.
+    /// Slots between windows: the coordinator's cadence modulo.
     pub window: u64,
     /// Posts in flight at once.
     pub concurrency: usize,
@@ -72,7 +72,7 @@ impl Params {
             windows,
             genesis: mock::GENESIS,
             base_slot: mock::BASE_SLOT,
-            window: Cadence::DEFAULT.window,
+            window: Cadence::DEFAULT.modulo,
             concurrency: 64,
             latest_timeout: Duration::from_secs(60),
         }

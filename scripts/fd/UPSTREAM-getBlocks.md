@@ -16,10 +16,10 @@ curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8899 -H 'Content-Type:
 # 501
 ```
 
-**Why we need it.** We run a validator sidecar that signs one checkpoint per 64-slot window: the
+**Why we need it.** We run a validator sidecar that signs a checkpoint every 64 slots: the
 `(slot, bank_hash)` of a block its own node replayed and rooted. On Agave it reads `SlotHashes` at
 `finalized` and then asks `getBlocks` at `finalized` whether the node actually rooted the
-checkpoint block and the block that closes the window. It signs nothing until both are listed. On
+checkpoint block and the block after it. It signs nothing until both are listed. On
 Firedancer that check can never pass, so the sidecar fails safe and signs nothing.
 
 **What we do now.** We build a small reader, `afterglow-fd-tap`, inside the operator's checkout at

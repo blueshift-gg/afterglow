@@ -80,7 +80,7 @@ impl CadenceHandle {
                     Ok(c) => {
                         let changed = *tx.borrow() != Some(c);
                         if changed {
-                            tracing::info!(window = c.window, "checkpoint cadence");
+                            tracing::info!(modulo = c.modulo, "checkpoint cadence");
                             if tx.send(Some(c)).is_err() {
                                 return;
                             }
@@ -130,14 +130,14 @@ mod tests {
 
     #[tokio::test]
     async fn fetch_reads_and_validates() {
-        let url = serving(serde_json::json!({"window": 128})).await;
+        let url = serving(serde_json::json!({"modulo": 128})).await;
         assert_eq!(
             fetch(&client(), &url).await.unwrap(),
-            Cadence { window: 128 }
+            Cadence { modulo: 128 }
         );
-        let url = serving(serde_json::json!({"window": 8})).await;
+        let url = serving(serde_json::json!({"modulo": 8})).await;
         let e = fetch(&client(), &url).await.unwrap_err();
-        assert!(format!("{e:#}").contains("window"), "{e:#}");
+        assert!(format!("{e:#}").contains("modulo"), "{e:#}");
     }
 
     #[tokio::test]
@@ -159,7 +159,7 @@ mod tests {
 
     #[tokio::test]
     async fn watch_keeps_the_last_good_cadence() {
-        let body = Arc::new(Mutex::new(serde_json::json!({"window": 128})));
+        let body = Arc::new(Mutex::new(serde_json::json!({"modulo": 128})));
         let b = body.clone();
         let url = serve(Router::new().route(
             "/v1/cadence",
@@ -170,24 +170,24 @@ mod tests {
         ))
         .await;
         let h = CadenceHandle::spawn(client(), url);
-        let good = Some(Cadence { window: 128 });
+        let good = Some(Cadence { modulo: 128 });
         let rx = h.rx.clone();
         wait_until("the first cadence", || {
             let rx = rx.clone();
             async move { *rx.borrow() == good }
         })
         .await;
-        *body.lock().unwrap() = serde_json::json!({"window": 8});
+        *body.lock().unwrap() = serde_json::json!({"modulo": 8});
         h.refresh.notify_one();
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         assert_eq!(*h.rx.borrow(), good);
         // A valid change is taken.
-        *body.lock().unwrap() = serde_json::json!({"window": 256});
+        *body.lock().unwrap() = serde_json::json!({"modulo": 256});
         h.refresh.notify_one();
         let rx = h.rx.clone();
         wait_until("the new cadence", || {
             let rx = rx.clone();
-            async move { rx.borrow().is_some_and(|c| c.window == 256) }
+            async move { rx.borrow().is_some_and(|c| c.modulo == 256) }
         })
         .await;
     }

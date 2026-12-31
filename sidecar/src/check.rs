@@ -239,8 +239,8 @@ async fn boot(coordinator: &str) -> Result<String> {
         .map_err(|e| anyhow!("GET {shown}: not a boot id: {}", e.without_url()))?;
     let c = crate::cadence::fetch(&client, coordinator).await?;
     Ok(format!(
-        "{shown} answers, boot id {}; signing the last block of every {} slots",
-        b.boot_id, c.window
+        "{shown} answers, boot id {}; signing slots that are multiples of {}",
+        b.boot_id, c.modulo
     ))
 }
 
@@ -496,7 +496,7 @@ mod tests {
         // No /v1/cadence: an older coordinator, on the default cadence.
         assert!(
             r.to_string()
-                .contains("signing the last block of every 64 slots"),
+                .contains("signing slots that are multiples of 64"),
             "\n{r}"
         );
 
@@ -580,10 +580,10 @@ mod tests {
         w.cfg.coordinator = serve(
             Router::new()
                 .route("/v1/boot", get(|| async { Json(json!({"boot_id": "b"})) }))
-                .route("/v1/cadence", get(|| async { Json(json!({"window": 8})) })),
+                .route("/v1/cadence", get(|| async { Json(json!({"modulo": 8})) })),
         )
         .await;
-        fails(&agave(&w.cfg).await, "coordinator", "window");
+        fails(&agave(&w.cfg).await, "coordinator", "modulo");
 
         // Registration: no FalconKey, then another key; unknown without rpc.
         let mut w = world().await;

@@ -79,7 +79,7 @@ impl Reject {
         match self {
             Reject::BadEncoding | Reject::SlotMismatch => StatusCode::BAD_REQUEST,
             // The coordinator's RPC node may only be behind: sidecars retry 425.
-            Reject::TooNew | Reject::NotYetClosed => StatusCode::TOO_EARLY,
+            Reject::TooNew => StatusCode::TOO_EARLY,
             Reject::WrongGenesis
             | Reject::TooOld
             | Reject::NotNewerThanLatest
@@ -114,11 +114,7 @@ impl Reject {
                 "vote already signed 2 other candidates in this window of the cadence"
             }
             Reject::NotACheckpoint => {
-                "slot is not the last block of its window on this coordinator's cadence \
-                 (GET /v1/cadence)"
-            }
-            Reject::NotYetClosed => {
-                "the block closing this slot's window is not finalized here yet; retry"
+                "slot is not a multiple of this coordinator's cadence modulo (GET /v1/cadence)"
             }
             Reject::RateLimited => "rate limited; retry later",
             Reject::ChainUnavailable => "RPC unavailable; retry later",

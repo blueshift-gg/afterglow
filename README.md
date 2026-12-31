@@ -8,7 +8,7 @@ Afterglow is three parts. **Program** (`program/`): this onchain verifier of
 stake-weighted Falcon-512 quorums over checkpoints (every 64 slots by default), with Falcon keys
 authorized by each vote account's Alpenglow BLS key. **Validator sidecar**
 (`sidecar/`): reads finalized bank hashes from the operator's own node over
-JSON-RPC, signs each window's checkpoint with the validator's Falcon key and
+JSON-RPC, signs each checkpoint with the validator's Falcon key and
 posts it to the coordinator. The validator itself runs unmodified. **Coordinator**
 (`coordinator/`): collects the signatures, finalizes each checkpoint onchain once
 60% of stake has signed, and submits registrations and key actions for
@@ -147,9 +147,9 @@ Measured: `register` about 275k-302k CU (1,852 B transaction; live, see
 
 ## Quorum lifecycle
 
-Operating model: validators run a sidecar that signs one checkpoint per
-window of the coordinator's **cadence** (the last finalized block of the
-window; 64 slots by default, about 12.8 s at 200 ms blocks) and sends the
+Operating model: validators run a sidecar that signs the checkpoints of the
+coordinator's **cadence** (every slot that is a multiple of 64 by default,
+about 12.8 s apart at 200 ms blocks) and sends the
 Falcon signature to Blueshift's API. The API also submits their BLS
 registrations. It accumulates signatures per checkpoint and submits the
 quorum once 60% of stake has signed, and drops a checkpoint once it is 448
@@ -160,15 +160,18 @@ does not know the cadence at all.
 **The cadence.** Sidecars must agree on which slots to sign, or their
 signatures spread over different slots and none reaches 60%; and signing
 every slot would flood the verifier. So the coordinator announces a cadence
-at `GET /v1/cadence`: `{window}`, windows of `window` slots counted from
-genesis (32 to 4,096; 64 unless the operator sets `CADENCE`). It is set once
+at `GET /v1/cadence`: `{modulo}`, and the checkpoints are exactly the slots
+with `slot % modulo == 0` (32 to 4,096; 64 unless the operator sets
+`CADENCE`). A skipped multiple has no checkpoint: that window is simply not
+finalized, and the next multiple is the next chance. It is set once
 and rarely changed: a change takes effect when the coordinator restarts with
 it, and costs at most the checkpoint in flight. A sidecar fetches it when it
 starts, at each new session, when the coordinator restarts (a new boot id)
 and every minute, signs nothing until it has one, refuses one out of bounds,
-and treats a 404 (an older coordinator) as 64.
+and treats a 404 (an older coordinator) as 64. (A 0.2.0 coordinator's
+`{window}`, which meant the last block of each window, is refused.)
 The coordinator verifies only the cadence's checkpoints: it refuses any
-other slot from its cached `SlotHashes` before looking at the signature.
+other slot before looking at the signature.
 Anyone can run a coordinator with a more or less aggressive cadence and
 point sidecars at it; the program does not care.
 
@@ -320,27 +323,27 @@ its own `FalconKey`. Every 3 seconds it reads the `SlotHashes` sysvar with
 bank's ancestors' `(slot, bank hash)`, newest first, so each entry is the
 parent of the one before it.
 
-**The checkpoint rule.** When an entry and its parent entry are in
-different windows of the cadence (by default `parent / 64 < child / 64`),
-the parent is its window's checkpoint: its last block. With blocks 62 and 65 and none between, 62 is
-signed; a window without blocks has no checkpoint. The closing block must
-itself be in `SlotHashes`, which delays each signature by about one block.
+**The checkpoint rule.** An entry whose slot is a multiple of the cadence's
+modulo (by default `slot % 64 == 0`) is a checkpoint. With blocks 62 and 65
+and none between, 64 was skipped and its window has no checkpoint. The
+block after the checkpoint must itself be in `SlotHashes`, which delays each
+signature by about one block.
 
 **Sessions.** The sidecar signs only blocks it watched its node replay. A
 session starts when the sidecar starts and again after any failed poll; its
-first poll sets a baseline and signs nothing. After that, a window is signed
-only if both its checkpoint and the block that closes it are newer than the
+first poll sets a baseline and signs nothing. After that, a checkpoint is
+signed only if both it and the block after it are newer than the
 baseline. On Agave the baseline includes the block after the newest
 `SlotHashes` entry: a bank's `SlotHashes` ends at its parent, so that block
 is the bank the first poll read, possibly the snapshot's own. A node booted from a snapshot holds up to 512 `SlotHashes` entries
-it never computed, and nothing over RPC says where they end, so windows that
-closed while the sidecar or its node was down are never signed: a restart
+it never computed, and nothing over RPC says where they end, so checkpoints
+that were final while the sidecar or its node was down are never signed: a restart
 costs a few checkpoints, never a signature over a hash the node did not
 compute.
 
 **Rooted check.** Before signing, the sidecar also asks `getBlocks` at
 `finalized` commitment whether the node rooted both the checkpoint and the
-closing block. If not, it signs nothing that poll and retries on the next.
+block after it. If not, it signs nothing that poll and retries on the next.
 
 ### Firedancer
 
@@ -433,9 +436,8 @@ for one window. Keep that file with the key; the directory must be writable,
 or the sidecar does not start. The key file and `<vote>.slot.lock` are locked
 while the sidecar runs, so a second sidecar on the same key, or with another
 key for the same vote in the same directory, is refused. A 2xx or 409
-(already stored) counts as accepted. Transport errors, 5xx, 408, 425 (among
-them `TooNew` and `NotYetClosed`, the coordinator's `SlotHashes` not yet
-showing the block that closes the window) and 429 are retried with backoff until the checkpoint is 416 slots behind the
+(already stored) counts as accepted. Transport errors, 5xx, 408, 425
+(`TooNew`) and 429 are retried with backoff until the checkpoint is 416 slots behind the
 finalized tip (448, `CANDIDATE_LIFETIME`, less the 32 slots by which the
 finalized slot trails the processed one the coordinator counts). A 422
 `NotNewerThanLatest` or `TooOld` means the coordinator already has it or has
@@ -690,10 +692,10 @@ Endpoints (errors are `{"code": "<Code>", "message": "..."}`):
 
 | Endpoint | Answers |
 |---|---|
-| `POST /v1/attestations` `{vote, slot, message, signature}` (hex) | 202 `{signed_stake, total_stake, boot_id, lock_recommended}` stored; 409 already stored (same body); `boot_id` is random per process, so sidecars re-post their signatures when it changes; `lock_recommended` is true once one of the vote's signatures is in a finalized candidate while its key still has BLS recovery on; 400 malformed or slot mismatch; 422 wrong cluster, more than 448 slots behind the tip, not newer than `Latest`, not a checkpoint on the cadence (`NotACheckpoint`), bad signature, or a third candidate in one window of the cadence; 425 more than 64 slots ahead of the tip the coordinator sees, or the block closing the slot's window not in its finalized `SlotHashes` yet (`NotYetClosed`) (retry); 404 vote not in the epoch's stake set, or no Falcon key registered by the message's slot; 503 no stake set for the epoch yet, RPC down or key changed mid-check (retry); 429 rate limited |
+| `POST /v1/attestations` `{vote, slot, message, signature}` (hex) | 202 `{signed_stake, total_stake, boot_id, lock_recommended}` stored; 409 already stored (same body); `boot_id` is random per process, so sidecars re-post their signatures when it changes; `lock_recommended` is true once one of the vote's signatures is in a finalized candidate while its key still has BLS recovery on; 400 malformed or slot mismatch; 422 wrong cluster, more than 448 slots behind the tip, not newer than `Latest`, not a multiple of the cadence's modulo (`NotACheckpoint`), bad signature, or a third candidate for one checkpoint; 425 more than 64 slots ahead of the tip the coordinator sees (retry); 404 vote not in the epoch's stake set, or no Falcon key registered by the message's slot; 503 no stake set for the epoch yet, RPC down or key changed mid-check (retry); 429 rate limited |
 | `POST /v1/registrations` (`SignedRegistration`, from `register --out`) | 202 `{signature, confirmed}`; 400 malformed; 404 not in the current stake set; 409 already registered; 422 the program would reject it (bad signature or hints, bad key, no BLS key) or did; 429 rate limited or already one with this authorization this epoch; 503 RPC down, no stake set, or no payer |
 | `POST /v1/key-actions` `{vote, action}` (rotate, set/clear BLS recovery, request/cancel/finish re-registration) | as registrations; 404 also for an unregistered vote; 422 also for recovery disabled, nothing pending, wrong pending key, or too early |
-| `GET /v1/cadence` | 200 `{window}`: the checkpoint cadence sidecars sign on, windows of `window` slots from genesis (env `CADENCE`); served from memory |
+| `GET /v1/cadence` | 200 `{modulo}`: the checkpoint cadence sidecars sign on, the slots that are multiples of `modulo` (env `CADENCE`); served from memory |
 | `GET /v1/boot` | 200 `{boot_id}`, the same value attestation answers carry; served from memory (no RPC), for sidecars to notice a restart |
 | `GET /v1/latest` | 200 `{slot, quorum, message_hash}` (the onchain `Latest`; slot 0 before the first quorum); 404 `Latest` not initialized; 503 RPC down |
 | `GET /v1/checkpoints/{slot}` | 200 `{slot, message_hash, bank_hash, signed_stake, locked_stake, signers, total_stake, state}`; `state` is `pending` (below 60%), `final_offchain` (verified signatures hold 60%), `finalized` (`Latest` is or was its quorum), `superseded` (`Latest` reached the slot with another bank hash, or passed it) or `expired` (given up after repeated failed finalizations, or its quorum can no longer be opened: more than 448 slots old, or `open` failed `UnknownSlotHash`); `locked_stake` counts signers whose key has BLS recovery off and no re-registration pending; 404 no candidate |

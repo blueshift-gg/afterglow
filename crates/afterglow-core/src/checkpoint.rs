@@ -1,36 +1,34 @@
-//! The checkpoint cadence: which slot of each window a sidecar signs.
+//! The checkpoint cadence: which slots a sidecar signs.
 //!
 //! A coordinator announces its [`Cadence`] (`GET /v1/cadence`) and the
 //! sidecars pointed at it sign on it, so their signatures land on the same
 //! slots. The program does not care: it accepts any slot in `SlotHashes`.
 //!
-//! A cadence is set once and rarely changed. A change takes effect when the
-//! coordinator restarts with it; sidecars notice the restart (a new boot id)
-//! and refetch, and also refetch every minute. Windows count from genesis,
-//! so the grid needs no history: what is in flight across a change costs at
-//! most a window's checkpoint, which the next one supersedes.
+//! A checkpoint is a slot that is a multiple of `modulo`, exactly. A skipped
+//! multiple has no checkpoint: the next multiple is the next chance. The
+//! cadence is set once and rarely changed; a change takes effect when the
+//! coordinator restarts with it, and sidecars refetch when they see that.
 
 use serde::{Deserialize, Serialize};
 
-/// The smallest window a sidecar or coordinator accepts: below it, the
+/// The smallest modulo a sidecar or coordinator accepts: below it, the
 /// verifier's load grows quickly.
-pub const MIN_WINDOW: u64 = 32;
-/// The largest window accepted: 4096 slots is over 27 minutes at 400 ms.
-pub const MAX_WINDOW: u64 = 4096;
+pub const MIN_MODULO: u64 = 32;
+/// The largest modulo accepted: 4096 slots is over 27 minutes at 400 ms.
+pub const MAX_MODULO: u64 = 4096;
 
-/// Windows of `window` slots from genesis: slot `s` is in window
-/// `s / window`. A window's checkpoint is its last block.
+/// Checkpoints are the slots `s` with `s % modulo == 0`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct Cadence {
-    pub window: u64,
+    pub modulo: u64,
 }
 
 /// Why a cadence is refused.
 #[derive(Debug, PartialEq, Eq)]
 pub enum CadenceError {
-    /// A window outside `MIN_WINDOW..=MAX_WINDOW`.
-    WindowOutOfBounds(u64),
+    /// A modulo outside `MIN_MODULO..=MAX_MODULO`.
+    ModuloOutOfBounds(u64),
     /// Not a number of slots.
     BadFormat(String),
 }
@@ -38,10 +36,10 @@ pub enum CadenceError {
 impl std::fmt::Display for CadenceError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            CadenceError::WindowOutOfBounds(w) => {
-                write!(f, "window {w} is outside {MIN_WINDOW}..={MAX_WINDOW} slots")
+            CadenceError::ModuloOutOfBounds(m) => {
+                write!(f, "modulo {m} is outside {MIN_MODULO}..={MAX_MODULO} slots")
             }
-            CadenceError::BadFormat(s) => write!(f, "{s:?}: expected a window in slots"),
+            CadenceError::BadFormat(s) => write!(f, "{s:?}: expected a modulo in slots"),
         }
     }
 }
@@ -55,42 +53,42 @@ impl Default for Cadence {
 }
 
 impl Cadence {
-    /// Windows of 64 slots: the cadence before it was configurable, and the
-    /// one a coordinator without `/v1/cadence` uses.
-    pub const DEFAULT: Cadence = Cadence { window: 64 };
+    /// Every 64th slot, and what a coordinator without `/v1/cadence` means.
+    pub const DEFAULT: Cadence = Cadence { modulo: 64 };
 
-    /// The window is within `MIN_WINDOW..=MAX_WINDOW`.
+    /// The modulo is within `MIN_MODULO..=MAX_MODULO`.
     pub fn validate(&self) -> Result<(), CadenceError> {
-        if (MIN_WINDOW..=MAX_WINDOW).contains(&self.window) {
+        if (MIN_MODULO..=MAX_MODULO).contains(&self.modulo) {
             Ok(())
         } else {
-            Err(CadenceError::WindowOutOfBounds(self.window))
+            Err(CadenceError::ModuloOutOfBounds(self.modulo))
         }
     }
 
-    /// The first slot of `slot`'s window.
+    /// `slot` is a checkpoint: a multiple of `modulo`.
+    pub fn is_checkpoint(&self, slot: u64) -> bool {
+        slot.is_multiple_of(self.modulo)
+    }
+
+    /// The checkpoint at or before `slot`: the start of its window, the
+    /// `modulo` slots that share it. A vote's candidate allowance and the
+    /// sidecar's double-sign guard count these windows.
     pub fn window_start(&self, slot: u64) -> u64 {
-        slot - slot % self.window
+        slot - slot % self.modulo
     }
 
-    /// The first slot after `slot`'s window.
+    /// The first slot after `slot`'s window: the next checkpoint.
     pub fn window_end(&self, slot: u64) -> u64 {
-        self.window_start(slot) + self.window
+        self.window_start(slot) + self.modulo
     }
 
-    /// On a direct edge of the rooted chain, the parent is the last block
-    /// of its window exactly when the child is in a later window.
-    pub fn closes_window(&self, parent: u64, child: u64) -> bool {
-        parent / self.window < child / self.window
-    }
-
-    /// From the coordinator's `CADENCE` (a window in slots), validated.
+    /// From the coordinator's `CADENCE` (a modulo in slots), validated.
     pub fn parse_env(cadence: &str) -> Result<Cadence, CadenceError> {
-        let window = cadence
+        let modulo = cadence
             .trim()
             .parse()
             .map_err(|_| CadenceError::BadFormat(cadence.to_string()))?;
-        let c = Cadence { window };
+        let c = Cadence { modulo };
         c.validate()?;
         Ok(c)
     }
@@ -101,44 +99,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_matches_the_old_rule() {
+    fn checkpoints_are_exact_multiples() {
         let c = Cadence::DEFAULT;
-        for (p, ch) in [(62, 65), (63, 64), (0, 63), (127, 130), (60, 61)] {
-            assert_eq!(c.closes_window(p, ch), p / 64 < ch / 64, "{p}->{ch}");
+        for s in [0, 64, 128, 539_120_128] {
+            assert!(c.is_checkpoint(s), "{s}");
         }
-        assert_eq!(c.window_start(130), 128);
-        assert_eq!(c.window_end(130), 192);
-    }
-
-    #[test]
-    fn skipped_boundary_slots_still_close_the_window() {
-        let c = Cadence { window: 128 };
-        // 126 and 127 skipped: 125 is the last block of window 0.
-        assert!(c.closes_window(125, 128));
-        assert!(!c.closes_window(125, 126));
-        assert!(c.closes_window(255, 256));
-    }
-
-    #[test]
-    fn a_larger_window_keeps_boundaries_of_the_default() {
-        // From 64 to 128: every 128-slot boundary was a 64-slot one.
-        let c = Cadence { window: 128 };
-        for s in (0..10_000).step_by(128) {
-            assert!(Cadence::DEFAULT.closes_window(s + 127, s + 128));
-            assert!(c.closes_window(s + 127, s + 128));
-            assert!(!c.closes_window(s + 63, s + 64));
+        for s in [1, 63, 65, 127, 539_120_127] {
+            assert!(!c.is_checkpoint(s), "{s}");
         }
+        assert!(Cadence { modulo: 100 }.is_checkpoint(300));
+        assert!(!Cadence { modulo: 100 }.is_checkpoint(256));
     }
 
     #[test]
-    fn windows_partition_the_slots() {
-        for window in [32, 64, 100, 128, 4096] {
-            let c = Cadence { window };
+    fn windows_start_at_checkpoints() {
+        for modulo in [32, 64, 100, 128, 4096] {
+            let c = Cadence { modulo };
             for slot in 0..20_000u64 {
                 let (s, e) = (c.window_start(slot), c.window_end(slot));
-                assert!(s <= slot && slot < e, "{window}: {slot} not in {s}..{e}");
-                assert_eq!(e - s, window);
-                assert_eq!(c.window_start(e), e, "{window}: windows are contiguous");
+                assert!(s <= slot && slot < e, "{modulo}: {slot} not in {s}..{e}");
+                assert!(c.is_checkpoint(s) && c.is_checkpoint(e));
+                assert_eq!(e - s, modulo);
             }
         }
     }
@@ -146,23 +127,23 @@ mod tests {
     #[test]
     fn validate_enforces_bounds() {
         assert_eq!(
-            Cadence { window: 31 }.validate(),
-            Err(CadenceError::WindowOutOfBounds(31))
+            Cadence { modulo: 31 }.validate(),
+            Err(CadenceError::ModuloOutOfBounds(31))
         );
         assert_eq!(
-            Cadence { window: 4097 }.validate(),
-            Err(CadenceError::WindowOutOfBounds(4097))
+            Cadence { modulo: 4097 }.validate(),
+            Err(CadenceError::ModuloOutOfBounds(4097))
         );
-        assert!(Cadence { window: 32 }.validate().is_ok());
-        assert!(Cadence { window: 4096 }.validate().is_ok());
+        assert!(Cadence { modulo: 32 }.validate().is_ok());
+        assert!(Cadence { modulo: 4096 }.validate().is_ok());
     }
 
     #[test]
-    fn parse_env_reads_the_window() {
-        assert_eq!(Cadence::parse_env(" 128 "), Ok(Cadence { window: 128 }));
+    fn parse_env_reads_the_modulo() {
+        assert_eq!(Cadence::parse_env(" 128 "), Ok(Cadence { modulo: 128 }));
         assert_eq!(
             Cadence::parse_env("8"),
-            Err(CadenceError::WindowOutOfBounds(8))
+            Err(CadenceError::ModuloOutOfBounds(8))
         );
         assert!(matches!(
             Cadence::parse_env("64@0"),
@@ -173,8 +154,11 @@ mod tests {
     #[test]
     fn json_shape() {
         assert_eq!(
-            serde_json::to_value(Cadence { window: 128 }).unwrap(),
-            serde_json::json!({"window": 128})
+            serde_json::to_value(Cadence { modulo: 128 }).unwrap(),
+            serde_json::json!({"modulo": 128})
         );
+        // A 0.2.0 coordinator's `{"window": 64}` meant the last block of a
+        // window, not a multiple: it is refused, not misread.
+        assert!(serde_json::from_value::<Cadence>(serde_json::json!({"window": 64})).is_err());
     }
 }

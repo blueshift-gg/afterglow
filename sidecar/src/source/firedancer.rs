@@ -282,7 +282,7 @@ impl Chain {
         self.links
             .iter()
             .filter(|l| cursor.is_none_or(|c| l.child > c) && l.parent_slot > baseline)
-            .filter(|l| cadence.closes_window(l.parent_slot, l.child))
+            .filter(|l| cadence.is_checkpoint(l.parent_slot))
             .map(|l| Checkpoint {
                 attestation: Attestation {
                     slot: l.parent_slot,
@@ -757,23 +757,23 @@ pub mod tests {
         let (newest, c) = fd.finalized(None, 0, &Cadence::DEFAULT).await.unwrap();
         assert_eq!(newest, 70);
         // The walk stopped at 10, the first block the tap saw.
-        assert_eq!(pairs(&c), [(63, 64)]);
-        assert_eq!(c[0].attestation.bank_hash, bank(63, 0));
+        assert_eq!(pairs(&c), [(64, 65)]);
+        assert_eq!(c[0].attestation.bank_hash, bank(64, 0));
         taps.send(run_of(71, 200));
         taps.send([root(130), root(200)]);
         let (newest, c) = fd.finalized(Some(70), 0, &Cadence::DEFAULT).await.unwrap();
         assert_eq!(newest, 200);
-        assert_eq!(pairs(&c), [(127, 128), (191, 192)]);
+        assert_eq!(pairs(&c), [(128, 129), (192, 193)]);
         // Cursor and baseline filter as for Agave.
-        let (_, c) = fd.finalized(Some(128), 0, &Cadence::DEFAULT).await.unwrap();
-        assert_eq!(pairs(&c), [(191, 192)]);
-        let (_, c) = fd.finalized(None, 127, &Cadence::DEFAULT).await.unwrap();
-        assert_eq!(pairs(&c), [(191, 192)]);
+        let (_, c) = fd.finalized(Some(129), 0, &Cadence::DEFAULT).await.unwrap();
+        assert_eq!(pairs(&c), [(192, 193)]);
+        let (_, c) = fd.finalized(None, 128, &Cadence::DEFAULT).await.unwrap();
+        assert_eq!(pairs(&c), [(192, 193)]);
         assert_eq!(fd.genesis_hash().await.unwrap(), GENESIS);
-        assert!(fd.rooted(&[191, 192]).await.unwrap());
+        assert!(fd.rooted(&[192, 193]).await.unwrap());
     }
 
-    /// The same chain and switch as Agave's `finalized_follows_the_cadence`:
+    /// The same chain and cadence as Agave's `finalized_follows_the_cadence`:
     /// the same checkpoints.
     #[tokio::test]
     async fn fd_follows_the_cadence() {
@@ -794,38 +794,39 @@ pub mod tests {
     #[tokio::test]
     async fn fd_root_jump_walks_parent_block_ids() {
         let (taps, mut fd, _) = started().await;
-        // 62 → 66 → 70 → 129 → 131: skipped slots, windows closed by
-        // 66 (parent 62) and 129 (parent 70). Root jumps from 62 to 131.
+        // 62 → 64 → 70 → 128 → 131: skipped slots around the checkpoints
+        // 64 (followed by 70) and 128 (followed by 131). Root jumps from 62
+        // to 131.
         taps.send([hello(), completed(62, 61), root(62)]);
         taps.send([
-            completed(66, 62),
-            completed(70, 66),
-            completed(129, 70),
-            completed(131, 129),
+            completed(64, 62),
+            completed(70, 64),
+            completed(128, 70),
+            completed(131, 128),
         ]);
         taps.send([root(131)]);
         let (newest, c) = fd.finalized(None, 0, &Cadence::DEFAULT).await.unwrap();
         assert_eq!(newest, 131);
-        assert_eq!(pairs(&c), [(62, 66), (70, 129)]);
-        assert_eq!(c[1].attestation.bank_hash, bank(70, 0));
+        assert_eq!(pairs(&c), [(64, 70), (128, 131)]);
+        assert_eq!(c[1].attestation.bank_hash, bank(128, 0));
     }
 
     #[tokio::test]
     async fn fd_equivocating_slot_follows_rooted_block_id() {
         let (taps, mut fd, _) = started().await;
         taps.send([hello(), completed(120, 119), root(120)]);
-        // Two blocks for 127 (forks 0 and 1); 128 builds on fork 1.
-        taps.send(run_of(121, 126));
+        // Two blocks for 128 (forks 0 and 1); 129 builds on fork 1.
+        taps.send(run_of(121, 127));
         taps.send([
-            completed_on(127, 0, 126, 0),
-            completed_on(127, 1, 126, 0),
-            completed_on(128, 0, 127, 1),
-            root(128),
+            completed_on(128, 0, 127, 0),
+            completed_on(128, 1, 127, 0),
+            completed_on(129, 0, 128, 1),
+            root(129),
         ]);
         let (_, c) = fd.finalized(None, 0, &Cadence::DEFAULT).await.unwrap();
-        assert_eq!(pairs(&c), [(127, 128)]);
-        assert_eq!(c[0].attestation.bank_hash, bank(127, 1));
-        assert_ne!(bank(127, 0), bank(127, 1));
+        assert_eq!(pairs(&c), [(128, 129)]);
+        assert_eq!(c[0].attestation.bank_hash, bank(128, 1));
+        assert_ne!(bank(128, 0), bank(128, 1));
     }
 
     #[tokio::test]
@@ -1403,7 +1404,7 @@ pub mod tests {
             );
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         };
-        assert_eq!((newest, pairs(&c)), (70, vec![(63, 64)]));
+        assert_eq!((newest, pairs(&c)), (70, vec![(64, 65)]));
         let e = loop {
             match fd.finalized(Some(70), 0, &Cadence::DEFAULT).await {
                 Ok(_) => tokio::time::sleep(std::time::Duration::from_millis(20)).await,

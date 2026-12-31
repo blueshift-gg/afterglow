@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use afterglow::stakes::{StakeSet, STAKES_CURRENT, STAKES_PREVIOUS, STAKES_PROGRAM_ID};
 use afterglow::{FalconKey, Latest, PREPARED_LEN};
-use anyhow::{anyhow, bail, ensure, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use base64::Engine as _;
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
@@ -131,9 +131,6 @@ pub trait Chain: Send + Sync + 'static {
     fn latest(&self) -> impl Future<Output = Result<Option<LatestInfo>>> + Send;
     /// The cluster's genesis hash.
     fn genesis(&self) -> impl Future<Output = Result<[u8; 32]>> + Send;
-    /// The `SlotHashes` sysvar at `finalized` commitment: `(slot, bank
-    /// hash)`, newest first.
-    fn slot_hashes(&self) -> impl Future<Output = Result<Vec<(u64, [u8; 32])>>> + Send;
     /// Submits a serialized (TXv1) transaction.
     fn send_v1(&self, tx: Vec<u8>) -> impl Future<Output = Result<Signature>> + Send;
     /// Where `sig` stands.
@@ -286,55 +283,7 @@ impl RpcChain {
     }
 }
 
-/// The `SlotHashes` sysvar's address.
-const SYSVAR_SLOT_HASHES: &str = "SysvarS1otHashes111111111111111111111111111";
-
-/// The `SlotHashes` sysvar's data: a u64 LE count, then that many
-/// `(u64 LE slot, 32-byte hash)` entries, newest first.
-pub fn parse_slot_hashes(data: &[u8]) -> Result<Vec<(u64, [u8; 32])>> {
-    let n = data
-        .get(..8)
-        .map(|b| u64::from_le_bytes(b.try_into().unwrap()))
-        .context("SlotHashes: shorter than its count")?;
-    let n = usize::try_from(n).context("SlotHashes: count")?;
-    let body = &data[8..];
-    ensure!(
-        n.checked_mul(40).is_some_and(|len| len <= body.len()),
-        "SlotHashes: {n} entries do not fit in {} bytes",
-        body.len()
-    );
-    Ok(body
-        .as_chunks::<40>()
-        .0
-        .iter()
-        .take(n)
-        .map(|e| {
-            (
-                u64::from_le_bytes(e[..8].try_into().unwrap()),
-                e[8..].try_into().unwrap(),
-            )
-        })
-        .collect())
-}
-
 impl Chain for RpcChain {
-    async fn slot_hashes(&self) -> Result<Vec<(u64, [u8; 32])>> {
-        let r: WithContext<Option<AccountWire>> = self
-            .call(
-                "getAccountInfo",
-                json!([SYSVAR_SLOT_HASHES, {"encoding": "base64", "commitment": "finalized"}]),
-            )
-            .await?;
-        let a = r.value.context("SlotHashes: no such account")?;
-        if a.data.1 != "base64" {
-            bail!("getAccountInfo: unexpected encoding {}", a.data.1);
-        }
-        let data = base64::engine::general_purpose::STANDARD
-            .decode(&a.data.0)
-            .context("getAccountInfo: bad base64")?;
-        parse_slot_hashes(&data)
-    }
-
     async fn slot(&self) -> Result<u64> {
         self.call("getSlot", json!([{"commitment": "processed"}]))
             .await
@@ -605,21 +554,6 @@ fn decode32(s: &str) -> Result<[u8; 32]> {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn parse_slot_hashes_reads_the_sysvar_layout() {
-        let mut data = 2u64.to_le_bytes().to_vec();
-        for (slot, b) in [(10u64, 1u8), (9, 2)] {
-            data.extend(slot.to_le_bytes());
-            data.extend([b; 32]);
-        }
-        assert_eq!(
-            super::parse_slot_hashes(&data).unwrap(),
-            vec![(10, [1; 32]), (9, [2; 32])]
-        );
-        assert!(super::parse_slot_hashes(&data[..data.len() - 1]).is_err());
-        assert!(super::parse_slot_hashes(&[1, 2]).is_err());
-    }
-
     use super::*;
 
     use crate::fake::stake_set_data;

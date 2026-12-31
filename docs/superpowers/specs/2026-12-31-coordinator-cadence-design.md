@@ -1,6 +1,8 @@
 # Checkpoint cadence set by the coordinator
 
 > **Amended after implementation (2026-12-31):** the scheduled change (`next`, `NEXT_CADENCE`, the 1,500-slot notice) and `from_slot` were dropped at Dean's call: the cadence is set once and changes rarely, so a change simply takes effect when the coordinator restarts with it. `GET /v1/cadence` is `{window}`, windows count from genesis, env `CADENCE=<window>`. Sidecars refetch at each session, on a coordinator restart (new boot id) and every minute. Sections below that describe the scheduled change are superseded.
+>
+> **Amended again (2026-12-31):** the checkpoint is now the slot that is a multiple of the modulo, exactly, with no fallback when it is skipped (that window has no checkpoint). `GET /v1/cadence` is `{modulo}`, env `CADENCE=<modulo>`. The coordinator's check is arithmetic: the `SlotHashes` read, its cache and `425 NotYetClosed` are gone. Sections below that describe "the last block of each window" are superseded.
 
 Status: approved (short design).
 

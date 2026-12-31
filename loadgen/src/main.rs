@@ -9,9 +9,8 @@ use clap::Parser;
 ///
 /// With `--mock-chain` the coordinator runs in-process against a modelled chain
 /// holding the validators (real mainnet stakes, up to 690) and finalizes.
-/// Against a real `--coordinator` the posted slots (window starts) are not
-/// checkpoints and the synthetic votes are not registered, so expect 422s and
-/// 404s: it then measures the rejection path.
+/// Against a real `--coordinator` the synthetic votes are not registered, so
+/// expect 404s: it then measures the rejection path.
 #[derive(Parser)]
 #[command(name = "afterglow-loadgen", version, about)]
 struct Cli {
@@ -68,7 +67,7 @@ async fn main() -> Result<()> {
     };
     // Windows of the coordinator's cadence.
     let cadence = fetch_cadence(&url).await?;
-    p.window = cadence.window;
+    p.window = cadence.modulo;
     p.base_slot = cadence.window_start(p.base_slot);
     let mock = _mock.as_ref();
     let report = run(&url, &p, vals, |slot| {

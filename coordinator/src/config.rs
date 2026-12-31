@@ -105,7 +105,7 @@ impl Config {
     /// | `PAYER` | `payer` (a keypair file's path) |
     /// | `PRIORITY_FEE` | `priority_fee` |
     /// | `LOW_BALANCE_LAMPORTS` | `low_balance_lamports` |
-    /// | `CADENCE` | `cadence`: the window in slots, 32 to 4096 (default 64) |
+    /// | `CADENCE` | `cadence`: checkpoints are the multiples of this many slots, 32 to 4096 (default 64) |
     pub fn from_sources(file: Option<&str>, env: impl Fn(&str) -> Option<String>) -> Result<Self> {
         let get = |k: &str| env(k).filter(|v| !v.is_empty());
         let mut c = match file {
@@ -144,8 +144,8 @@ impl Config {
         if let Some(v) = number("LOW_BALANCE_LAMPORTS")? {
             c.low_balance_lamports = v;
         }
-        let window = get("CADENCE").unwrap_or_else(|| "64".into());
-        c.cadence = Cadence::parse_env(&window).with_context(|| format!("CADENCE={window:?}"))?;
+        let modulo = get("CADENCE").unwrap_or_else(|| "64".into());
+        c.cadence = Cadence::parse_env(&modulo).with_context(|| format!("CADENCE={modulo:?}"))?;
         Ok(c)
     }
 
@@ -195,7 +195,7 @@ mod tests {
             _ => None,
         };
         let c = super::Config::from_sources(None, env).unwrap();
-        assert_eq!(c.cadence, Cadence { window: 128 });
+        assert_eq!(c.cadence, Cadence { modulo: 128 });
         assert_eq!(c.state_config().cadence, c.cadence);
         let bad = |k: &str| match k {
             "RPC_URL" => Some("http://x".into()),
