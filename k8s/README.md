@@ -11,6 +11,7 @@ secrets and resource cap. Deploying one never restarts or changes another.
 | GitHub environment | `coordinator-<network>` | `api-<network>` |
 | Its secrets | `DEPLOY_KUBECONFIG`, `RPC_URL`, `PAYER_KEYPAIR` | `DEPLOY_KUBECONFIG`, `RPC_URL`, `DATABASE_URL`, optional `WS_URL` |
 | Devnet | `https://devnet.afterglow.blueshift.gg` | `https://devnet.afterglow.blueshift.gg/api` |
+| Edgenet | `https://edgenet.afterglow.blueshift.gg` | `https://edgenet.afterglow.blueshift.gg/api` |
 
 Merging to `master` deploys nothing. Public settings are in
 `k8s/networks/<network>.env`.
