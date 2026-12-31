@@ -51,7 +51,10 @@ starts at `from_slot + (s - from_slot) / window * window`. Slots before
 needs: everything there is older than anything it will sign. `next` takes
 over at its `from_slot`. Today's behaviour is `{ window: 64, from_slot: 0,
 next: None }`. `closes_window(parent, child)` becomes a method:
-`window_start(parent) < window_start(child)`.
+`window_start(parent) < window_start(child)`. Slots before `from_slot` are
+placed on the current window's grid extended backwards (the old schedule is
+not kept); they are older than the switch and expire within 448 slots, and
+`window_start` stays monotone in the slot.
 
 - **Rule (my call):** `next.from_slot` must start a window of the current
   schedule, so windows always partition the slots and `window_start` is
@@ -60,29 +63,38 @@ next: None }`. `closes_window(parent, child)` becomes a method:
   grows quickly; above 4096 a checkpoint is over 27 minutes apart at 400 ms
   slots. Both sidecar and coordinator enforce them.
 - **Notice (my call):** the coordinator refuses to start with a `next` whose
-  `from_slot` is less than 1,500 slots (about 10 minutes at 400 ms, two
-  sidecar polls with room) ahead of its tip.
+  `from_slot` is ahead of its tip by less than 1,500 slots (about 10 minutes
+  at 400 ms, two sidecar polls with room). A `from_slot` already passed is
+  allowed (a restart after the switch), with a warning: set that way on
+  purpose, sidecars would switch within one poll, not together.
 
 **Coordinator.**
-- `WINDOW`, `CADENCE_FROM_SLOT`, and optionally `NEXT_WINDOW`,
-  `NEXT_FROM_SLOT` come from the network's env file (k8s/networks), so a
-  change is a commit and a redeploy, not a release. Validated at start.
+- `CADENCE` (`<window>@<from_slot>`, default `64@0`) and `NEXT_CADENCE`
+  (`<window>@<from_slot>` or `none`, the default) come from the network's env
+  file (k8s/networks), so a change is a commit and a redeploy, not a release.
+  Both are always set there (the deploy requires every variable the manifest
+  names). Validated at start.
 - `GET /v1/cadence` answers `{"window", "from_slot", "next"}` from memory, no
-  RPC (like `/v1/boot`). Once `next.from_slot` passes, it becomes the
-  current schedule in the answer.
+  RPC (like `/v1/boot`): always the configured schedule, `next` included
+  after it took over, so sidecars and coordinator place every slot alike.
+  The next change rewrites `CADENCE` to the schedule then in force.
 - Admission: the per-vote, per-window candidate cap (2) counts windows by
   `window_start`. A post whose slot is not the last block of its window
   (judged from a shared, cached `SlotHashes` read, at most one RPC call every
   2 s) is refused `422 NotACheckpoint`, before the signature is verified. If
   the cached `SlotHashes` does not yet hold the closing block, `425
-  TooEarly` (the sidecar already retries 425).
+  NotYetClosed` (the sidecar already retries 425). A failed `SlotHashes` read
+  is `503`, as any RPC failure. The check can be turned off in `StateConfig`
+  (`check_checkpoints`), for tests and loadgen whose fake chains post
+  arbitrary slots; production always runs it.
 - The "too new" bound (64 slots ahead of the tip for RPC lag) stays a
   separate constant; it is not a cadence.
 - The finalizer is unchanged.
 
 **Sidecar.**
 - Fetches `GET /v1/cadence` at the start of each session and every 5
-  minutes. Until it has one that passes the bounds and rules, it signs
+  minutes. A `404` (a coordinator older than this) means the default
+  cadence, 64 from genesis. Until it has one that passes the bounds and rules, it signs
   nothing (and says so in its log and in `check`). A failed fetch keeps the
   last accepted cadence; an answer outside the bounds is logged at error
   level and ignored.
@@ -96,7 +108,8 @@ next: None }`. `closes_window(parent, child)` becomes a method:
 - `422 NotACheckpoint` is permanent (logged at error level: the sidecar and
   the coordinator disagree on the cadence).
 
-**Loadgen** takes the cadence from `/v1/cadence`.
+**Loadgen** takes the window from `/v1/cadence` (its in-process coordinator
+runs with `check_checkpoints` off).
 
 ## Testing
 
@@ -108,9 +121,11 @@ next: None }`. `closes_window(parent, child)` becomes a method:
 - Sidecar: both sources pick the same checkpoints for the same chain under a
   non-64 window and across a change; no signing before a cadence is known;
   out-of-bounds cadence ignored; the guard across a change and a restart.
-- An end-to-end test with the fake chain: sidecars and coordinator switch
-  from 64 to 128 at a scheduled slot and keep finalizing, with no window
-  split.
+- Across a switch from 64 to 128 at a scheduled slot, on both sides (the
+  crates do not depend on each other): the coordinator, on its fake chain,
+  accepts the last block of each window on either side of the switch,
+  refuses an old-grid slot after it, and finalizes; the sidecar's sources
+  pick exactly those slots for the same chain.
 
 ## Left to the builder
 
