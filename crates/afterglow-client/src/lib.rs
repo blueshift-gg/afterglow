@@ -2,6 +2,7 @@
 //! `afterglow`: instruction builders, registration/rotation signing, batch
 //! planning and TXv1 encoding.
 
+pub mod falcon_key;
 pub mod ix;
 pub mod quorum;
 pub mod registration;

@@ -92,6 +92,7 @@ dependencies = [
  "solana-vote-interface",
  "ureq",
  "utoipa",
+ "zeroize",
 ]
 
 [[package]]
