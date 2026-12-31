@@ -13,10 +13,19 @@ use crate::commands;
 /// The key commands, the same in both binaries.
 #[derive(Subcommand, Debug)]
 pub enum KeyCommand {
-    /// Generate a Falcon-512 keypair: secret at <out>, public at <out>.pub.
+    /// Generate a Falcon-512 key as a JSON file; prints its path.
     Keygen {
+        /// A directory (default: the current one), which gets
+        /// <key name>.json, or the exact file to write.
         #[arg(long)]
-        out: PathBuf,
+        out: Option<PathBuf>,
+    },
+    /// Print a key's name; with --out, also write a JSON public key export.
+    Pubkey {
+        /// A key file, a .pub.json export, or a PQClean key.
+        file: PathBuf,
+        #[arg(long)]
+        out: Option<PathBuf>,
     },
     /// Register the Falcon key, authorized by the voter's Alpenglow BLS key.
     Register {
@@ -38,7 +47,7 @@ pub enum KeyCommand {
     Rotate {
         #[command(flatten)]
         key: KeyCmd,
-        /// The new key file; only its `.pub` is read.
+        /// A key file, a .pub.json export, or a PQClean key (only its .pub is read).
         #[arg(long)]
         new_falcon: PathBuf,
     },
@@ -65,7 +74,7 @@ pub enum KeyCommand {
         voter: PathBuf,
         #[arg(long)]
         vote: Pubkey,
-        /// The new key file; only its `.pub` is read.
+        /// A key file, a .pub.json export, or a PQClean key (only its .pub is read).
         #[arg(long)]
         new_falcon: PathBuf,
         /// Coordinator to submit to (required unless --out is given).
@@ -85,7 +94,7 @@ pub enum KeyCommand {
     FinishReregister {
         #[arg(long)]
         vote: Pubkey,
-        /// The new key file; only its `.pub` is read.
+        /// A key file, a .pub.json export, or a PQClean key (only its .pub is read).
         #[arg(long)]
         new_falcon: PathBuf,
         #[arg(long, alias = "server")]
@@ -121,7 +130,11 @@ impl From<KeyCmd> for commands::KeyArgs {
 impl KeyCommand {
     pub async fn execute(self) -> Result<()> {
         match self {
-            KeyCommand::Keygen { out } => commands::keygen(&out),
+            KeyCommand::Keygen { out } => commands::keygen(out.as_deref()).map(|_| ()),
+            KeyCommand::Pubkey { file, out } => {
+                println!("{}", commands::pubkey(&file, out.as_deref())?);
+                Ok(())
+            }
             KeyCommand::Register {
                 voter,
                 vote,

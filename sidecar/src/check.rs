@@ -86,13 +86,18 @@ pub async fn check(
     r.push(
         "key files",
         match &key {
-            Ok(_) => Ok(format!(
-                "{} and its .pub are a Falcon-512 keypair",
-                cfg.falcon_key.display()
+            Ok(k) => Ok(format!(
+                "{} is a Falcon-512 key ({})",
+                cfg.falcon_key.display(),
+                afterglow_client::falcon_key::key_name(&k.public)
             )),
             Err(e) => Err(anyhow!(
-                "{e:#} (make one with `{binary} keygen --out {}`)",
-                cfg.falcon_key.display()
+                "{e:#} (make one with `{binary} keygen --out {}` and set falcon_key to the path it prints)",
+                cfg.falcon_key
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or(Path::new("."))
+                    .display()
             )),
         },
     );
@@ -411,7 +416,7 @@ mod tests {
     async fn world() -> World {
         let dir = tempfile::tempdir().unwrap();
         let key = dir.path().join("falcon.key");
-        crate::commands::keygen(&key).unwrap();
+        crate::commands::keygen(Some(&key)).unwrap();
         let pk = FalconKeypair::load(&key).unwrap().public;
         let vote = Pubkey::new_unique();
         let mut cfg = crate::config::test_config(&key, &vote, None);
@@ -485,6 +490,10 @@ mod tests {
 
         // Key files: the public half belongs to another key.
         let w = world().await;
+        // (A raw PQClean pair: a JSON key carries its own public half.)
+        let kp = FalconKeypair::load(&w.cfg.falcon_key).unwrap();
+        std::fs::remove_file(&w.cfg.falcon_key).unwrap();
+        kp.save(&w.cfg.falcon_key).unwrap();
         std::fs::write(
             crate::signer::public_path(&w.cfg.falcon_key),
             FalconKeypair::generate().public,

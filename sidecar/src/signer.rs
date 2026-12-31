@@ -116,6 +116,7 @@ impl FalconKeypair {
 
     /// Write the raw PQClean pair: `<path>` (secret, mode 0600) and
     /// `<path>.pub`. Refuses to overwrite an existing secret key.
+    #[cfg(test)]
     pub(crate) fn save(&self, path: &Path) -> Result<()> {
         use std::io::Write;
         let mut opts = std::fs::OpenOptions::new();

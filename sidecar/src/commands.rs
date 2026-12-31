@@ -12,19 +12,37 @@ use serde_json::{json, Value};
 use solana_keypair::Keypair;
 use solana_pubkey::Pubkey;
 
+use afterglow_client::falcon_key::{key_name, public_from_prepared};
+
 use crate::config::parse_hash;
 use crate::keyfile::read_public;
 use crate::signer::FalconKeypair;
 
-/// `keygen --out <file>`: new Falcon-512 keypair at `<file>` and `<file>.pub`.
-pub fn keygen(out: &Path) -> Result<()> {
-    FalconKeypair::generate().save(out)?;
-    println!(
-        "wrote {} (secret) and {}",
-        out.display(),
-        crate::signer::public_path(out).display()
-    );
-    Ok(())
+/// `keygen [--out <path>]`: a new Falcon-512 key as a JSON file. A directory
+/// (or none: the current one) gets `<key name>.json`; anything else is the
+/// file's exact path. Never overwrites. Returns the path written.
+pub fn keygen(out: Option<&Path>) -> Result<PathBuf> {
+    use pqcrypto_traits::sign::SecretKey as _;
+    let kp = FalconKeypair::generate();
+    let dir = out.unwrap_or(Path::new("."));
+    let path = if out.is_none() || dir.is_dir() {
+        dir.join(format!("{}.json", key_name(&kp.public)))
+    } else {
+        dir.to_path_buf()
+    };
+    crate::keyfile::write_json_secret(&path, kp.secret.as_bytes())?;
+    println!("{}", path.display());
+    Ok(path)
+}
+
+/// `pubkey <file>`: the key's name (what `status` prints), for any key file
+/// form. With `out`, also writes a JSON public key export there.
+pub fn pubkey(file: &Path, out: Option<&Path>) -> Result<String> {
+    let public = read_public(file)?;
+    if let Some(out) = out {
+        crate::keyfile::write_json_public(out, &public)?;
+    }
+    Ok(key_name(&public))
 }
 
 /// A Solana keypair file (JSON array of 64 bytes).
@@ -117,11 +135,11 @@ pub async fn fetch_falcon_key(rpc: &str, vote: &Pubkey) -> Result<FalconKeyState
 pub async fn status(cfg: &crate::config::Config) -> Result<String> {
     use sha2::{Digest, Sha256};
     let vote = cfg.vote_pubkey()?;
-    let loaded = crate::signer::prepared_key(&read_public(&cfg.falcon_key)?)?;
+    let loaded_public = read_public(&cfg.falcon_key)?;
+    let loaded = crate::signer::prepared_key(&loaded_public)?;
     let posts =
         crate::poster::load_posts(&cfg.falcon_key.with_file_name(format!("{vote}.posts.json")));
     let finalized = last_finalized_signed(&cfg.coordinator, posts).await;
-    let hash = |k: &[u8]| hex::encode(Sha256::digest(k));
     // Without `rpc` (allowed for afterglow-firedancer) the onchain part
     // cannot be read; the rest still can.
     let (registered, bls, pending, onchain) = match cfg.rpc.as_deref() {
@@ -138,10 +156,11 @@ pub async fn status(cfg: &crate::config::Config) -> Result<String> {
             let onchain = if st.prepared_key == loaded {
                 "matches the loaded key".to_string()
             } else {
-                format!(
-                    "DIFFERS from the loaded key (onchain {})",
-                    hash(&st.prepared_key)
-                )
+                let onchain_name = match public_from_prepared(&st.prepared_key) {
+                    Some(public) => key_name(&public),
+                    None => format!("sha256 {}", hex::encode(Sha256::digest(st.prepared_key))),
+                };
+                format!("DIFFERS from the loaded key (onchain {onchain_name})")
             };
             let bls = if st.bls_recovery { "on" } else { "off" };
             (
@@ -160,7 +179,7 @@ pub async fn status(cfg: &crate::config::Config) -> Result<String> {
          pending re-registration: {pending}\n\
          onchain key: {onchain}\n\
          last signed checkpoint finalized: {finalized}\n",
-        hash(&loaded),
+        key_name(&loaded_public),
     ))
 }
 
@@ -480,7 +499,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let voter = Keypair::new();
         let falcon = dir.path().join("falcon.key");
-        keygen(&falcon).unwrap();
+        keygen(Some(&falcon)).unwrap();
         let out = dir.path().join("reg.json");
         let vote = Pubkey::new_unique();
         register(&RegisterArgs {
@@ -521,6 +540,15 @@ mod tests {
         counter: u64,
         pending: Option<[u8; 32]>,
     ) -> (String, String, Arc<Mutex<Vec<KeyActionPost>>>) {
+        fake_cluster_prepared(vote, prepared_key(falcon_pk).unwrap(), counter, pending).await
+    }
+
+    async fn fake_cluster_prepared(
+        vote: Pubkey,
+        prepared: [u8; 1024],
+        counter: u64,
+        pending: Option<[u8; 32]>,
+    ) -> (String, String, Arc<Mutex<Vec<KeyActionPost>>>) {
         let mut data = vec![0u8; afterglow::FALCON_KEY_LEN];
         data[..8].copy_from_slice(&afterglow::FALCON_KEY_DISC);
         data[afterglow::FK_VOTE..afterglow::FK_VOTE + 32].copy_from_slice(&vote.to_bytes());
@@ -535,7 +563,7 @@ mod tests {
                 .copy_from_slice(&9u64.to_le_bytes());
         }
         data[afterglow::FK_PREPARED..afterglow::FK_PREPARED + afterglow::PREPARED_LEN]
-            .copy_from_slice(&prepared_key(falcon_pk).unwrap());
+            .copy_from_slice(&prepared);
         let addr = afterglow_client::ix::falcon_key_address(&vote).to_string();
         let account = json!({
             "data": [B64.encode(&data), "base64"],
@@ -581,8 +609,8 @@ mod tests {
     async fn key_commands_sign_with_onchain_counter() {
         let dir = tempfile::tempdir().unwrap();
         let (cur, new) = (dir.path().join("cur.key"), dir.path().join("new.key"));
-        keygen(&cur).unwrap();
-        keygen(&new).unwrap();
+        keygen(Some(&cur)).unwrap();
+        keygen(Some(&new)).unwrap();
         let cur_pk = FalconKeypair::load(&cur).unwrap().public;
         let new_pk = FalconKeypair::load(&new).unwrap().public;
         let vote = Pubkey::new_unique();
@@ -636,10 +664,12 @@ mod tests {
     async fn reregister_commands_sign_what_the_program_checks() {
         let dir = tempfile::tempdir().unwrap();
         let (cur, new) = (dir.path().join("cur.key"), dir.path().join("new.key"));
-        keygen(&cur).unwrap();
-        keygen(&new).unwrap();
+        keygen(Some(&cur)).unwrap();
+        // A raw pair, since only its `.pub` is kept below (a lost key).
+        let kp_new = FalconKeypair::generate();
+        kp_new.save(&new).unwrap();
         let cur_pk = FalconKeypair::load(&cur).unwrap().public;
-        let new_pk = FalconKeypair::load(&new).unwrap().public;
+        let new_pk = kp_new.public.clone();
         let new_hash: [u8; 32] = sha2::Sha256::digest(&new_pk).into();
         let voter_path = dir.path().join("voter.json");
         let voter = Keypair::new();
@@ -749,11 +779,13 @@ mod tests {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let dir = tempfile::tempdir().unwrap();
         let (cur, other) = (dir.path().join("cur.key"), dir.path().join("other.key"));
-        keygen(&cur).unwrap();
-        keygen(&other).unwrap();
+        keygen(Some(&cur)).unwrap();
+        // A raw pair, since only its `.pub` is kept below.
+        let kp_other = FalconKeypair::generate();
+        kp_other.save(&other).unwrap();
         let cur_pk = FalconKeypair::load(&cur).unwrap().public;
-        let other_pk = FalconKeypair::load(&other).unwrap().public;
-        let hash = |pk: &[u8]| hex::encode(sha2::Sha256::digest(prepared_key(pk).unwrap()));
+        let other_pk = kp_other.public.clone();
+        let name = |pk: &[u8]| afterglow_client::falcon_key::key_name(pk);
         let vote = Pubkey::new_unique();
         let config = |rpc: &str, key: &Path| crate::config::test_config(key, &vote, Some(rpc));
 
@@ -761,7 +793,7 @@ mod tests {
         let out = rt.block_on(status(&config(&rpc, &cur))).unwrap();
         for line in [
             format!("vote: {vote}"),
-            format!("falcon key: {}", hash(&cur_pk)),
+            format!("falcon key: {}", name(&cur_pk)),
             "registered slot: 1234".into(),
             "bls recovery: on".into(),
             "pending re-registration: none".into(),
@@ -778,11 +810,11 @@ mod tests {
         std::fs::remove_file(&other).unwrap();
         let out = rt.block_on(status(&config(&rpc, &other))).unwrap();
         for line in [
-            format!("falcon key: {}", hash(&other_pk)),
+            format!("falcon key: {}", name(&other_pk)),
             "pending re-registration: epoch 9".into(),
             format!(
                 "onchain key: DIFFERS from the loaded key (onchain {})",
-                hash(&cur_pk)
+                name(&cur_pk)
             ),
         ] {
             assert!(out.lines().any(|l| l == line), "{line:?} in\n{out}");
@@ -796,9 +828,9 @@ mod tests {
     async fn status_works_without_rpc_on_firedancer() {
         let dir = tempfile::tempdir().unwrap();
         let key = dir.path().join("fd.key");
-        keygen(&key).unwrap();
+        keygen(Some(&key)).unwrap();
         let pk = FalconKeypair::load(&key).unwrap().public;
-        let hash = hex::encode(sha2::Sha256::digest(prepared_key(&pk).unwrap()));
+        let hash = afterglow_client::falcon_key::key_name(&pk);
         let vote = Pubkey::new_unique();
         let mut cfg = crate::config::test_config(&key, &vote, None);
         cfg.coordinator = "http://127.0.0.1:9".into();
@@ -814,6 +846,105 @@ mod tests {
         ] {
             assert!(out.lines().any(|l| l == line), "{line:?} in\n{out}");
         }
+    }
+
+    #[test]
+    fn keygen_into_a_dir_names_the_file_after_the_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = keygen(Some(dir.path())).unwrap();
+        let kp = FalconKeypair::load(&path).unwrap();
+        let name = afterglow_client::falcon_key::key_name(&kp.public);
+        assert_eq!(path, dir.path().join(format!("{name}.json")));
+    }
+
+    #[test]
+    fn keygen_to_a_file_path_uses_it_exactly() {
+        let dir = tempfile::tempdir().unwrap();
+        let want = dir.path().join("falcon.json");
+        assert_eq!(keygen(Some(&want)).unwrap(), want);
+        FalconKeypair::load(&want).unwrap();
+    }
+
+    #[test]
+    fn keygen_into_a_missing_dir_fails_clearly() {
+        let dir = tempfile::tempdir().unwrap();
+        let bad = dir.path().join("missing").join("x.json");
+        let e = format!("{:#}", keygen(Some(&bad)).unwrap_err());
+        assert!(e.contains("missing"), "{e}");
+    }
+
+    #[test]
+    fn keygen_never_overwrites() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("k.json");
+        std::fs::write(&p, "keep").unwrap();
+        let e = format!("{:#}", keygen(Some(&p)).unwrap_err());
+        assert!(e.contains("refusing to overwrite"), "{e}");
+        assert_eq!(std::fs::read(&p).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn pubkey_prints_the_same_name_for_every_form() {
+        let dir = tempfile::tempdir().unwrap();
+        let name = afterglow_client::falcon_key::key_name;
+        let js = keygen(Some(&dir.path().join("a.json"))).unwrap();
+        let want_js = name(&FalconKeypair::load(&js).unwrap().public);
+        let export = dir.path().join("a.pub.json");
+        assert_eq!(pubkey(&js, Some(&export)).unwrap(), want_js);
+        assert_eq!(pubkey(&export, None).unwrap(), want_js);
+        let kp = FalconKeypair::generate();
+        let raw = dir.path().join("r.key");
+        kp.save(&raw).unwrap();
+        assert_eq!(pubkey(&raw, None).unwrap(), name(&kp.public));
+        std::fs::remove_file(crate::signer::public_path(&raw)).unwrap();
+        assert_eq!(pubkey(&raw, None).unwrap(), name(&kp.public));
+    }
+
+    #[tokio::test]
+    async fn pubkey_out_writes_an_export_new_falcon_accepts() {
+        let dir = tempfile::tempdir().unwrap();
+        let cur = keygen(Some(&dir.path().join("cur.json"))).unwrap();
+        let new = keygen(Some(&dir.path().join("new.json"))).unwrap();
+        let new_pk = FalconKeypair::load(&new).unwrap().public;
+        let export = dir.path().join("new.pub.json");
+        pubkey(&new, Some(&export)).unwrap();
+        assert!(pubkey(&new, Some(&export)).is_err(), "never overwrites");
+        let vote = Pubkey::new_unique();
+        let cur_pk = FalconKeypair::load(&cur).unwrap().public;
+        let (rpc, coord, posts) = fake_cluster(vote, &cur_pk, 7, None).await;
+        let args = KeyArgs {
+            falcon: cur,
+            vote,
+            coordinator: coord,
+            rpc,
+        };
+        rotate(&args, &export).await.unwrap();
+        let posts = posts.lock().unwrap();
+        match &posts[0].action {
+            KeyAction::Rotate {
+                new_falcon_pubkey, ..
+            } => assert_eq!(hex::decode(new_falcon_pubkey).unwrap(), new_pk),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn status_falls_back_to_hex_for_an_unrecoverable_onchain_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = dir.path().join("k.json");
+        keygen(Some(&key)).unwrap();
+        let vote = Pubkey::new_unique();
+        // A prepared key with coefficients >= q.
+        let bad = [0xFFu8; 1024];
+        let (rpc, _, _) = fake_cluster_prepared(vote, bad, 7, None).await;
+        let out = status(&crate::config::test_config(&key, &vote, Some(&rpc)))
+            .await
+            .unwrap();
+        let want = format!(
+            "onchain key: DIFFERS from the loaded key (onchain sha256 {})",
+            hex::encode(sha2::Sha256::digest(bad))
+        );
+        assert!(out.lines().any(|l| l == want), "{want:?} in\n{out}");
     }
 
     #[tokio::test]
@@ -889,7 +1020,7 @@ mod tests {
         // Through `status`, from the posts file beside the key.
         let dir = tempfile::tempdir().unwrap();
         let key = dir.path().join("falcon.key");
-        keygen(&key).unwrap();
+        keygen(Some(&key)).unwrap();
         let pk = FalconKeypair::load(&key).unwrap().public;
         let vote = Pubkey::new_unique();
         std::fs::write(
@@ -939,7 +1070,7 @@ mod tests {
     async fn register_needs_coordinator_or_out() {
         let dir = tempfile::tempdir().unwrap();
         let falcon = dir.path().join("falcon.key");
-        keygen(&falcon).unwrap();
+        keygen(Some(&falcon)).unwrap();
         let e = register(&RegisterArgs {
             voter: write_keypair(dir.path(), &Keypair::new()),
             vote: Pubkey::new_unique(),
@@ -956,7 +1087,7 @@ mod tests {
     async fn missing_falcon_key_account_is_a_clear_error() {
         let dir = tempfile::tempdir().unwrap();
         let k = dir.path().join("k");
-        keygen(&k).unwrap();
+        keygen(Some(&k)).unwrap();
         let pk = FalconKeypair::load(&k).unwrap().public;
         let (rpc, coordinator, _) = fake_cluster(Pubkey::new_unique(), &pk, 0, None).await;
         let args = KeyArgs {
