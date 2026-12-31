@@ -12,6 +12,8 @@ secrets and resource cap. Deploying one never restarts or changes another.
 | Its secrets | `DEPLOY_KUBECONFIG`, `RPC_URL`, `PAYER_KEYPAIR` | `DEPLOY_KUBECONFIG`, `RPC_URL`, `DATABASE_URL`, optional `WS_URL` |
 | Devnet | `https://devnet.afterglow.blueshift.gg` | `https://devnet.afterglow.blueshift.gg/api` |
 | Edgenet | `https://edgenet.afterglow.blueshift.gg` | `https://edgenet.afterglow.blueshift.gg/api` |
+| Testnet | `https://testnet.afterglow.blueshift.gg` | `https://testnet.afterglow.blueshift.gg/api` |
+| Mainnet | `https://mainnet.afterglow.blueshift.gg` | `https://mainnet.afterglow.blueshift.gg/api` |
 
 Merging to `master` deploys nothing. A deploy uses master's manifests and
 public settings (`k8s/networks/<network>.env`); the version picks only the
