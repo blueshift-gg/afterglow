@@ -263,12 +263,24 @@ pub async fn rotate(a: &KeyArgs, new_falcon: &Path) -> Result<()> {
         signature: hex::encode(sig),
     };
     if submit_key_action(&a.coordinator, &a.vote, action).await? {
-        println!(
-            "point the sidecar's falcon_key at {} and restart it",
-            new_falcon.display()
-        );
+        println!("{}", switch_hint(new_falcon, &new));
     }
     Ok(())
+}
+
+/// What to tell the operator to do once the new key is registered. A public
+/// key export cannot be the sidecar's `falcon_key`, so it is not named as one.
+fn switch_hint(new_falcon: &Path, new_public: &[u8]) -> String {
+    let name = key_name(new_public);
+    match crate::keyfile::read(new_falcon) {
+        Ok(crate::keyfile::KeyFile::Secret { .. }) => format!(
+            "point the sidecar's falcon_key at {} (key {name}) and restart it",
+            new_falcon.display()
+        ),
+        _ => format!(
+            "point the sidecar's falcon_key at the secret key file for {name} and restart it"
+        ),
+    }
 }
 
 /// `enable-bls-recovery` / `disable-bls-recovery`.
@@ -366,14 +378,12 @@ pub async fn request_reregister(a: &ReregisterArgs) -> Result<()> {
 
 /// `finish-reregister`: install the requested key once its delay has passed.
 pub async fn finish_reregister(vote: &Pubkey, new_falcon: &Path, coordinator: &str) -> Result<()> {
+    let new = read_public(new_falcon)?;
     let action = KeyAction::FinishReregister {
-        new_falcon_pubkey: hex::encode(read_public(new_falcon)?),
+        new_falcon_pubkey: hex::encode(&new),
     };
     if submit_key_action(coordinator, vote, action).await? {
-        println!(
-            "point the sidecar's falcon_key at {} and restart it",
-            new_falcon.display()
-        );
+        println!("{}", switch_hint(new_falcon, &new));
     }
     Ok(())
 }
@@ -898,6 +908,26 @@ mod tests {
         assert_eq!(pubkey(&raw, None).unwrap(), name(&kp.public));
         std::fs::remove_file(crate::signer::public_path(&raw)).unwrap();
         assert_eq!(pubkey(&raw, None).unwrap(), name(&kp.public));
+    }
+
+    #[test]
+    fn switch_hint_names_the_key_and_never_an_export_as_falcon_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let new = keygen(Some(&dir.path().join("new.json"))).unwrap();
+        let pk = FalconKeypair::load(&new).unwrap().public;
+        let name = key_name(&pk);
+        let export = dir.path().join("new.pub.json");
+        pubkey(&new, Some(&export)).unwrap();
+
+        let h = switch_hint(&new, &pk);
+        assert!(
+            h.contains(&new.display().to_string()) && h.contains(&name),
+            "{h}"
+        );
+        let h = switch_hint(&export, &pk);
+        assert!(h.contains(&name), "{h}");
+        assert!(!h.contains(&export.display().to_string()), "{h}");
+        assert!(h.contains("secret key file"), "{h}");
     }
 
     #[tokio::test]

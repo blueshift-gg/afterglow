@@ -70,7 +70,7 @@ pub fn public_from_secret(sk: &[u8]) -> Result<[u8; PUBLIC_LEN], InvalidSecretKe
     // Whether the key is valid is the one secret-derived bit this function
     // reveals; tell Valgrind so (tests/ct_valgrind.rs).
     #[cfg(feature = "ctgrind")]
-    ctgrind::make_mem_defined(&bad);
+    ctgrind::make_mem_defined(&mut bad);
     if core::hint::black_box(bad) != 0 {
         return Err(InvalidSecretKey);
     }
@@ -87,59 +87,74 @@ pub mod ctgrind {
     // VG_USERREQ_TOOL_BASE('M', 'C') + 1 and + 2.
     const MAKE_MEM_UNDEFINED: u64 = 0x4d43_0001;
     const MAKE_MEM_DEFINED: u64 = 0x4d43_0002;
+    // VG_USERREQ__RUNNING_ON_VALGRIND.
+    const RUNNING_ON_VALGRIND: u64 = 0x1001;
 
     /// Marks `v`'s bytes undefined (secret).
-    pub fn make_mem_undefined<T: ?Sized>(v: &T) {
-        request(MAKE_MEM_UNDEFINED, v);
+    pub fn make_mem_undefined<T: ?Sized>(v: &mut T) {
+        request(MAKE_MEM_UNDEFINED, v, 0);
     }
 
-    /// Marks `v`'s bytes defined (public).
-    pub fn make_mem_defined<T: ?Sized>(v: &T) {
-        request(MAKE_MEM_DEFINED, v);
+    /// Marks `v`'s bytes defined (public). Takes `&mut` so the compiler
+    /// cannot assume `v` is unchanged across the request.
+    pub fn make_mem_defined<T: ?Sized>(v: &mut T) {
+        request(MAKE_MEM_DEFINED, v, 0);
     }
 
-    fn request<T: ?Sized>(code: u64, v: &T) {
-        let args: [u64; 6] = [
-            code,
-            (v as *const T).cast::<u8>() as u64,
-            core::mem::size_of_val(v) as u64,
-            0,
-            0,
-            0,
-        ];
+    /// `RUNNING_ON_VALGRIND`: nonzero under Valgrind, 0 natively.
+    pub fn running_on_valgrind() -> u64 {
+        request::<u8>(RUNNING_ON_VALGRIND, core::ptr::null_mut(), 0)
+    }
+
+    fn request<T: ?Sized>(code: u64, v: *mut T, default: u64) -> u64 {
+        let (addr, len) = if v.is_null() {
+            (0, 0)
+        } else {
+            // SAFETY: callers pass a live `&mut` or null.
+            (
+                v.cast::<u8>() as u64,
+                core::mem::size_of_val(unsafe { &*v }) as u64,
+            )
+        };
+        let args: [u64; 6] = [code, addr, len, 0, 0, 0];
         // SAFETY: the magic sequence from valgrind.h. The rotations total 128
         // bits, so they leave the register as it was; natively the sequence
-        // does nothing and the result register keeps its default. Under
-        // Valgrind it reads `args` and changes only memcheck's shadow state.
-        unsafe { client_request(&args) };
+        // does nothing and the result register keeps `default`. Under
+        // Valgrind it reads `args` and changes only memcheck's shadow state
+        // (and returns the request's result).
+        unsafe { client_request(&args, default) }
     }
 
     #[cfg(target_arch = "x86_64")]
-    unsafe fn client_request(args: &[u64; 6]) {
+    unsafe fn client_request(args: &[u64; 6], default: u64) -> u64 {
         // SAFETY: see `request`.
         unsafe {
+            let mut res = default;
             core::arch::asm!(
                 "rol rdi, 3", "rol rdi, 13", "rol rdi, 61", "rol rdi, 51",
                 "xchg rbx, rbx",
                 in("rax") args.as_ptr(),
-                inout("rdx") 0u64 => _,
+                inout("rdx") res,
                 options(nostack),
             );
+            res
         }
     }
 
     #[cfg(target_arch = "aarch64")]
-    unsafe fn client_request(args: &[u64; 6]) {
+    unsafe fn client_request(args: &[u64; 6], default: u64) -> u64 {
         // SAFETY: see `request`.
         unsafe {
+            let mut res = default;
             core::arch::asm!(
                 "ror x12, x12, #3", "ror x12, x12, #13",
                 "ror x12, x12, #51", "ror x12, x12, #61",
                 "orr x10, x10, x10",
                 in("x4") args.as_ptr(),
-                inout("x3") 0u64 => _,
+                inout("x3") res,
                 options(nostack),
             );
+            res
         }
     }
 
@@ -529,6 +544,11 @@ mod tests {
         }
     }
 
+    /// Same for g (bytes 385..769), through a view that starts at byte 384.
+    fn set_g_coeff(sk: &mut [u8], idx: usize, v: u8) {
+        set_f_coeff(&mut sk[384..], idx, v);
+    }
+
     fn zero_f(sk: &mut [u8]) {
         sk[1..385].fill(0);
     }
@@ -565,6 +585,9 @@ mod tests {
         let mut m = sk.clone();
         set_f_coeff(&mut m, 0, 0b100000); // -32 in f[0]
         assert!(public_from_secret(&m).is_err());
+        let mut g = sk.clone();
+        set_g_coeff(&mut g, 0, 0b100000); // -32 in g[0]
+        assert!(public_from_secret(&g).is_err());
         let mut z = sk.clone();
         zero_f(&mut z); // f = 0: not invertible
         assert!(public_from_secret(&z).is_err());

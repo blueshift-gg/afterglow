@@ -51,6 +51,10 @@ pub fn read(path: &Path) -> Result<KeyFile> {
     if is_json {
         return parse_json(&bytes).with_context(|| format!("{}", path.display()));
     }
+    // A raw `<file>.pub`, given on its own, is a public key.
+    if bytes.len() == PUBLIC_LEN && bytes[0] == PUBLIC_HEADER {
+        return Ok(KeyFile::Public(bytes.to_vec()));
+    }
     let public = derive(&bytes).with_context(|| format!("{}", path.display()))?;
     let pp = public_path(path);
     match std::fs::read(&pp) {
@@ -244,6 +248,18 @@ mod tests {
         std::fs::write(&path, text).unwrap();
         let back = FalconKeypair::load(&path).unwrap();
         assert_eq!(back.public, kp.public);
+    }
+
+    #[test]
+    fn raw_public_key_file_is_a_public_key_not_a_secret() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("falcon.key");
+        let kp = FalconKeypair::generate();
+        kp.save(&path).unwrap();
+        let pub_path = public_path(&path);
+        assert_eq!(read_public(&pub_path).unwrap(), kp.public);
+        assert!(matches!(read(&pub_path).unwrap(), KeyFile::Public(p) if p == kp.public));
+        assert!(FalconKeypair::load(&pub_path).is_err());
     }
 
     #[test]

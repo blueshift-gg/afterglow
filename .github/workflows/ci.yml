@@ -78,7 +78,7 @@ jobs:
       - name: Install Valgrind
         run: |
           sudo apt-get update
-          sudo apt-get install -y valgrind
+          sudo apt-get install -y valgrind jq
       # The test binary's path comes from cargo, not a glob, so a stale binary
       # from the cache can never be the one checked.
       - name: Constant-time under Valgrind
@@ -87,7 +87,7 @@ jobs:
             --no-run --locked --message-format=json \
             | jq -r 'select(.reason == "compiler-artifact" and .target.name == "ct_valgrind" and .profile.test) | .executable')
           test -x "$bin"
-          valgrind --error-exitcode=1 "$bin" --test-threads=1
+          AFTERGLOW_CTGRIND=1 valgrind --error-exitcode=1 "$bin" --test-threads=1
       - name: Falcon key 10k round trips (release)
         run: cargo test -p afterglow-client --release --locked falcon_key -- --ignored
 
@@ -109,6 +109,8 @@ jobs:
         run: cargo clippy -p afterglow-agave --all-targets --locked -- -D warnings
       - name: Clippy (afterglow-firedancer alone)
         run: cargo clippy -p afterglow-firedancer --all-targets --locked -- -D warnings
+      - name: Clippy (afterglow-client with ctgrind)
+        run: cargo clippy -p afterglow-client --features ctgrind --all-targets --locked -- -D warnings
       # program/ is not rustfmt-clean (by decision), so it is left out.
       - name: Rustfmt (every crate except program/)
         run: >

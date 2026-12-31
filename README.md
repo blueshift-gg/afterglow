@@ -438,8 +438,9 @@ export (a 897-byte array) that `--new-falcon` accepts in place of a key.
 The old PQClean pair (`falcon.key` and `falcon.key.pub`, raw bytes) still
 works everywhere; a `.pub` beside it must match, and a missing one is derived.
 
-**Run `run`, `check`, `status` and `pubkey` as the service user** (`sudo -u
-afterglow ...`). A JSON key holds its public key inside the secret file, so
+**Run `run`, `check`, `status` and `pubkey` as the sidecar's service user**
+(`afterglow` by default; for a Firedancer install, the `User=` of its systemd
+unit), e.g. `sudo -u afterglow ...`. A JSON key holds its public key inside the secret file, so
 these commands read the secret file; there is no separate public file to read
 as another user. A raw key with its `.pub` behaves as before.
 

@@ -3,7 +3,7 @@
 //! ```toml
 //! coordinator = "https://afterglow.example.com"
 //! vote = "Vote111111111111111111111111111111111111111"
-//! falcon_key = "/var/lib/afterglow/falcon.key"  # public key at falcon.key.pub
+//! falcon_key = "/var/lib/afterglow/<name>.json"  # `keygen` prints the path
 //! genesis_hash = "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d"  # `rpc` must agree
 //! rpc = "http://127.0.0.1:8899"                 # your own node
 //! metrics_bind = "127.0.0.1:9464"               # optional, this default

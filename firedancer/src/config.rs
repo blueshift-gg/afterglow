@@ -3,7 +3,7 @@
 //! ```toml
 //! coordinator = "https://afterglow.example.com"
 //! vote = "Vote111111111111111111111111111111111111111"
-//! falcon_key = "/var/lib/afterglow/falcon.key"  # public key at falcon.key.pub
+//! falcon_key = "/var/lib/afterglow/<name>.json"  # `keygen` prints the path
 //! genesis_hash = "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d"  # the tap must agree
 //! fd_config_path = "/etc/firedancer/config.toml"  # the validator's own config
 //! # rpc = "https://api.mainnet-beta.solana.com"  # optional: only the FalconKey alarm reads it
