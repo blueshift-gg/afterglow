@@ -21,7 +21,7 @@ name for the local and the onchain key.
 Goals:
 
 - New key file form: a JSON array of the 1281 secret-key bytes, named
-  `<base58(sha256(public key))>.json`. `keygen` writes this form.
+  `<base58(sha256(public key))>.json`. `keygen` writes only this form.
 - The old form (`<file>` raw secret key plus `<file>.pub`) keeps working
   everywhere a key file is accepted, with no conversion step.
 - For a JSON key, the public key is computed from the secret key.
@@ -160,8 +160,9 @@ The F part of the secret key is not read (not needed for h).
 ### 5.4 CLI (both binaries, shared `sidecar` crate)
 
 - `keygen --dir <dir>`: writes `<dir>/<name>.json` and prints its full
-  path on stdout (one line, so scripts can capture it). `keygen --out
-  <file>` keeps writing the raw form, for scripts that already use it.
+  path on stdout (one line, so scripts can capture it). `--out` is
+  removed: new keys are always JSON (Dean: no other users yet, breaking
+  existing scripts does not matter).
 - `pubkey <file>`: prints the key's name (base58 of the sha256 of the
   public key). Accepts a JSON key, a JSON export, or a raw key (reads
   `<file>.pub` if present, else derives). `pubkey <file> --out <path>`
@@ -200,9 +201,10 @@ documented requirement, rather than adding a public-key config field
 `README.md` (operator guide, key commands, BLS recovery, `status`),
 `packaging/config/*.toml.example`, `scripts/install.sh` next steps
 (`keygen --dir`, then put the printed path in `falcon_key`),
-`docs/ops/runbooks.md`, the `agave` and `firedancer` config docs. The
-test scripts (`scripts/e2e-local.sh`, `scripts/cluster/run.py`,
-`scripts/fd/cluster.sh`) may keep `keygen --out` (raw form).
+`docs/ops/runbooks.md`, the `agave` and `firedancer` config docs, and
+the test scripts (`scripts/e2e-local.sh`, `scripts/cluster/run.py`,
+`scripts/fd/cluster.sh`), which move to `keygen --dir` and take the key
+path from its output.
 
 ## 6. Security notes
 
@@ -266,7 +268,6 @@ memory access that depends on undefined data. Runs in CI on Linux
 
 - Raw keys without `.pub` load by deriving; raw pairs are cross-checked
   against the derivation.
-- `keygen --out` stays (raw form); `--dir` is the new JSON default.
 - No `convert-key` command.
 - Commands on a JSON key read the secret file and must run as the
   service user (5.5); no separate public-key config field.
