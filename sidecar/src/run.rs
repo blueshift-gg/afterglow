@@ -247,24 +247,31 @@ struct Session {
 /// Windows are those of the coordinator's `cadence`, read at every poll and
 /// fetched again at the start of each session. Until one is known nothing
 /// is read or signed.
+///
+/// When `poster` is `None` (`--dry-run`), no requests are sent to the
+/// coordinator and `mark` is an in-memory guard: each poll logs the tip read
+/// and each checkpoint that would be signed and posted.
 pub async fn run_loop<S: CheckpointSource>(
     source: &mut S,
     signer: &Signer,
     mark: &mut HighWater,
-    poster: &mut Poster,
+    mut poster: Option<&mut Poster>,
     tip: &watch::Sender<u64>,
     metrics: &Metrics,
     cadence: &mut CadenceHandle,
 ) -> Result<()> {
+    let dry_run = poster.is_none();
     let mut poll = tokio::time::interval(POLL_EVERY);
     poll.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut session: Option<Session> = None;
     let mut waiting_logged = false;
-    tracing::info!(mark = ?mark.slot(), "newest slot signed before");
+    tracing::info!(mark = ?mark.slot(), dry_run, "newest slot signed before");
     loop {
         poll.tick().await;
         // In the background: a coordinator restart is noticed within a poll.
-        poster.probe_boot_id();
+        if let Some(p) = poster.as_deref() {
+            p.probe_boot_id();
+        }
         let Some(cad) = *cadence.rx.borrow_and_update() else {
             if !std::mem::replace(&mut waiting_logged, true) {
                 tracing::info!("waiting for the coordinator's cadence (GET /v1/cadence)");
@@ -295,6 +302,13 @@ pub async fn run_loop<S: CheckpointSource>(
         };
         if cursor.is_some_and(|c| newest <= c) {
             continue;
+        }
+        if dry_run {
+            tracing::info!(
+                newest_root = newest,
+                candidates = checkpoints.len(),
+                "dry-run: finalized tip advanced"
+            );
         }
         let checkpoints: Vec<_> = checkpoints
             .into_iter()
@@ -370,8 +384,19 @@ pub async fn run_loop<S: CheckpointSource>(
             let post = signer.sign(&a);
             metrics.windows_signed.fetch_add(1, Relaxed);
             metrics.signed_at_slot.store(newest, Relaxed);
-            tracing::info!(slot = a.slot, "signed checkpoint");
-            poster.post(post);
+            if let Some(p) = poster.as_deref_mut() {
+                tracing::info!(slot = a.slot, "signed checkpoint");
+                p.post(post);
+            } else {
+                tracing::info!(
+                    slot = a.slot,
+                    closing_child = c.child,
+                    bank_hash = %bs58::encode(a.bank_hash).into_string(),
+                    vote = %post.vote,
+                    message = %post.message,
+                    "dry-run: would sign and post checkpoint attestation"
+                );
+            }
         }
     }
 }
@@ -381,7 +406,11 @@ const KEY_CHECK_EVERY: Duration = Duration::from_secs(60);
 
 /// `run`: sign and post checkpoints from the source `source` builds, until
 /// SIGTERM or Ctrl-C. `client` names the binary in logs and hints.
-pub async fn run<S, F>(cfg: Config, client: Client, source: F) -> Result<()>
+///
+/// With `dry_run`: takes no file locks, never writes `<vote>.slot` or
+/// `<vote>.posts.json`, binds no metrics port, and sends no attestations to
+/// the coordinator—only logs events and the checkpoints it would sign.
+pub async fn run<S, F>(cfg: Config, client: Client, dry_run: bool, source: F) -> Result<()>
 where
     S: CheckpointSource,
     F: FnOnce(Arc<Metrics>) -> Result<S>,
@@ -406,7 +435,11 @@ where
         }
     }
     let registered = falcon.prepared()?;
-    let mut mark = HighWater::load(&cfg.falcon_key, &vote)?;
+    let mut mark = if dry_run {
+        HighWater::dry_run(&cfg.falcon_key, &vote)?
+    } else {
+        HighWater::load(&cfg.falcon_key, &vote)?
+    };
     let signer = Signer {
         falcon_sk: falcon.secret,
         vote,
@@ -414,7 +447,9 @@ where
     };
     let metrics = Arc::new(Metrics::default());
     let mut source = source(metrics.clone())?;
-    serve_http(cfg.metrics_bind, metrics.clone()).await?;
+    if !dry_run {
+        serve_http(cfg.metrics_bind, metrics.clone()).await?;
+    }
     if let Some(rpc) = cfg.rpc.clone() {
         let metrics = metrics.clone();
         tokio::spawn(async move {
@@ -452,29 +487,60 @@ where
         );
     }
     let (tip_tx, tip_rx) = watch::channel(0u64);
-    let lock_command = format!(
-        "{} disable-bls-recovery --key {} --vote {vote} --coordinator {} --rpc <RPC URL>",
-        client.binary(),
-        cfg.falcon_key.display(),
-        cfg.coordinator
-    );
-    // Beside the slot record (`<vote>.slot`), so a restart can still re-post
-    // what it signed before.
-    let store = cfg.falcon_key.with_file_name(format!("{vote}.posts.json"));
-    let mut cadence = CadenceHandle::spawn(reqwest::Client::new(), cfg.coordinator.clone());
-    let mut poster = Poster::new(&cfg.coordinator, tip_rx, metrics.clone())
-        .with_lock_command(lock_command)
-        .with_restart_notify(cadence.refresh.clone())
-        .with_store(store);
-    // What was still retrying when the last run ended goes out again now,
-    // whether or not the coordinator restarted.
-    poster.redeliver_kept();
-    tracing::info!(%vote, coordinator = %cfg.coordinator, "{} running", client.binary());
+    let mut cadence = if dry_run {
+        // Use the coordinator's cadence if reachable; fall back to default 64
+        // so dry-run still works offline without a reachable coordinator.
+        let client_http = reqwest::Client::new();
+        let initial = match crate::cadence::fetch(&client_http, &cfg.coordinator).await {
+            Ok(c) => {
+                tracing::info!(modulo = c.modulo, "dry-run: fetched checkpoint cadence");
+                c
+            }
+            Err(e) => {
+                let c = afterglow_core::Cadence::DEFAULT;
+                tracing::warn!(
+                    modulo = c.modulo,
+                    "dry-run: fetching cadence failed ({e:#}); using default"
+                );
+                c
+            }
+        };
+        CadenceHandle::fixed(initial)
+    } else {
+        CadenceHandle::spawn(reqwest::Client::new(), cfg.coordinator.clone())
+    };
+    let mut poster = if dry_run {
+        tracing::info!(
+            %vote,
+            "{} running in --dry-run mode (no locks, disk writes, or attestation posts)",
+            client.binary()
+        );
+        None
+    } else {
+        let lock_command = format!(
+            "{} disable-bls-recovery --key {} --vote {vote} --coordinator {} --rpc <RPC URL>",
+            client.binary(),
+            cfg.falcon_key.display(),
+            cfg.coordinator
+        );
+        // Beside the slot record (`<vote>.slot`), so a restart can still re-post
+        // what it signed before.
+        let store = cfg.falcon_key.with_file_name(format!("{vote}.posts.json"));
+        let mut p = Poster::new(&cfg.coordinator, tip_rx, metrics.clone())
+            .with_lock_command(lock_command)
+            .with_restart_notify(cadence.refresh.clone())
+            .with_store(store);
+        // What was still retrying when the last run ended goes out again now,
+        // whether or not the coordinator restarted.
+        p.redeliver_kept();
+        tracing::info!(%vote, coordinator = %cfg.coordinator, "{} running", client.binary());
+        Some(p)
+    };
 
     // SIGTERM is what `systemctl stop` sends.
     let mut term = signal(SignalKind::terminate()).context("SIGTERM handler")?;
     let result = tokio::select! {
-        r = run_loop(&mut source, &signer, &mut mark, &mut poster, &tip_tx, &metrics, &mut cadence) => r,
+        r = run_loop(&mut source, &signer, &mut mark, poster.as_mut(), &tip_tx, &metrics, &mut cadence) => r,
         _ = tokio::signal::ctrl_c() => Ok(()),
         _ = term.recv() => Ok(()),
     };
@@ -686,7 +752,7 @@ mod tests {
                 ..
             } = self;
             tokio::select! {
-                r = run_loop(source, signer, mark, poster, tip, metrics, cadence) => panic!("{r:?}"),
+                r = run_loop(source, signer, mark, Some(poster), tip, metrics, cadence) => panic!("{r:?}"),
                 _ = script => {}
             }
         }
@@ -793,7 +859,7 @@ mod tests {
                 &mut crate::source::agave::Agave { rpc: wrong },
                 &r.signer,
                 &mut r.mark,
-                &mut r.poster,
+                Some(&mut r.poster),
                 &r.tip,
                 &r.metrics,
                 &mut r.cadence,
@@ -1412,7 +1478,7 @@ mod tests {
             };
             let ended = tokio::time::timeout(Duration::from_secs(10), async {
                 tokio::select! {
-                    r = run_loop(&mut fd, &r.signer, &mut r.mark, &mut r.poster, &r.tip, &r.metrics, &mut r.cadence) => r,
+                    r = run_loop(&mut fd, &r.signer, &mut r.mark, Some(&mut r.poster), &r.tip, &r.metrics, &mut r.cadence) => r,
                     _ = feed => unreachable!(),
                 }
             })
@@ -1420,6 +1486,59 @@ mod tests {
             .expect("the loop ends");
             assert!(format!("{:#}", ended.unwrap_err()).contains("another cluster"));
             assert_eq!(m.last_root_slot.load(Relaxed), 0, "no root taken");
+        }
+
+        #[tokio::test]
+        async fn fd_dry_run_logs_events_and_checkpoints_without_posting_or_writing() {
+            let logs = capture();
+            let mut r = rig().await;
+            let key = r.dir.path().join("falcon.key");
+            // Dry-run does not take locks (can run even while a real sidecar holds the lock)
+            // and never creates or updates `<vote>.slot` on disk.
+            let mut dry_mark = HighWater::dry_run(&key, &r.signer.vote).unwrap();
+            let m = r.metrics.clone();
+            let taps = Taps::default();
+            let mut fd = taps.source(m.clone()).with_verbose(true);
+            tokio::select! {
+                res = run_loop(
+                    &mut fd,
+                    &r.signer,
+                    &mut dry_mark,
+                    None,
+                    &r.tip,
+                    &r.metrics,
+                    &mut r.cadence,
+                ) => panic!("{res:?}"),
+                _ = async {
+                    wait_until("tap", || async { taps.count() == 1 }).await;
+                    taps.send([Record::Hello {
+                        format_version: 1,
+                        genesis_hash: Some(GENESIS),
+                        fd_version: "test".into(),
+                    }]);
+                    taps.send([completed(60, 59), root(60)]);
+                    wait_until("baseline", || async { m.last_root_slot.load(Relaxed) == 60 }).await;
+                    taps.send(run_of(61, 130));
+                    taps.send([root(130)]);
+                    reaches(&m, 2).await;
+                } => {}
+            }
+            // Zero HTTP posts sent to the coordinator.
+            assert!(r.posts.lock().unwrap().is_empty());
+            // `<vote>.slot` was never written to disk by dry_mark.
+            let slot_file = key.with_file_name(format!("{}.slot", r.signer.vote));
+            assert!(!slot_file.exists());
+            assert_eq!(dry_mark.slot(), Some(128));
+
+            let text = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+            assert!(text.contains("tap event: slot_completed"), "{text}");
+            assert!(text.contains("tap event: root_advanced"), "{text}");
+            assert!(
+                text.contains("dry-run: would sign and post checkpoint attestation"),
+                "{text}"
+            );
+            assert!(text.contains("slot=64"), "{text}");
+            assert!(text.contains("slot=128"), "{text}");
         }
     }
 }

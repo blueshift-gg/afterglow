@@ -19,6 +19,10 @@ const DEFAULT_CONFIG: &str = "/etc/afterglow/agave.toml";
 #[derive(Parser)]
 #[command(name = "afterglow-agave", version, about)]
 struct Cli {
+    /// Read events and log the checkpoints that would be signed, without
+    /// locking files, writing slot records, or posting to the coordinator.
+    #[arg(long, global = true)]
+    dry_run: bool,
     #[command(subcommand)]
     cmd: Option<Cmd>,
 }
@@ -53,14 +57,16 @@ async fn main() -> Result<()> {
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
         )
         .init();
-    let cmd = Cli::parse().cmd.unwrap_or(Cmd::Run {
+    let cli = Cli::parse();
+    let dry_run = cli.dry_run;
+    let cmd = cli.cmd.unwrap_or(Cmd::Run {
         config: DEFAULT_CONFIG.into(),
     });
     match cmd {
         Cmd::Run { config } => {
             let cfg = config::load(&config)?;
             let rpc = cfg.rpc.clone().context("`rpc` is required")?;
-            afterglow_sidecar::run::run(cfg, Client::Agave, |_| Ok(Agave { rpc })).await
+            afterglow_sidecar::run::run(cfg, Client::Agave, dry_run, |_| Ok(Agave { rpc })).await
         }
         Cmd::Check { config } => {
             let cfg = config::load(&config)?;
@@ -145,5 +151,13 @@ mod tests {
             }
             _ => panic!("parsed another command"),
         }
+    }
+
+    #[test]
+    fn dry_run_flag_parses_globally_and_under_run() {
+        let c = Cli::try_parse_from(["afterglow-agave", "--dry-run"]).unwrap();
+        assert!(c.dry_run);
+        let c = Cli::try_parse_from(["afterglow-agave", "run", "--dry-run"]).unwrap();
+        assert!(c.dry_run);
     }
 }

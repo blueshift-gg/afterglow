@@ -98,6 +98,8 @@ struct Chain {
     links: VecDeque<Link>,
     /// The newest `slot_completed` slot.
     newest: u64,
+    /// Log each replayed and rooted event (`--dry-run`).
+    verbose: bool,
 }
 
 impl Chain {
@@ -141,6 +143,16 @@ impl Chain {
             } => {
                 if parent_slot >= slot {
                     return Err(bad(anyhow!("slot {slot} has parent slot {parent_slot}")));
+                }
+                if self.verbose {
+                    tracing::info!(
+                        slot,
+                        parent_slot,
+                        block_id = %bs58::encode(block_id).into_string(),
+                        parent_block_id = %bs58::encode(parent_block_id).into_string(),
+                        bank_hash = %bs58::encode(bank_hash).into_string(),
+                        "tap event: slot_completed"
+                    );
                 }
                 // A block id names one block; a second report of it must agree.
                 let b = Block {
@@ -265,6 +277,14 @@ impl Chain {
         }
         self.links.extend(new);
         self.root = Some((slot, block_id));
+        if self.verbose {
+            tracing::info!(
+                slot,
+                block_id = %bs58::encode(block_id).into_string(),
+                bank_hash = %bs58::encode(bank_hash).into_string(),
+                "tap event: root_advanced"
+            );
+        }
         let floor = slot.saturating_sub(KEEP_SLOTS);
         self.blocks.retain(|_, b| b.slot >= floor);
         while self.links.front().is_some_and(|l| l.child < floor) {
@@ -412,6 +432,7 @@ pub struct Firedancer {
     stream: Option<Stream>,
     child: Option<Child>,
     chain: Chain,
+    verbose: bool,
     metrics: Arc<Metrics>,
     /// Restart delays: (first, cap), the next one, and when the next tap
     /// may start.
@@ -428,11 +449,19 @@ impl Firedancer {
             stream: None,
             child: None,
             chain: Chain::default(),
+            verbose: false,
             metrics,
             backoff: (BACKOFF_MIN, BACKOFF_MAX),
             delay: BACKOFF_MIN,
             next_spawn: None,
         }
+    }
+
+    /// Log every `slot_completed` and `root_advanced` record (`--dry-run`).
+    pub fn with_verbose(mut self, verbose: bool) -> Self {
+        self.verbose = verbose;
+        self.chain.verbose = verbose;
+        self
     }
 
     /// Restart delays other than the default 3 s doubling to 60 s.
@@ -503,7 +532,10 @@ impl Firedancer {
                 }
             }
         }
-        self.chain = Chain::default();
+        self.chain = Chain {
+            verbose: self.verbose,
+            ..Chain::default()
+        };
         self.back_off();
         self.metrics.fd_session_resets.fetch_add(1, Relaxed);
         if f.0 == Reset::BankHashMismatch {
