@@ -1,15 +1,16 @@
 //! Falcon-512 key files and attestation signing.
 //!
-//! Key file format (same raw PQClean bytes as the client's e2e helpers): the
-//! secret key (1281 B) at `<path>` and the public key (897 B) at
-//! `<path>.pub`.
+//! Key files come in two forms, told apart by content (see [`crate::keyfile`]):
+//! a JSON array of the 1281 secret key bytes (any file name; the public key is
+//! derived), or the raw PQClean pair, the secret key (1281 B) at `<path>` and
+//! optionally the public key (897 B) at `<path>.pub`.
 
 use std::path::{Path, PathBuf};
 
 use afterglow_core::api::AttestationPost;
 use afterglow_core::{Attestation, WINDOW};
 use anyhow::{bail, Context, Result};
-use pqcrypto_falcon::falcon512::{self, PublicKey, SecretKey};
+use pqcrypto_falcon::falcon512::{self, SecretKey};
 use pqcrypto_traits::sign::{PublicKey as _, SecretKey as _};
 use solana_pubkey::Pubkey;
 
@@ -20,21 +21,7 @@ pub struct FalconKeypair {
     pub public: Vec<u8>,
 }
 
-/// The public key beside secret key file `path`, without reading the
-/// secret: all a command needs to name a new key.
-pub fn load_public(path: &Path) -> Result<Vec<u8>> {
-    let pp = public_path(path);
-    let public = std::fs::read(&pp).with_context(|| format!("reading {}", pp.display()))?;
-    prepared_key(&public).with_context(|| format!("{}", pp.display()))?;
-    Ok(public)
-}
-
-/// Path of the public key belonging to secret key file `path`.
-pub fn public_path(path: &Path) -> PathBuf {
-    let mut p = path.as_os_str().to_owned();
-    p.push(".pub");
-    PathBuf::from(p)
-}
+pub use crate::keyfile::public_path;
 
 /// The newest slot this vote account has signed, kept on disk at
 /// `<vote>.slot` beside the key file so a restart (or a validator that came
@@ -127,9 +114,9 @@ impl FalconKeypair {
         }
     }
 
-    /// Write `<path>` (secret, mode 0600) and `<path>.pub`. Refuses to
-    /// overwrite an existing secret key.
-    pub fn save(&self, path: &Path) -> Result<()> {
+    /// Write the raw PQClean pair: `<path>` (secret, mode 0600) and
+    /// `<path>.pub`. Refuses to overwrite an existing secret key.
+    pub(crate) fn save(&self, path: &Path) -> Result<()> {
         use std::io::Write;
         let mut opts = std::fs::OpenOptions::new();
         opts.write(true).create_new(true);
@@ -149,23 +136,22 @@ impl FalconKeypair {
     }
 
     pub fn load(path: &Path) -> Result<Self> {
-        let sk = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
-        let secret = SecretKey::from_bytes(&sk)
+        let (secret, public) = match crate::keyfile::read(path)? {
+            crate::keyfile::KeyFile::Secret { secret, public, .. } => (secret, public),
+            crate::keyfile::KeyFile::Public(_) => {
+                bail!(
+                    "{} is a public key export, not a secret key",
+                    path.display()
+                )
+            }
+        };
+        let secret = SecretKey::from_bytes(&secret)
             .map_err(|e| anyhow::anyhow!("{}: not a Falcon-512 secret key: {e}", path.display()))?;
-        let pp = public_path(path);
-        let public = std::fs::read(&pp).with_context(|| format!("reading {}", pp.display()))?;
-        if PublicKey::from_bytes(&public).is_err() {
-            bail!("{}: not a Falcon-512 public key", pp.display());
-        }
-        // Catch a mismatched pair before it signs anything.
+        // Catch a bad key before it signs anything.
         let probe = [0xA5u8; afterglow::MESSAGE_LEN];
         let sig = afterglow_client::registration::falcon_sign(&secret, &probe);
         if !afterglow_client::quorum::signature_valid(&prepared_key(&public)?, &probe, &sig) {
-            bail!(
-                "{} and {} are not a matching Falcon-512 keypair",
-                path.display(),
-                pp.display()
-            );
+            bail!("{} is not a valid Falcon-512 keypair", path.display());
         }
         Ok(FalconKeypair { secret, public })
     }

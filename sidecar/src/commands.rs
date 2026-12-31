@@ -13,7 +13,8 @@ use solana_keypair::Keypair;
 use solana_pubkey::Pubkey;
 
 use crate::config::parse_hash;
-use crate::signer::{load_public, FalconKeypair};
+use crate::keyfile::read_public;
+use crate::signer::FalconKeypair;
 
 /// `keygen --out <file>`: new Falcon-512 keypair at `<file>` and `<file>.pub`.
 pub fn keygen(out: &Path) -> Result<()> {
@@ -116,7 +117,7 @@ pub async fn fetch_falcon_key(rpc: &str, vote: &Pubkey) -> Result<FalconKeyState
 pub async fn status(cfg: &crate::config::Config) -> Result<String> {
     use sha2::{Digest, Sha256};
     let vote = cfg.vote_pubkey()?;
-    let loaded = crate::signer::prepared_key(&load_public(&cfg.falcon_key)?)?;
+    let loaded = crate::signer::prepared_key(&read_public(&cfg.falcon_key)?)?;
     let posts =
         crate::poster::load_posts(&cfg.falcon_key.with_file_name(format!("{vote}.posts.json")));
     let finalized = last_finalized_signed(&cfg.coordinator, posts).await;
@@ -232,7 +233,7 @@ pub struct KeyArgs {
 /// `rotate`: sign the switch to `new_falcon` with the current key.
 pub async fn rotate(a: &KeyArgs, new_falcon: &Path) -> Result<()> {
     let falcon = FalconKeypair::load(&a.falcon)?;
-    let new = load_public(new_falcon)?;
+    let new = read_public(new_falcon)?;
     if new == falcon.public {
         bail!("--new-falcon is the current key");
     }
@@ -304,7 +305,7 @@ pub struct ReregisterArgs {
 /// network, for a voter key kept offline.
 pub async fn request_reregister(a: &ReregisterArgs) -> Result<()> {
     let voter = read_keypair(&a.voter)?;
-    let new = load_public(&a.new_falcon)?;
+    let new = read_public(&a.new_falcon)?;
     let counter = match (a.counter, &a.rpc) {
         (Some(c), _) => c,
         (None, Some(rpc)) => {
@@ -347,7 +348,7 @@ pub async fn request_reregister(a: &ReregisterArgs) -> Result<()> {
 /// `finish-reregister`: install the requested key once its delay has passed.
 pub async fn finish_reregister(vote: &Pubkey, new_falcon: &Path, coordinator: &str) -> Result<()> {
     let action = KeyAction::FinishReregister {
-        new_falcon_pubkey: hex::encode(load_public(new_falcon)?),
+        new_falcon_pubkey: hex::encode(read_public(new_falcon)?),
     };
     if submit_key_action(coordinator, vote, action).await? {
         println!(

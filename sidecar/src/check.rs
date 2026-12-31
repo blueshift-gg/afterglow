@@ -483,9 +483,13 @@ mod tests {
         );
         assert!(r.to_string().contains("ok       registration: "), "\n{r}");
 
-        // Key files: the public half is missing.
+        // Key files: the public half belongs to another key.
         let w = world().await;
-        std::fs::remove_file(crate::signer::public_path(&w.cfg.falcon_key)).unwrap();
+        std::fs::write(
+            crate::signer::public_path(&w.cfg.falcon_key),
+            FalconKeypair::generate().public,
+        )
+        .unwrap();
         let r = agave(&w.cfg).await;
         assert!(
             matches!(r.outcome("key files"), Some(Outcome::Fail(m)) if m.contains(".pub")),

@@ -43,6 +43,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time",
 toml = "1"
 tracing = "0.1"
 wincode = { version = "0.6", optional = true }
+zeroize = "1.9"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }
