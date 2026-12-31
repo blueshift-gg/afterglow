@@ -34,14 +34,18 @@ jobs:
       VERSION: ${{ inputs.version }}
       IMAGE: ghcr.io/${{ github.repository_owner }}/afterglow-${{ inputs.service }}
     steps:
-      # The manifests of the release itself, so a rollback restores them too.
+      # Master's manifests and network values; the version picks only the image.
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: refs/tags/${{ inputs.service }}-v${{ inputs.version }}
           fetch-depth: 0
 
-      - name: Check the release is on master
-        run: git merge-base --is-ancestor HEAD origin/master
+      - name: Check the network and the release
+        run: |
+          case $NETWORK in *[!a-z0-9-]* | '') echo "bad network name: $NETWORK" >&2; exit 1 ;; esac
+          [ -f "k8s/networks/$NETWORK.env" ] || { echo "no k8s/networks/$NETWORK.env on master" >&2; exit 1; }
+          tag="refs/tags/$SERVICE-v$VERSION"
+          git rev-parse -q --verify "$tag" >/dev/null || { echo "no release $SERVICE-v$VERSION" >&2; exit 1; }
+          git merge-base --is-ancestor "$tag" HEAD || { echo "$SERVICE-v$VERSION is not on master" >&2; exit 1; }
 
       - uses: azure/setup-kubectl@bda439f5f36b99b262ebdcd3613869bddb064c8e # v5.2.0
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
@@ -69,8 +73,80 @@ jobs:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
           WS_URL: ${{ secrets.WS_URL }}
         run: |
-          if [ -z "$DEPLOY_KUBECONFIG" ]; then echo "DEPLOY_KUBECONFIG is not set in the environment $SERVICE-$NETWORK" >&2; exit 1; fi
+          set -euo pipefail
           umask 077
+          need() { for v in "$@"; do [ -n "${!v:-}" ] || { echo "$v is not set for $SERVICE on $NETWORK" >&2; exit 1; }; done; }
+          need DEPLOY_KUBECONFIG RPC_URL
           export KUBECONFIG="$RUNNER_TEMP/kubeconfig"
           printf '%s' "$DEPLOY_KUBECONFIG" >"$KUBECONFIG"
-          k8s/deploy.sh "$SERVICE" "$NETWORK" "$IMAGE_REF"
+          namespace="afterglow-$SERVICE-$NETWORK" app="afterglow-$SERVICE"
+          k() { kubectl -n "$namespace" "$@"; }
+
+          # Files, not arguments: secrets stay out of the process list.
+          s="$RUNNER_TEMP/secret"
+          mkdir "$s"
+          printf '%s' "$RPC_URL" >"$s/rpc-url"
+          case $SERVICE in
+            coordinator)
+              need PAYER_KEYPAIR
+              printf '%s' "$PAYER_KEYPAIR" >"$s/payer.json"
+              ;;
+            api)
+              need DATABASE_URL
+              # An index in memory is for development: never here.
+              [ "$DATABASE_URL" != memory ] || { echo "DATABASE_URL=memory" >&2; exit 1; }
+              printf '%s' "$DATABASE_URL" >"$s/database-url"
+              printf '%s' "${WS_URL:-}" >"$s/ws-url"
+              ;;
+          esac
+          k create secret generic "$app" --from-file="$s" --dry-run=client -o yaml >"$RUNNER_TEMP/secret.yaml"
+          rm -rf "$s"
+          # Restarts the pod when only a secret changed.
+          SECRETS_SHA=$(openssl dgst -sha256 -r "$RUNNER_TEMP/secret.yaml" | cut -c1-16)
+
+          set -a
+          # shellcheck disable=SC1090
+          . "k8s/networks/$NETWORK.env"
+          set +a
+          export IMAGE="$IMAGE_REF" SECRETS_SHA NETWORK
+          # Exactly the manifest's own ${VARS}, each required: anything else
+          # that looks like $X stays as written.
+          manifest="k8s/base/$SERVICE.yaml"
+          # shellcheck disable=SC2016  # literal ${VARS}, not expansions
+          vars=$(grep -o '\${[A-Z_]*}' "$manifest" | sort -u | tr -d '${}')
+          # shellcheck disable=SC2086  # one word per variable
+          need $vars
+          # shellcheck disable=SC2016,SC2086
+          envsubst "$(printf '${%s} ' $vars)" <"$manifest" >"$RUNNER_TEMP/manifest.yaml"
+
+          k apply -f "$RUNNER_TEMP/secret.yaml"
+          k apply -f "$RUNNER_TEMP/manifest.yaml"
+          if ! k rollout status "deployment/$app" --timeout=6m; then
+            k get pods >&2 || true
+            k logs "deployment/$app" --tail=50 >&2 || true
+            exit 1
+          fi
+
+          # A running pod is not a working service: wait for the pod's own
+          # /health. kubectl picks a free port, so this can never read
+          # another service's /health.
+          pf='' port='' code='' body=''
+          trap '[ -z "$pf" ] || kill "$pf" 2>/dev/null || true' EXIT
+          for _ in $(seq 60); do
+            if [ -z "$pf" ] || ! kill -0 "$pf" 2>/dev/null; then
+              : >"$RUNNER_TEMP/pf.log"
+              kubectl -n "$namespace" port-forward "deployment/$app" :8080 >"$RUNNER_TEMP/pf.log" 2>&1 &
+              pf=$!
+              sleep 3
+              port=$(sed -n 's/^Forwarding from 127\.0\.0\.1:\([0-9]*\) .*/\1/p' "$RUNNER_TEMP/pf.log")
+            fi
+            if [ -z "$port" ]; then kill "$pf" 2>/dev/null || true; pf=''; sleep 2; continue; fi
+            code=$(curl -s -m 10 -o "$RUNNER_TEMP/health" -w '%{http_code}' "http://127.0.0.1:$port/health" || true)
+            body=$(cat "$RUNNER_TEMP/health" 2>/dev/null || true)
+            if [ "$code" = 200 ]; then echo "$app on $NETWORK is healthy: $body"; exit 0; fi
+            sleep 5
+          done
+          echo "$app on $NETWORK runs, but /health is not green after 5 minutes: $code $body" >&2
+          cat "$RUNNER_TEMP/pf.log" >&2
+          k logs "deployment/$app" --tail=50 >&2 || true
+          exit 1

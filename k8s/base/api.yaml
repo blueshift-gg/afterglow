@@ -1,5 +1,5 @@
-# afterglow-api on one network, in its own namespace. Rendered and applied by
-# k8s/deploy.sh.
+# afterglow-api on one network, in its own namespace. Rendered with
+# k8s/networks/<network>.env and applied by .github/workflows/service-deploy.yml.
 # Exactly one replica, replaced rather than rolled: it is the only writer of
 # its index. It resumes from the cursor in Postgres.
 apiVersion: apps/v1
@@ -46,7 +46,7 @@ spec:
             - name: PORT
               value: "8080"
             - name: COORDINATOR_URL
-              value: "${COORDINATOR_URL}"
+              value: "http://afterglow-coordinator.afterglow-coordinator-${NETWORK}.svc.cluster.local"
             - name: BASE_PATH
               value: "/api"
             - name: INDEX_FROM_SLOT

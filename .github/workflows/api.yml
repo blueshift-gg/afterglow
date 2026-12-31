@@ -2,7 +2,9 @@
 # never deploys.
 #   1. Push a tag api-vX.Y.Z on master: tests, builds and pushes that image.
 #   2. Run this workflow by hand with a version and a network: deploys that
-#      image to that one network. An older version is a rollback.
+#      image to that one network, with master's manifests and k8s/networks values.
+#      A new network needs no release. An older version is a rollback (back to
+#      0.1.1, the first that takes its settings from the environment).
 # Secrets: the GitHub environment api-<network> (k8s/README.md).
 name: API
 
@@ -12,10 +14,9 @@ on:
   workflow_dispatch:
     inputs:
       network:
-        description: Network to deploy to
+        description: "Network to deploy to (a file in k8s/networks: devnet, edgenet, ...)"
         required: true
-        type: choice
-        options: [devnet]
+        type: string
       version:
         description: Released version, e.g. 0.1.0
         required: true

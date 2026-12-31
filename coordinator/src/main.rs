@@ -4,11 +4,11 @@
 //! configured, finalizes them onchain, closes superseded quorums and submits
 //! registrations and key actions for validators. In-memory and best effort.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use clap::Parser;
 use tokio::signal::unix::{signal, SignalKind};
 
@@ -33,8 +33,23 @@ const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 #[derive(Parser)]
 #[command(name = "afterglow-coordinator", version, about)]
 struct Cli {
-    #[arg(long, default_value = DEFAULT_CONFIG)]
-    config: PathBuf,
+    /// coordinator.toml. Default: /etc/afterglow/coordinator.toml, if it
+    /// exists. RPC_URL, GENESIS_HASH, PAYER, PRIORITY_FEE and
+    /// LOW_BALANCE_LAMPORTS override it; RPC_URL alone is enough.
+    #[arg(long)]
+    config: Option<PathBuf>,
+}
+
+/// A `--config` given must exist; the default is read only if it does.
+fn load_config(given: Option<&Path>) -> Result<Config> {
+    let path = given.unwrap_or(Path::new(DEFAULT_CONFIG));
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => Some(t),
+        Err(e) if given.is_none() && e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+    };
+    Config::from_sources(text.as_deref(), |k| std::env::var(k).ok())
+        .with_context(|| format!("configuration ({})", path.display()))
 }
 
 #[tokio::main]
@@ -45,7 +60,7 @@ async fn main() -> Result<()> {
         )
         .init();
     let cli = Cli::parse();
-    let cfg = Config::load(&cli.config)?;
+    let cfg = load_config(cli.config.as_deref())?;
 
     let chain = RpcChain::new(cfg.rpc.clone());
     // An RPC that is down or rate limiting is waited for, not a reason to exit.
