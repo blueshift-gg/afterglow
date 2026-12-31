@@ -245,6 +245,55 @@ fn modq_encode(h: &[u16; N]) -> [u8; PUBLIC_LEN] {
     out
 }
 
+/// Recovers the 897-byte public key from the 1024-byte prepared form the
+/// program stores (512 little-endian u16, each `NTT(h)[k] * N_INV mod q` in
+/// `solana-falcon512`'s order: slot j holds `h(psi^(2*bitrev9(j)+1))` with
+/// psi the smallest 1024th root of unity whose 512th power is -1). Inverts
+/// that transform by direct O(n^2) evaluation. Prepared data is public, so
+/// this is neither constant-time nor fast. `None` if any value is >= q.
+pub fn public_from_prepared(prepared: &[u8; 1024]) -> Option<[u8; PUBLIC_LEN]> {
+    const QQ: u64 = Q as u64;
+    fn pow(mut b: u64, mut e: u64) -> u64 {
+        let mut r = 1;
+        while e > 0 {
+            if e & 1 == 1 {
+                r = r * b % QQ;
+            }
+            b = b * b % QQ;
+            e >>= 1;
+        }
+        r
+    }
+    let mut p = [0u64; N];
+    for (v, c) in p.iter_mut().zip(prepared.as_chunks::<2>().0) {
+        *v = u64::from(u16::from_le_bytes(*c));
+        if *v >= QQ {
+            return None;
+        }
+    }
+    let psi = (2..QQ).find(|&x| pow(x, N as u64) == QQ - 1)?;
+    let psi_inv = pow(psi, QQ - 2);
+    // h_i = sum_j p_j * w_j^-i, w_j = psi^(2*bitrev9(j)+1); the 1/N is
+    // already folded into `prepared`.
+    let mut h = [0u16; N];
+    let mut inv_pow = [0u64; N]; // w_j^-i, advanced per i
+    let mut step = [0u64; N]; // w_j^-1
+    for j in 0..N {
+        let br = (j as u32).reverse_bits() >> (32 - u32::from(LOGN));
+        step[j] = pow(psi_inv, 2 * u64::from(br) + 1);
+        inv_pow[j] = 1;
+    }
+    for hi in h.iter_mut() {
+        let mut acc = 0u64;
+        for j in 0..N {
+            acc = (acc + p[j] * inv_pow[j]) % QQ;
+            inv_pow[j] = inv_pow[j] * step[j] % QQ;
+        }
+        *hi = acc as u16;
+    }
+    Some(modq_encode(&h))
+}
+
 /// GMb from PQClean `vrfy.c`: GM[x] = R * 7^rev10(x) mod q.
 static GM: [u16; 1024] = [
     4091, 7888, 11060, 11208, 6960, 4342, 6275, 9759, 1591, 6399, 9477, 5266, 586, 5825, 7538,
@@ -445,6 +494,40 @@ mod tests {
         let mut z = sk.clone();
         zero_f(&mut z); // f = 0: not invertible
         assert!(public_from_secret(&z).is_err());
+    }
+
+    /// Same call as `sidecar::signer::prepared_key`.
+    fn test_prepare(public: &[u8]) -> [u8; 1024] {
+        let p = solana_falcon512::Falcon512Pubkey::<false>::try_from_slice(public)
+            .unwrap()
+            .try_prepare_pubkey()
+            .unwrap();
+        let mut out = [0u8; 1024];
+        out.copy_from_slice(p.as_bytes());
+        out
+    }
+
+    fn check_prepared(n: usize) {
+        for _ in 0..n {
+            let (pk, _) = pqcrypto_falcon::falcon512::keypair();
+            let prepared = test_prepare(pk.as_bytes());
+            assert_eq!(
+                public_from_prepared(&prepared).unwrap().as_slice(),
+                pk.as_bytes()
+            );
+        }
+        assert!(public_from_prepared(&[0xFF; 1024]).is_none());
+    }
+
+    #[test]
+    fn recovers_the_public_key_from_its_prepared_form() {
+        check_prepared(100);
+    }
+
+    #[test]
+    #[ignore = "10k keypairs; CI runs it in release"]
+    fn recovers_the_public_key_from_its_prepared_form_10k() {
+        check_prepared(10_000);
     }
 
     #[test]
