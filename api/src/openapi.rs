@@ -13,7 +13,8 @@ use utoipa::{OpenApi, ToSchema};
 use utoipa_swagger_ui::SwaggerUi;
 
 use crate::http::{
-    Checkpoint, CheckpointDetail, RecentCheckpoint, Signer, Summary, Validator, ValidatorDetail,
+    Checkpoint, CheckpointDetail, PendingCheckpoint, RecentCheckpoint, Signer, Summary, Validator,
+    ValidatorDetail,
 };
 
 /// The body of every error response.
@@ -78,7 +79,7 @@ processed transaction. Errors are `{\"code\", \"message\"}` JSON, including \
 #[derive(OpenApi)]
 #[openapi(
     info(title = "Afterglow API", license(name = "See the repository")),
-    paths(health, metrics, summary, validators, validator, checkpoints, checkpoint, stream),
+    paths(health, metrics, summary, validators, validator, checkpoints, checkpoint, pending, stream),
     components(schemas(
         Summary,
         Validator,
@@ -86,6 +87,7 @@ processed transaction. Errors are `{\"code\", \"message\"}` JSON, including \
         RecentCheckpoint,
         Checkpoint,
         CheckpointDetail,
+        PendingCheckpoint,
         Signer,
         CheckpointState,
         CheckpointEvent,
@@ -259,6 +261,22 @@ fn checkpoints() {}
     ))]
 #[allow(dead_code)]
 fn checkpoint() {}
+
+/// Checkpoints still collecting signatures
+///
+/// The checkpoints validators are signing now, offchain, newest slot first:
+/// `pending` (verified signatures below 60% of the epoch's stake) and
+/// `final_offchain` (at or above 60%, not yet finalized onchain). One row
+/// per `(slot, message_hash)`, so competing bank hashes at one slot are
+/// separate rows. From the coordinator's stream as the API holds it (kept
+/// 448 slots behind the newest slot seen); empty while the stream is down
+/// and after an API restart until events arrive. Percentages are of
+/// `total_stake`, 0–100 with four decimals.
+#[utoipa::path(get, path = "/v1/pending", tag = "checkpoints", responses(
+    (status = 200, description = "Newest slot first.", body = [PendingCheckpoint]),
+))]
+#[allow(dead_code)]
+fn pending() {}
 
 /// Live checkpoint stream (Server-Sent Events)
 ///
