@@ -9,6 +9,10 @@ publish = false
 [features]
 # Derives `utoipa::ToSchema` for `SignedRegistration` (the coordinator's OpenAPI document).
 openapi = ["dep:utoipa"]
+# Valgrind client requests for the constant-time check (tests/ct_valgrind.rs):
+# marks the validity mask of `falcon_key::public_from_secret` defined before
+# its one branch. Hand-written, so no valgrind headers are needed to build.
+ctgrind = []
 
 [dependencies]
 utoipa = { version = "6", optional = true }

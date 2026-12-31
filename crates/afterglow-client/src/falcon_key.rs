@@ -67,10 +67,84 @@ pub fn public_from_secret(sk: &[u8]) -> Result<[u8; PUBLIC_LEN], InvalidSecretKe
     }
     mq_intt(&mut h);
 
+    // Whether the key is valid is the one secret-derived bit this function
+    // reveals; tell Valgrind so (tests/ct_valgrind.rs).
+    #[cfg(feature = "ctgrind")]
+    ctgrind::make_mem_defined(&bad);
     if core::hint::black_box(bad) != 0 {
         return Err(InvalidSecretKey);
     }
     Ok(modq_encode(&h))
+}
+
+/// Valgrind memcheck client requests (`VALGRIND_MAKE_MEM_*` from
+/// `valgrind/memcheck.h`), for checking constant-time code: secret bytes
+/// marked undefined make memcheck report any branch or memory index that
+/// depends on them. Outside Valgrind each request is a no-op.
+#[cfg(feature = "ctgrind")]
+#[doc(hidden)]
+pub mod ctgrind {
+    // VG_USERREQ_TOOL_BASE('M', 'C') + 1 and + 2.
+    const MAKE_MEM_UNDEFINED: u64 = 0x4d43_0001;
+    const MAKE_MEM_DEFINED: u64 = 0x4d43_0002;
+
+    /// Marks `v`'s bytes undefined (secret).
+    pub fn make_mem_undefined<T: ?Sized>(v: &T) {
+        request(MAKE_MEM_UNDEFINED, v);
+    }
+
+    /// Marks `v`'s bytes defined (public).
+    pub fn make_mem_defined<T: ?Sized>(v: &T) {
+        request(MAKE_MEM_DEFINED, v);
+    }
+
+    fn request<T: ?Sized>(code: u64, v: &T) {
+        let args: [u64; 6] = [
+            code,
+            (v as *const T).cast::<u8>() as u64,
+            core::mem::size_of_val(v) as u64,
+            0,
+            0,
+            0,
+        ];
+        // SAFETY: the magic sequence from valgrind.h. The rotations total 128
+        // bits, so they leave the register as it was; natively the sequence
+        // does nothing and the result register keeps its default. Under
+        // Valgrind it reads `args` and changes only memcheck's shadow state.
+        unsafe { client_request(&args) };
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    unsafe fn client_request(args: &[u64; 6]) {
+        // SAFETY: see `request`.
+        unsafe {
+            core::arch::asm!(
+                "rol rdi, 3", "rol rdi, 13", "rol rdi, 61", "rol rdi, 51",
+                "xchg rbx, rbx",
+                in("rax") args.as_ptr(),
+                inout("rdx") 0u64 => _,
+                options(nostack),
+            );
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    unsafe fn client_request(args: &[u64; 6]) {
+        // SAFETY: see `request`.
+        unsafe {
+            core::arch::asm!(
+                "ror x12, x12, #3", "ror x12, x12, #13",
+                "ror x12, x12, #51", "ror x12, x12, #61",
+                "orr x10, x10, x10",
+                in("x4") args.as_ptr(),
+                inout("x3") 0u64 => _,
+                options(nostack),
+            );
+        }
+    }
+
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    compile_error!("the ctgrind feature supports x86_64 and aarch64 only");
 }
 
 /// The default name for a key: base58 of SHA-256 of its encoded public key.

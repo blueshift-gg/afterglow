@@ -62,6 +62,35 @@ jobs:
         env:
           TEST_DATABASE_URL: postgres://postgres:test@localhost:5432/postgres
 
+  # falcon_key::public_from_secret must not branch or index on the secret key.
+  # The test marks the key's bytes undefined, so memcheck reports any use of
+  # them that steers control flow or an address (tests/ct_valgrind.rs).
+  constant-time:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          rustup default "$RUST_VERSION"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Install Valgrind
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y valgrind
+      # The test binary's path comes from cargo, not a glob, so a stale binary
+      # from the cache can never be the one checked.
+      - name: Constant-time under Valgrind
+        run: |
+          bin=$(cargo test -p afterglow-client --release --features ctgrind --test ct_valgrind \
+            --no-run --locked --message-format=json \
+            | jq -r 'select(.reason == "compiler-artifact" and .target.name == "ct_valgrind" and .profile.test) | .executable')
+          test -x "$bin"
+          valgrind --error-exitcode=1 "$bin" --test-threads=1
+      - name: Falcon key 10k round trips (release)
+        run: cargo test -p afterglow-client --release --locked falcon_key -- --ignored
+
   lint:
     runs-on: ubuntu-latest
     timeout-minutes: 30
