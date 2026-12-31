@@ -205,7 +205,6 @@ impl Signer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testutil::switching;
     use afterglow_client::quorum::signature_valid;
     use afterglow_core::Cadence;
 
@@ -217,37 +216,35 @@ mod tests {
         HighWater::load(&key, vote).unwrap()
     }
 
+    /// The cadence changes from 64 to 128 between two signatures: windows
+    /// are judged on the cadence in force.
     #[test]
-    fn guard_holds_across_a_switch() {
+    fn guard_holds_when_the_cadence_changes() {
         let dir = tempfile::tempdir().unwrap();
         let mut m = mark_in(&dir, &Pubkey::new_unique());
-        let c = switching();
-        assert!(m.advance(5119, &c).unwrap());
-        assert!(m.advance(5180, &c).unwrap()); // the first 128-slot window
-                                               // The same window as 5180, and (5200) another 64-slot window but the
-                                               // same 128-slot one.
+        assert!(m.advance(5119, &Cadence::DEFAULT).unwrap());
+        let c = Cadence { window: 128 };
+        assert!(m.advance(5180, &c).unwrap()); // window 5120..5248
+                                               // The same 128-slot window: 5183, and 5200 (another 64-slot one).
         assert!(!m.advance(5183, &c).unwrap());
         assert!(!m.advance(5200, &c).unwrap());
         assert!(!m.advance(5119, &c).unwrap());
-        assert!(m.advance(5247 + 128, &c).unwrap());
+        assert!(m.advance(5375, &c).unwrap());
     }
 
     #[test]
-    fn guard_after_restart_with_new_schedule_only() {
+    fn guard_after_restart_on_a_new_cadence() {
         let dir = tempfile::tempdir().unwrap();
         let vote = Pubkey::new_unique();
         let mut m = mark_in(&dir, &vote);
-        assert!(m.advance(5119, &switching()).unwrap());
+        assert!(m.advance(5119, &Cadence::DEFAULT).unwrap());
         drop(m);
         let mut m = mark_in(&dir, &vote);
-        let now = Cadence {
-            window: 128,
-            from_slot: 5120,
-            next: None,
-        };
-        assert!(!m.advance(5119, &now).unwrap());
-        assert!(!m.advance(5100, &now).unwrap());
-        assert!(m.advance(5247, &now).unwrap());
+        let c = Cadence { window: 128 };
+        // 5100 shares 5119's 128-slot window (4992..5120).
+        assert!(!m.advance(5100, &c).unwrap());
+        assert!(!m.advance(5119, &c).unwrap());
+        assert!(m.advance(5247, &c).unwrap());
     }
 
     #[test]

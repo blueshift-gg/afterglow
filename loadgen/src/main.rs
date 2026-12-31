@@ -66,9 +66,9 @@ async fn main() -> Result<()> {
         }
         (cli.coordinator.clone(), None)
     };
-    // Windows of the coordinator's cadence in force at the first one.
+    // Windows of the coordinator's cadence.
     let cadence = fetch_cadence(&url).await?;
-    p.window = cadence.window_end(p.base_slot) - cadence.window_start(p.base_slot);
+    p.window = cadence.window;
     p.base_slot = cadence.window_start(p.base_slot);
     let mock = _mock.as_ref();
     let report = run(&url, &p, vals, |slot| {

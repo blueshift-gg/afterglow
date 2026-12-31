@@ -10,7 +10,7 @@ use afterglow_core::api::{
     AttestationAccepted, AttestationPost, CheckpointEvent, CheckpointState, CheckpointStatus,
     LatestResponse,
 };
-use afterglow_core::{Attestation, Cadence, Change, CANDIDATE_LIFETIME};
+use afterglow_core::{Attestation, Cadence, CANDIDATE_LIFETIME};
 use axum::body::Body;
 use axum::extract::ConnectInfo;
 use axum::http::{Request, StatusCode};
@@ -727,11 +727,7 @@ async fn third_candidate_per_vote_per_window_rejected() {
 async fn candidate_cap_counts_windows_of_the_cadence() {
     let mut e = Env::new(&[3, 1]);
     e.state = State::new(StateConfig {
-        cadence: Cadence {
-            window: 128,
-            from_slot: 0,
-            next: None,
-        },
+        cadence: Cadence { window: 128 },
         ..test_config()
     });
     let v = &e.vals[0];
@@ -745,21 +741,12 @@ async fn candidate_cap_counts_windows_of_the_cadence() {
 
 // ---------------------------------------------------------------- HTTP
 
-/// `GET /v1/cadence` is the configured schedule, `next` included, before and
-/// after the switch.
+/// `GET /v1/cadence` is the configured cadence.
 #[tokio::test]
 async fn cadence_endpoint_serves_the_configured_schedule() {
     let Env { chain, .. } = Env::new(&[1]);
-    let cadence = Cadence {
-        window: 64,
-        from_slot: 0,
-        next: Some(Change {
-            window: 128,
-            from_slot: 5120,
-        }),
-    };
     let state = State::new(StateConfig {
-        cadence,
+        cadence: Cadence { window: 128 },
         ..test_config()
     });
     let app = Arc::new(App {
@@ -767,14 +754,11 @@ async fn cadence_endpoint_serves_the_configured_schedule() {
         chain,
         payer: None,
     });
-    let r = router(app.clone());
-    let want = serde_json::json!({"window": 64, "from_slot": 0, "next": {"window": 128, "from_slot": 5120}});
+    let r = router(app);
     assert_eq!(
         call(&r, get("/v1/cadence")).await,
-        (StatusCode::OK, want.clone())
+        (StatusCode::OK, serde_json::json!({"window": 128}))
     );
-    app.chain.with(|c| c.slot = 5200);
-    assert_eq!(call(&r, get("/v1/cadence")).await, (StatusCode::OK, want));
 }
 
 async fn call(app: &axum::Router, req: Request<Body>) -> (StatusCode, serde_json::Value) {
@@ -3063,25 +3047,17 @@ async fn slot_hashes_are_cached() {
 }
 
 #[tokio::test]
-async fn finalizes_across_a_cadence_switch() {
+async fn finalizes_on_a_128_slot_cadence() {
     let mut e = Env::new(&[10; 10]);
-    let cadence = Cadence {
-        window: 64,
-        from_slot: 0,
-        next: Some(Change {
-            window: 128,
-            from_slot: 5120,
-        }),
-    };
-    checked(&mut e, cadence, 4600..=5400);
+    checked(&mut e, Cadence { window: 128 }, 4600..=5400);
     init_latest(&e);
     let p = payer();
     e.chain.with(|c| c.slot = 5130);
-    e.sign(0..10, 5119, 1).await; // the old schedule's last window
+    e.sign(0..10, 5119, 1).await; // the last block of 4992..5120
     let f = finalizer::tick(&e.state, &e.chain, &p).await.unwrap();
     assert_eq!(f.slot, 5119);
     e.chain.with(|c| c.slot = 5260);
-    // An old-grid boundary, now in the middle of a 128-slot window.
+    // A 64-slot boundary, in the middle of a 128-slot window.
     assert_eq!(
         e.accept(post(&e.vals[0], 5183, 1)).await,
         Err(Reject::NotACheckpoint)

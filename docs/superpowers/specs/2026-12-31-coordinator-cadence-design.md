@@ -1,5 +1,7 @@
 # Checkpoint cadence set by the coordinator
 
+> **Amended after implementation (2026-12-31):** the scheduled change (`next`, `NEXT_CADENCE`, the 1,500-slot notice) and `from_slot` were dropped at Dean's call: the cadence is set once and changes rarely, so a change simply takes effect when the coordinator restarts with it. `GET /v1/cadence` is `{window}`, windows count from genesis, env `CADENCE=<window>`. Sidecars refetch at each session, on a coordinator restart (new boot id) and every minute. Sections below that describe the scheduled change are superseded.
+
 Status: approved (short design).
 
 ## Intent

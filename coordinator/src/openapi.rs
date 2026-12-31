@@ -13,7 +13,7 @@ use afterglow_core::api::{
     AttestationAccepted, AttestationPost, BootId, CheckpointEvent, CheckpointState,
     CheckpointStatus, KeyAction, KeyActionPost, LatestResponse, SignedRegistration,
 };
-use afterglow_core::{Cadence, Change};
+use afterglow_core::Cadence;
 use axum::Router;
 use utoipa::{OpenApi, ToSchema};
 use utoipa_swagger_ui::SwaggerUi;
@@ -82,7 +82,6 @@ the signed payloads authorize them, the coordinator cannot forge them.";
         AttestationAccepted,
         BootId,
         Cadence,
-        Change,
         KeyActionPost,
         KeyAction,
         SignedRegistration,
@@ -340,10 +339,9 @@ fn boot() {}
 /// The checkpoint cadence
 ///
 /// Which slot of each window sidecars sign: windows of `window` slots counted
-/// from `from_slot`, and from `next.from_slot` (when set) windows of
-/// `next.window`. A window's checkpoint is its last block. Sidecars read
-/// this at the start of each session and every 5 minutes, and sign nothing
-/// until they have it; the coordinator refuses signatures off it. Answered
+/// from genesis, and a window's checkpoint is its last block. Sidecars read
+/// this at the start of each session, when the coordinator restarts and
+/// every minute, and sign nothing until they have it; the coordinator refuses signatures off it. Answered
 /// from memory, with no RPC call. The program does not depend on it.
 #[utoipa::path(get, path = "/v1/cadence", tag = "sidecar", responses(
     (status = 200, description = "The cadence.", body = Cadence),

@@ -773,22 +773,22 @@ pub mod tests {
         assert!(fd.rooted(&[191, 192]).await.unwrap());
     }
 
-    /// The same chain and switch as Agave's `finalized_follows_a_cadence_switch`:
+    /// The same chain and switch as Agave's `finalized_follows_the_cadence`:
     /// the same checkpoints.
     #[tokio::test]
-    async fn fd_follows_a_cadence_switch() {
-        use crate::testutil::{switching, SWITCH_CHECKPOINTS};
+    async fn fd_follows_the_cadence() {
+        use crate::testutil::{CADENCE_128, CHECKPOINTS_128};
         let (taps, mut fd, _) = started().await;
         taps.send([hello(), completed(5000, 4999), root(5000)]);
         taps.send(run_of(5001, 5179));
         taps.send([completed(5191, 5179)]);
         taps.send(run_of(5192, 5400));
         taps.send([root(5400)]);
-        let (newest, c) = fd.finalized(None, 4999, &switching()).await.unwrap();
+        let (newest, c) = fd.finalized(None, 4999, &CADENCE_128).await.unwrap();
         assert_eq!(newest, 5400);
         let slots: Vec<_> = c.iter().map(|c| c.attestation.slot).collect();
         // 5000 opens the session's chain, so the walk starts after it.
-        assert_eq!(slots, SWITCH_CHECKPOINTS);
+        assert_eq!(slots, CHECKPOINTS_128);
     }
 
     #[tokio::test]

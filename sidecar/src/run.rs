@@ -828,11 +828,7 @@ mod tests {
     #[tokio::test]
     async fn signs_on_a_non_64_cadence() {
         let mut r = rig().await;
-        r.cadence = CadenceHandle::fixed(afterglow_core::Cadence {
-            window: 128,
-            from_slot: 0,
-            next: None,
-        });
+        r.cadence = CadenceHandle::fixed(afterglow_core::Cadence { window: 128 });
         let m = r.metrics.clone();
         let node = Node::new(GENESIS, 10, same);
         let rpc = node.serve().await;

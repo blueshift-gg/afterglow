@@ -160,12 +160,13 @@ does not know the cadence at all.
 **The cadence.** Sidecars must agree on which slots to sign, or their
 signatures spread over different slots and none reaches 60%; and signing
 every slot would flood the verifier. So the coordinator announces a cadence
-at `GET /v1/cadence`: `{window, from_slot, next}`, windows of `window` slots
-counted from `from_slot`, and at most one scheduled change `next = {window,
-from_slot}` (announced at least 1,500 slots ahead, on a window boundary).
-Windows are 32 to 4,096 slots. A sidecar fetches it when it starts, at each
-new session, when the coordinator restarts (a new boot id) and every minute, signs nothing until it has one, refuses one
-out of bounds, and treats a 404 (an older coordinator) as 64 slots from 0.
+at `GET /v1/cadence`: `{window}`, windows of `window` slots counted from
+genesis (32 to 4,096; 64 unless the operator sets `CADENCE`). It is set once
+and rarely changed: a change takes effect when the coordinator restarts with
+it, and costs at most the checkpoint in flight. A sidecar fetches it when it
+starts, at each new session, when the coordinator restarts (a new boot id)
+and every minute, signs nothing until it has one, refuses one out of bounds,
+and treats a 404 (an older coordinator) as 64.
 The coordinator verifies only the cadence's checkpoints: it refuses any
 other slot from its cached `SlotHashes` before looking at the signature.
 Anyone can run a coordinator with a more or less aggressive cadence and
@@ -321,9 +322,7 @@ parent of the one before it.
 
 **The checkpoint rule.** When an entry and its parent entry are in
 different windows of the cadence (by default `parent / 64 < child / 64`),
-the parent is its window's checkpoint: its last block. Across a scheduled
-change, the old schedule's last window ends at the change's slot and the new
-windows start there. With blocks 62 and 65 and none between, 62 is
+the parent is its window's checkpoint: its last block. With blocks 62 and 65 and none between, 62 is
 signed; a window without blocks has no checkpoint. The closing block must
 itself be in `SlotHashes`, which delays each signature by about one block.
 
@@ -694,7 +693,7 @@ Endpoints (errors are `{"code": "<Code>", "message": "..."}`):
 | `POST /v1/attestations` `{vote, slot, message, signature}` (hex) | 202 `{signed_stake, total_stake, boot_id, lock_recommended}` stored; 409 already stored (same body); `boot_id` is random per process, so sidecars re-post their signatures when it changes; `lock_recommended` is true once one of the vote's signatures is in a finalized candidate while its key still has BLS recovery on; 400 malformed or slot mismatch; 422 wrong cluster, more than 448 slots behind the tip, not newer than `Latest`, not a checkpoint on the cadence (`NotACheckpoint`), bad signature, or a third candidate in one window of the cadence; 425 more than 64 slots ahead of the tip the coordinator sees, or the block closing the slot's window not in its finalized `SlotHashes` yet (`NotYetClosed`) (retry); 404 vote not in the epoch's stake set, or no Falcon key registered by the message's slot; 503 no stake set for the epoch yet, RPC down or key changed mid-check (retry); 429 rate limited |
 | `POST /v1/registrations` (`SignedRegistration`, from `register --out`) | 202 `{signature, confirmed}`; 400 malformed; 404 not in the current stake set; 409 already registered; 422 the program would reject it (bad signature or hints, bad key, no BLS key) or did; 429 rate limited or already one with this authorization this epoch; 503 RPC down, no stake set, or no payer |
 | `POST /v1/key-actions` `{vote, action}` (rotate, set/clear BLS recovery, request/cancel/finish re-registration) | as registrations; 404 also for an unregistered vote; 422 also for recovery disabled, nothing pending, wrong pending key, or too early |
-| `GET /v1/cadence` | 200 `{window, from_slot, next}` with `next` null or `{window, from_slot}`: the checkpoint cadence sidecars sign on (env `CADENCE`, `NEXT_CADENCE`); served from memory |
+| `GET /v1/cadence` | 200 `{window}`: the checkpoint cadence sidecars sign on, windows of `window` slots from genesis (env `CADENCE`); served from memory |
 | `GET /v1/boot` | 200 `{boot_id}`, the same value attestation answers carry; served from memory (no RPC), for sidecars to notice a restart |
 | `GET /v1/latest` | 200 `{slot, quorum, message_hash}` (the onchain `Latest`; slot 0 before the first quorum); 404 `Latest` not initialized; 503 RPC down |
 | `GET /v1/checkpoints/{slot}` | 200 `{slot, message_hash, bank_hash, signed_stake, locked_stake, signers, total_stake, state}`; `state` is `pending` (below 60%), `final_offchain` (verified signatures hold 60%), `finalized` (`Latest` is or was its quorum), `superseded` (`Latest` reached the slot with another bank hash, or passed it) or `expired` (given up after repeated failed finalizations, or its quorum can no longer be opened: more than 448 slots old, or `open` failed `UnknownSlotHash`); `locked_stake` counts signers whose key has BLS recovery off and no re-registration pending; 404 no candidate |

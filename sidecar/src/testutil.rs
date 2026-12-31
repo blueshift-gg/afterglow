@@ -243,18 +243,9 @@ pub fn falcon_key_account(vote: &solana_pubkey::Pubkey, pk: &[u8]) -> Value {
     })
 }
 
-/// Windows of 64 slots, then of 128 from slot 5120.
-pub fn switching() -> afterglow_core::Cadence {
-    afterglow_core::Cadence {
-        window: 64,
-        from_slot: 0,
-        next: Some(afterglow_core::Change {
-            window: 128,
-            from_slot: 5120,
-        }),
-    }
-}
+/// Windows of 128 slots.
+pub const CADENCE_128: afterglow_core::Cadence = afterglow_core::Cadence { window: 128 };
 
 /// The checkpoints of a chain with a block at every slot from 5000 to 5400
-/// but 5180..=5190, under [`switching`], with the baseline at 4999.
-pub const SWITCH_CHECKPOINTS: [u64; 4] = [5055, 5119, 5247, 5375];
+/// but 5180..=5190, under [`CADENCE_128`], with the baseline at 4999.
+pub const CHECKPOINTS_128: [u64; 3] = [5119, 5247, 5375];

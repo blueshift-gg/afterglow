@@ -99,20 +99,7 @@ async fn main() -> Result<()> {
         tokio::time::sleep(RPC_RETRY).await;
     };
     tracing::info!(slot = tip.slot, latest = ?tip.latest.map(|l| l.slot), "connected");
-    // A change too close ahead could reach some sidecars after its slot. One
-    // already passed is a restart after the switch.
-    cfg.cadence.check_notice(tip.slot)?;
-    let c = cfg.cadence;
-    if let Some(n) = c.next {
-        if n.from_slot <= tip.slot {
-            tracing::warn!(
-                from_slot = n.from_slot,
-                "the scheduled cadence change is already in force; if it was just set, sidecars \
-                 switch within one refresh, not together"
-            );
-        }
-    }
-    tracing::info!(window = c.window, from_slot = c.from_slot, next = ?c.next, "checkpoint cadence");
+    tracing::info!(window = cfg.cadence.window, "checkpoint cadence");
 
     if let Some(payer) = &app.payer {
         tracing::info!(payer = %payer.pubkey(), priority_fee = payer.priority_fee, "finalizing");

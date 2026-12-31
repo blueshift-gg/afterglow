@@ -126,20 +126,20 @@ pub async fn rooted(rpc: &str, slots: &[u64]) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testutil::{switching, Node, SWITCH_CHECKPOINTS};
+    use crate::testutil::{Node, CADENCE_128, CHECKPOINTS_128};
     use std::sync::atomic::Ordering::Relaxed;
 
     /// Under a switch from 64 to 128 at 5120, over a chain with a gap
     /// (5180..=5190): the last block of each window on either side.
     #[tokio::test]
-    async fn finalized_follows_a_cadence_switch() {
+    async fn finalized_follows_the_cadence() {
         let node = Node::new([1; 32], 5400, |s| [s as u8; 32]);
         *node.missing.lock().unwrap() = (5180..=5190).collect();
         let rpc = node.serve().await;
-        let c = switching();
+        let c = CADENCE_128;
         let (_, got) = finalized(&rpc, None, 4999, &c).await.unwrap();
         let slots: Vec<_> = got.iter().map(|c| c.attestation.slot).collect();
-        assert_eq!(slots, SWITCH_CHECKPOINTS);
+        assert_eq!(slots, CHECKPOINTS_128);
     }
 
     #[tokio::test]

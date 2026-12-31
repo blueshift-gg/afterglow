@@ -137,33 +137,22 @@ curl https://devnet.afterglow.blueshift.gg/api/v1/summary
 
 ## Changing the cadence
 
-Sidecars sign one checkpoint per window of the coordinator's cadence, which
-`k8s/networks/<network>.env` sets: `CADENCE=<window>@<from_slot>` (64 slots
-from 0 unless changed) and `NEXT_CADENCE=none`. Windows are 32 to 4,096
-slots. Sidecars refetch `GET /v1/cadence` every minute and as soon as they
-see the coordinator restart (a new boot id), so a change is scheduled ahead,
-never made on the spot:
+Sidecars sign one checkpoint per window of the coordinator's cadence:
+`CADENCE` in `k8s/networks/<network>.env`, a window in slots counted from
+genesis (32 to 4,096; 64 on every network now). It is meant to be set once
+and changed rarely. To change it, edit `CADENCE`, merge to master and run
+the coordinator workflow with the running version. The coordinator logs the
+cadence it serves; check it with `curl https://<host>/v1/cadence`.
 
-1. Pick the switch slot: on a window boundary of the current cadence
-   (`from_slot + k * window`) and at least 1,500 slots past the tip (5
-   minutes at 200 ms slots), which leaves every sidecar several refetches
-   to learn it besides the one the restart triggers. With `CADENCE=64@0`
-   and the tip from `solana slot -u <rpc>`:
-   `echo $(( (TIP + 1500 + 63) / 64 * 64 ))`.
-2. Set `NEXT_CADENCE=<new window>@<that slot>` in the network's env file,
-   merge to master and run the coordinator workflow with the running version.
-   The coordinator refuses to start on a change less than 1,500 slots ahead
-   (one already past is fine), and logs the cadence it serves. Check it:
-   `curl https://<host>/v1/cadence`.
-3. Once the tip is at least 1,000 slots past the switch, make it the
-   cadence: `CADENCE=<new window>@<that slot>`, `NEXT_CADENCE=none`, and
-   deploy again. The schedule ahead stays the same, but slots before the
-   switch are then judged on the new window's grid: sooner, sidecars
-   re-posting old-schedule checkpoints to the restarted coordinator (up to
-   448 slots back) would be refused as `NotACheckpoint`.
+Sidecars notice the restart (a new boot id) on their next post or probe and
+refetch at once, and refetch every minute anyway. In between, posts on the
+old windows, and old checkpoints re-sent to the restarted coordinator, are
+refused as `NotACheckpoint`: a change costs about one window's checkpoint,
+which the next one supersedes. Going from 64 to a multiple of 64 keeps every
+new boundary on an old one.
 
-A sidecar too old to read `/v1/cadence` signs every 64 slots from 0; on any
-other cadence most of its posts are refused as `NotACheckpoint`.
+A sidecar too old to read `/v1/cadence` signs every 64 slots; on another
+cadence most of its posts are refused as `NotACheckpoint`.
 
 ## Then: a sidecar on a devnet validator
 
