@@ -21,6 +21,10 @@ const DEFAULT_CONFIG: &str = "/etc/afterglow/firedancer.toml";
 #[derive(Parser)]
 #[command(name = "afterglow-firedancer", version, about)]
 struct Cli {
+    /// Read events and log the checkpoints that would be signed, without
+    /// locking files, writing slot records, or posting to the coordinator.
+    #[arg(long, global = true)]
+    dry_run: bool,
     #[command(subcommand)]
     cmd: Option<Cmd>,
 }
@@ -64,7 +68,9 @@ async fn main() -> Result<()> {
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
         )
         .init();
-    let cmd = Cli::parse().cmd.unwrap_or(Cmd::Run {
+    let cli = Cli::parse();
+    let dry_run = cli.dry_run;
+    let cmd = cli.cmd.unwrap_or(Cmd::Run {
         config: DEFAULT_CONFIG.into(),
         tap_path: FD_TAP_PATH.into(),
     });
@@ -75,8 +81,8 @@ async fn main() -> Result<()> {
             // naming what it reads, that others could replace.
             let tap = trusted_tap(&tap_path)?;
             let fd_config = trusted_fd_config(&fd_config)?;
-            afterglow_sidecar::run::run(cfg, Client::Firedancer, move |metrics| {
-                Ok(Firedancer::process(tap, fd_config, metrics))
+            afterglow_sidecar::run::run(cfg, Client::Firedancer, dry_run, move |metrics| {
+                Ok(Firedancer::process(tap, fd_config, metrics).with_verbose(dry_run))
             })
             .await
         }
@@ -139,5 +145,13 @@ mod tests {
             .render_long_help()
             .to_string();
         assert!(!help.contains("tap-path"), "{help}");
+    }
+
+    #[test]
+    fn dry_run_flag_parses_globally_and_under_run() {
+        let c = Cli::try_parse_from(["afterglow-firedancer", "--dry-run"]).unwrap();
+        assert!(c.dry_run);
+        let c = Cli::try_parse_from(["afterglow-firedancer", "run", "--dry-run"]).unwrap();
+        assert!(c.dry_run);
     }
 }

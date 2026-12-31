@@ -30,12 +30,9 @@ pub use crate::keyfile::public_path;
 pub struct HighWater {
     path: PathBuf,
     slot: Option<u64>,
-    /// Locks the key file while the sidecar runs: a second sidecar on the
-    /// same key would sign the same slots.
-    _key: std::fs::File,
-    /// Locks `<vote>.slot.lock`: nor may one with another key for this vote.
-    /// (`<vote>.slot` itself is replaced on every write.)
-    _vote: std::fs::File,
+    /// Locks the key file and `<vote>.slot.lock` while a real sidecar runs;
+    /// `None` in `--dry-run` mode, which never writes or locks anything.
+    _locks: Option<(std::fs::File, std::fs::File)>,
 }
 
 impl HighWater {
@@ -59,21 +56,36 @@ impl HighWater {
         if vote_lock.try_lock().is_err() {
             bail!("{vote} is in use by another Afterglow sidecar");
         }
-        let slot = match std::fs::read_to_string(&path) {
-            Ok(s) => Some(
-                s.trim()
-                    .parse()
-                    .with_context(|| format!("{}: not a slot", path.display()))?,
-            ),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
-        };
+        let slot = Self::read_slot(&path)?;
         Ok(HighWater {
             path,
             slot,
-            _key: locked,
-            _vote: vote_lock,
+            _locks: Some((locked, vote_lock)),
         })
+    }
+
+    /// In-memory high-water mark for `--dry-run`: reads `<vote>.slot` if one
+    /// exists, takes no locks, and never writes to disk.
+    pub fn dry_run(key: &Path, vote: &solana_pubkey::Pubkey) -> Result<Self> {
+        let path = key.with_file_name(format!("{vote}.slot"));
+        let slot = Self::read_slot(&path)?;
+        Ok(HighWater {
+            path,
+            slot,
+            _locks: None,
+        })
+    }
+
+    fn read_slot(path: &Path) -> Result<Option<u64>> {
+        match std::fs::read_to_string(path) {
+            Ok(s) => {
+                Ok(Some(s.trim().parse().with_context(|| {
+                    format!("{}: not a slot", path.display())
+                })?))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+        }
     }
 
     /// The newest slot signed, if any.
@@ -81,11 +93,12 @@ impl HighWater {
         self.slot
     }
 
-    /// Records `slot` durably and returns true if its window of `cadence`
-    /// starts after that of the newest slot signed before; false, with
-    /// nothing written, if not. Call it before signing. Both windows are
-    /// taken on the cadence in force now, so a schedule that changed while
-    /// the sidecar was down still allows one signature per window of it.
+    /// Records `slot` durably (or in memory only for [`HighWater::dry_run`])
+    /// and returns true if its window of `cadence` starts after that of the
+    /// newest slot signed before; false, with nothing written, if not. Call
+    /// it before signing. Both windows are taken on the cadence in force now,
+    /// so a schedule that changed while the sidecar was down still allows one
+    /// signature per window of it.
     pub fn advance(&mut self, slot: u64, cadence: &Cadence) -> Result<bool> {
         use std::io::Write;
         if self
@@ -93,6 +106,10 @@ impl HighWater {
             .is_some_and(|s| cadence.window_start(slot) <= cadence.window_start(s))
         {
             return Ok(false);
+        }
+        if self._locks.is_none() {
+            self.slot = Some(slot);
+            return Ok(true);
         }
         let tmp = self.path.with_extension("slot.tmp");
         let write = || -> std::io::Result<()> {
