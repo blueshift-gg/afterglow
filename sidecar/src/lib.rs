@@ -1,7 +1,8 @@
 //! The Afterglow validator sidecar, shared by its two binaries:
 //! `afterglow-agave` (checkpoints from the node's JSON-RPC) and
 //! `afterglow-firedancer` (checkpoints from `afterglow-fd-tap`). Each signs
-//! every 64-slot window's finalized checkpoint with the validator's
+//! the finalized checkpoint of every window of the coordinator's cadence
+//! (`GET /v1/cadence`, 64 slots by default) with the validator's
 //! Falcon-512 key and posts it to the Afterglow coordinator.
 //!
 //! Everything that keeps a signature safe lives here, the same for both:

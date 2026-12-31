@@ -263,7 +263,8 @@ impl Default for StateConfig {
         Self {
             tip_ttl: Duration::from_millis(400),
             missing_stake_set_ttl: Duration::from_secs(2),
-            // Sidecars post every 64 slots (about 26 s): a shorter TTL is
+            // Sidecars post once a window (64 slots, about 26 s, by
+            // default): a shorter TTL is
             // one `getAccountInfo` for every post.
             falcon_key_ttl: Duration::from_secs(600),
             refetch_backoff: Duration::from_secs(5),

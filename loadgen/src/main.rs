@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use afterglow_loadgen::mock::{validators, Mock};
-use afterglow_loadgen::{prom, run, Params};
+use afterglow_loadgen::{fetch_cadence, prom, run, Params};
 use anyhow::{bail, Context, Result};
 use clap::Parser;
 
@@ -9,8 +9,9 @@ use clap::Parser;
 ///
 /// With `--mock-chain` the coordinator runs in-process against a modelled chain
 /// holding the validators (real mainnet stakes, up to 690) and finalizes.
-/// Against a real `--coordinator` the synthetic votes are not registered, so
-/// expect 404s: it then measures the rejection path.
+/// Against a real `--coordinator` the posted slots (window starts) are not
+/// checkpoints and the synthetic votes are not registered, so expect 422s and
+/// 404s: it then measures the rejection path.
 #[derive(Parser)]
 #[command(name = "afterglow-loadgen", version, about)]
 struct Cli {
@@ -45,7 +46,7 @@ async fn main() -> Result<()> {
     p.concurrency = cli.concurrency;
     p.latest_timeout = Duration::from_secs(cli.latest_timeout);
     if let Some(s) = cli.slot {
-        p.base_slot = s - s % afterglow_core::WINDOW;
+        p.base_slot = s;
     }
     if let Some(g) = &cli.genesis {
         p.genesis = bs58::decode(g)
@@ -65,6 +66,10 @@ async fn main() -> Result<()> {
         }
         (cli.coordinator.clone(), None)
     };
+    // Windows of the coordinator's cadence in force at the first one.
+    let cadence = fetch_cadence(&url).await?;
+    p.window = cadence.window_end(p.base_slot) - cadence.window_start(p.base_slot);
+    p.base_slot = cadence.window_start(p.base_slot);
     let mock = _mock.as_ref();
     let report = run(&url, &p, vals, |slot| {
         if let Some(m) = mock {

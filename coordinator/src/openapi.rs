@@ -165,7 +165,11 @@ fn metrics() {}
 ///    more than 64 slots ahead of the tip this coordinator sees is 425
 ///    `TooNew` (its RPC may only be behind: retry).
 /// 4. **Latest.** A slot at or before the onchain `Latest` is 422
-///    `NotNewerThanLatest`.
+///    `NotNewerThanLatest`. Then the **checkpoint**: from the finalized
+///    `SlotHashes` (cached 2 s), a slot that is not the last block of its
+///    window on the cadence (`GET /v1/cadence`) is 422 `NotACheckpoint`; one
+///    whose window's closing block is not visible yet is 425 `NotYetClosed`
+///    (retry).
 /// 5. **Stake.** The vote must be in the stake set of the slot's epoch: 503
 ///    `NoStakeSet` if that set is not published yet, 404 `NotStaked` if the
 ///    vote is not in it.
@@ -176,7 +180,7 @@ fn metrics() {}
 /// 7. **Duplicates and the per-window cap.** A vote that already signed this
 ///    candidate with its current key, with the same signature bytes, is a
 ///    duplicate (409), answered without verifying. A vote may sign at most 2
-///    different candidates per 64-slot window: a third is 422
+///    different candidates per window of the cadence: a third is 422
 ///    `TooManyCandidates`.
 /// 8. **Signature.** Falcon-512 verification against the cached key. If a
 ///    cached key fails it is refetched once in case it was rotated. A bad

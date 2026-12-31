@@ -135,6 +135,31 @@ curl https://devnet.afterglow.blueshift.gg/api/health
 curl https://devnet.afterglow.blueshift.gg/api/v1/summary
 ```
 
+## Changing the cadence
+
+Sidecars sign one checkpoint per window of the coordinator's cadence, which
+`k8s/networks/<network>.env` sets: `CADENCE=<window>@<from_slot>` (64 slots
+from 0 unless changed) and `NEXT_CADENCE=none`. Windows are 32 to 4,096
+slots. Sidecars refetch `GET /v1/cadence` every 5 minutes, so a change is
+scheduled ahead, never made on the spot:
+
+1. Pick the switch slot: on a window boundary of the current cadence
+   (`from_slot + k * window`) and at least 1,500 slots past the tip, which
+   leaves every sidecar several refetches to learn it. With `CADENCE=64@0`
+   and the tip from `solana slot -u <rpc>`:
+   `echo $(( (TIP + 1500 + 63) / 64 * 64 ))`.
+2. Set `NEXT_CADENCE=<new window>@<that slot>` in the network's env file,
+   merge to master and run the coordinator workflow with the running version.
+   The coordinator refuses to start on a change less than 1,500 slots ahead
+   (one already past is fine), and logs the cadence it serves. Check it:
+   `curl https://<host>/v1/cadence`.
+3. After the switch slot, make it the cadence: `CADENCE=<new window>@<that
+   slot>`, `NEXT_CADENCE=none`, and deploy again. Nothing changes for the
+   sidecars: the schedule they follow is the same.
+
+A sidecar too old to read `/v1/cadence` signs every 64 slots from 0; on any
+other cadence most of its posts are refused as `NotACheckpoint`.
+
 ## Then: a sidecar on a devnet validator
 
 Install it as in the main README ("Install and run"), with

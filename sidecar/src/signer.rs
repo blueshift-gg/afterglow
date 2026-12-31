@@ -224,8 +224,9 @@ mod tests {
         let c = switching();
         assert!(m.advance(5119, &c).unwrap());
         assert!(m.advance(5180, &c).unwrap()); // the first 128-slot window
-        assert!(!m.advance(5183, &c).unwrap()); // same window as 5180
-                                                // Another 64-slot window, but the same 128-slot one.
+                                               // The same window as 5180, and (5200) another 64-slot window but the
+                                               // same 128-slot one.
+        assert!(!m.advance(5183, &c).unwrap());
         assert!(!m.advance(5200, &c).unwrap());
         assert!(!m.advance(5119, &c).unwrap());
         assert!(m.advance(5247 + 128, &c).unwrap());

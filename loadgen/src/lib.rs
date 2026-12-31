@@ -16,8 +16,8 @@ use std::time::{Duration, Instant};
 use afterglow::THRESHOLD_BPS;
 use afterglow_client::registration::falcon_sign;
 use afterglow_core::api::{AttestationPost, LatestResponse};
-use afterglow_core::{Attestation, WINDOW};
-use anyhow::{bail, Result};
+use afterglow_core::{Attestation, Cadence};
+use anyhow::{bail, Context, Result};
 use pqcrypto_falcon::falcon512::{self, SecretKey};
 use pqcrypto_traits::sign::PublicKey as _;
 use serde::Deserialize;
@@ -55,8 +55,10 @@ pub struct Params {
     pub windows: usize,
     /// Cluster genesis hash the messages are for.
     pub genesis: [u8; 32],
-    /// Slot of the first window; later windows are `WINDOW` slots apart.
+    /// Slot of the first window; later windows are `window` slots apart.
     pub base_slot: u64,
+    /// Slots per window: the coordinator's cadence at `base_slot`.
+    pub window: u64,
     /// Posts in flight at once.
     pub concurrency: usize,
     /// How long to wait for `Latest` to reach a window's slot (0: don't).
@@ -70,13 +72,14 @@ impl Params {
             windows,
             genesis: mock::GENESIS,
             base_slot: mock::BASE_SLOT,
+            window: Cadence::DEFAULT.window,
             concurrency: 64,
             latest_timeout: Duration::from_secs(60),
         }
     }
 
     pub fn window_slot(&self, w: usize) -> u64 {
-        self.base_slot + w as u64 * WINDOW
+        self.base_slot + w as u64 * self.window
     }
 }
 
@@ -238,6 +241,25 @@ async fn window(
     (rep, results)
 }
 
+/// `GET <coordinator>/v1/cadence`; a 404 is a coordinator from before the
+/// cadence was configurable, on [`Cadence::DEFAULT`].
+pub async fn fetch_cadence(coordinator: &str) -> Result<Cadence> {
+    let resp = reqwest::get(format!("{coordinator}/v1/cadence"))
+        .await
+        .context("GET /v1/cadence")?;
+    if resp.status() == reqwest::StatusCode::NOT_FOUND {
+        return Ok(Cadence::DEFAULT);
+    }
+    let c: Cadence = resp
+        .error_for_status()
+        .context("GET /v1/cadence")?
+        .json()
+        .await
+        .context("GET /v1/cadence: not a cadence")?;
+    c.validate().context("GET /v1/cadence")?;
+    Ok(c)
+}
+
 /// Runs `p.windows` windows against `coordinator` (a base URL). `before_window`
 /// runs first for each window, e.g. to advance a mock chain's slot.
 pub async fn run(
@@ -303,5 +325,22 @@ impl std::fmt::Display for Report {
         writeln!(f, "ingest latency      {}", self.ingest)?;
         writeln!(f, "time to threshold   {}", self.time_to_threshold)?;
         write!(f, "time to Latest      {}", self.time_to_latest)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_follow_params_window() {
+        let p = Params {
+            window: 128,
+            base_slot: 6400,
+            ..Params::new(1, 3)
+        };
+        let slots: Vec<_> = (0..3).map(|w| p.window_slot(w)).collect();
+        assert_eq!(slots, [6400, 6528, 6656]);
+        assert_eq!(Params::new(1, 1).window, 64);
     }
 }

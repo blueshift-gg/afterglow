@@ -6,15 +6,6 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Slots per checkpoint window, starting at genesis.
-pub const WINDOW: u64 = 64;
-
-/// On a direct edge of the rooted chain, the parent is the last produced
-/// block of its window exactly when the child is in a later window.
-pub fn closes_window(parent: u64, child: u64) -> bool {
-    parent / WINDOW < child / WINDOW
-}
-
 /// The smallest window a sidecar or coordinator accepts: below it, the
 /// verifier's load grows quickly.
 pub const MIN_WINDOW: u64 = 32;
@@ -218,7 +209,8 @@ mod tests {
     fn default_matches_the_old_rule() {
         let c = Cadence::DEFAULT;
         for (p, ch) in [(62, 65), (63, 64), (0, 63), (127, 130), (60, 61)] {
-            assert_eq!(c.closes_window(p, ch), closes_window(p, ch), "{p}->{ch}");
+            // The rule before the cadence: windows of 64 from genesis.
+            assert_eq!(c.closes_window(p, ch), p / 64 < ch / 64, "{p}->{ch}");
         }
         assert_eq!(c.window_start(130), 128);
         assert_eq!(c.window_end(130), 192);

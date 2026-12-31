@@ -10,7 +10,7 @@ use afterglow_core::api::{
     AttestationAccepted, AttestationPost, CheckpointEvent, CheckpointState, CheckpointStatus,
     LatestResponse,
 };
-use afterglow_core::{Attestation, Cadence, Change, CANDIDATE_LIFETIME, WINDOW};
+use afterglow_core::{Attestation, Cadence, Change, CANDIDATE_LIFETIME};
 use axum::body::Body;
 use axum::extract::ConnectInfo;
 use axum::http::{Request, StatusCode};
@@ -195,7 +195,8 @@ async fn rejects_older_than_candidate_lifetime() {
         .unwrap();
     // Far ahead of the tip is refused too.
     assert_eq!(
-        e.accept(post(&e.vals[1], TIP + WINDOW + 1, 1)).await,
+        e.accept(post(&e.vals[1], TIP + crate::ingest::MAX_LEAD_SLOTS + 1, 1))
+            .await,
         Err(Reject::TooNew)
     );
 }

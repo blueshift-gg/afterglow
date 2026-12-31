@@ -1,7 +1,7 @@
 //! `afterglow-firedancer`: the Afterglow sidecar for a Firedancer validator.
-//! Signs each 64-slot window's rooted checkpoint, read by `afterglow-fd-tap`
-//! from the validator's shared memory, with the validator's Falcon-512 key
-//! and posts it to the Afterglow coordinator. Also `check`, `status` and
+//! Signs each window's rooted checkpoint (on the coordinator's cadence),
+//! read by `afterglow-fd-tap` from the validator's shared memory, with the
+//! validator's Falcon-512 key and posts it to the Afterglow coordinator. Also `check`, `status` and
 //! the key commands.
 
 mod config;

@@ -1,7 +1,7 @@
 //! `afterglow-agave`: the Afterglow sidecar for an Agave validator. Signs
-//! each 64-slot window's finalized checkpoint, read from the node's own
-//! JSON-RPC, with the validator's Falcon-512 key and posts it to the
-//! Afterglow coordinator. Also `check`, `status` and the key commands.
+//! each window's finalized checkpoint (on the coordinator's cadence), read
+//! from the node's own JSON-RPC, with the validator's Falcon-512 key and
+//! posts it to the Afterglow coordinator. Also `check`, `status` and the key commands.
 
 mod config;
 
