@@ -181,7 +181,7 @@ The F part of the secret key is not read (not needed for h).
 since no separate public file exists. They already run as the service
 user (`sudo -u afterglow …`) in the README and runbooks; that becomes a
 documented requirement, rather than adding a public-key config field
-(Claude's call, 9). Raw keys with a `.pub` behave as today.
+(a design call, 9). Raw keys with a `.pub` behave as today.
 
 ### 5.6 `status`
 
@@ -266,7 +266,7 @@ memory access that depends on undefined data. Runs in CI on Linux
   lines of the Valgrind client-request ABI), and how CI installs it.
 - Exact wording of messages and the README text.
 
-## 9. Calls Claude made (for Dean to check)
+## 9. Design calls (for Dean to check)
 
 - Raw keys without `.pub` load by deriving; raw pairs are cross-checked
   against the derivation.
