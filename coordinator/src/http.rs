@@ -383,6 +383,13 @@ async fn get_boot<C: Chain>(AxState(app): AxState<Arc<App<C>>>) -> Json<BootId> 
     })
 }
 
+/// The configured cadence, from memory: no RPC, no lock.
+async fn get_cadence<C: Chain>(
+    AxState(app): AxState<Arc<App<C>>>,
+) -> Json<afterglow_core::Cadence> {
+    Json(app.state.cadence())
+}
+
 async fn metrics<C: Chain>(AxState(app): AxState<Arc<App<C>>>) -> Response {
     let n = app.state.lock().candidates.len() as u64;
     app.state.metrics.candidates.store(n, Relaxed);
@@ -430,7 +437,7 @@ pub async fn serve_until(
 
 /// Every route of [`router`] as `(method, path)`: the one list the router
 /// is built from and the OpenAPI document is checked against.
-pub const ROUTES: [(&str, &str); 9] = [
+pub const ROUTES: [(&str, &str); 10] = [
     ("get", "/health"),
     ("get", "/metrics"),
     ("post", "/v1/attestations"),
@@ -438,6 +445,7 @@ pub const ROUTES: [(&str, &str); 9] = [
     ("post", "/v1/key-actions"),
     ("get", "/v1/latest"),
     ("get", "/v1/boot"),
+    ("get", "/v1/cadence"),
     ("get", "/v1/checkpoints/{slot}"),
     ("get", "/v1/stream"),
 ];
@@ -451,6 +459,7 @@ fn handler<C: Chain>(method: &str, path: &str) -> axum::routing::MethodRouter<Ar
         ("post", "/v1/key-actions") => post(post_key_action::<C>),
         ("get", "/v1/latest") => get(get_latest::<C>),
         ("get", "/v1/boot") => get(get_boot::<C>),
+        ("get", "/v1/cadence") => get(get_cadence::<C>),
         ("get", "/v1/checkpoints/{slot}") => get(get_checkpoint::<C>),
         ("get", "/v1/stream") => get(crate::stream::stream::<C>),
         _ => unreachable!("ROUTES lists {method} {path} without a handler"),

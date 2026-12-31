@@ -97,6 +97,12 @@ impl std::fmt::Display for CadenceError {
 
 impl std::error::Error for CadenceError {}
 
+impl Default for Cadence {
+    fn default() -> Self {
+        Cadence::DEFAULT
+    }
+}
+
 impl Cadence {
     /// Windows of 64 slots from genesis: the cadence before it was
     /// configurable, and the one a coordinator without `/v1/cadence` uses.

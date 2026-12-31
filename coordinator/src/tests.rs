@@ -10,7 +10,7 @@ use afterglow_core::api::{
     AttestationAccepted, AttestationPost, CheckpointEvent, CheckpointState, CheckpointStatus,
     LatestResponse,
 };
-use afterglow_core::{Attestation, CANDIDATE_LIFETIME, WINDOW};
+use afterglow_core::{Attestation, Cadence, Change, CANDIDATE_LIFETIME, WINDOW};
 use axum::body::Body;
 use axum::extract::ConnectInfo;
 use axum::http::{Request, StatusCode};
@@ -527,7 +527,7 @@ async fn signer_under_an_older_counter_is_not_a_duplicate() {
     let c = &g.candidates[&(TIP, r_key(&a))];
     assert_eq!(c.signers.len(), 1);
     assert_eq!(Some(c.signers[&0].generation), g.cached_generation(&v.vote));
-    assert_eq!(g.vote_windows[&(v.vote, TIP / 64)].len(), 1);
+    assert_eq!(g.vote_windows[&(v.vote, TIP / 64 * 64)].len(), 1);
 }
 
 #[tokio::test]
@@ -711,7 +711,62 @@ async fn third_candidate_per_vote_per_window_rejected() {
     e.accept(post(v, w + 64, 5)).await.unwrap();
 }
 
+/// A vote's two-candidate allowance is per window of the coordinator's
+/// cadence: 4991, 4950 and 4900 are one 128-slot window (4864..4992), though
+/// under 64 they would be two.
+#[tokio::test]
+async fn candidate_cap_counts_windows_of_the_cadence() {
+    let mut e = Env::new(&[3, 1]);
+    e.state = State::new(StateConfig {
+        cadence: Cadence {
+            window: 128,
+            from_slot: 0,
+            next: None,
+        },
+        ..test_config()
+    });
+    let v = &e.vals[0];
+    e.accept(post(v, 4991, 1)).await.unwrap();
+    e.accept(post(v, 4950, 2)).await.unwrap();
+    assert_eq!(
+        e.accept(post(v, 4900, 3)).await,
+        Err(Reject::TooManyCandidates)
+    );
+}
+
 // ---------------------------------------------------------------- HTTP
+
+/// `GET /v1/cadence` is the configured schedule, `next` included, before and
+/// after the switch.
+#[tokio::test]
+async fn cadence_endpoint_serves_the_configured_schedule() {
+    let Env { chain, .. } = Env::new(&[1]);
+    let cadence = Cadence {
+        window: 64,
+        from_slot: 0,
+        next: Some(Change {
+            window: 128,
+            from_slot: 5120,
+        }),
+    };
+    let state = State::new(StateConfig {
+        cadence,
+        ..test_config()
+    });
+    let app = Arc::new(App {
+        state,
+        chain,
+        payer: None,
+    });
+    let r = router(app.clone());
+    let want = serde_json::json!({"window": 64, "from_slot": 0, "next": {"window": 128, "from_slot": 5120}});
+    assert_eq!(
+        call(&r, get("/v1/cadence")).await,
+        (StatusCode::OK, want.clone())
+    );
+    app.chain.with(|c| c.slot = 5200);
+    assert_eq!(call(&r, get("/v1/cadence")).await, (StatusCode::OK, want));
+}
 
 async fn call(app: &axum::Router, req: Request<Body>) -> (StatusCode, serde_json::Value) {
     let mut req = req;
@@ -2733,7 +2788,7 @@ async fn openapi_documents_every_route() {
         .map(|(m, p)| (m.to_string(), p.to_string()))
         .collect();
     assert_eq!(documented, routes);
-    assert_eq!(routes.len(), 9);
+    assert_eq!(routes.len(), 10);
     let info = doc["info"]["description"].as_str().unwrap();
     assert!(info.contains("60%") && info.contains("sidecar"));
 }

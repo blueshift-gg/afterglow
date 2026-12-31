@@ -9,7 +9,7 @@ use std::time::Instant;
 use afterglow::{FALCON_SIG_LEN, MESSAGE_LEN};
 use afterglow_client::quorum::signature_valid;
 use afterglow_core::api::{AttestationPost, CheckpointState};
-use afterglow_core::{Attestation, CANDIDATE_LIFETIME, MESSAGE_HEADER, WINDOW};
+use afterglow_core::{Attestation, CANDIDATE_LIFETIME, MESSAGE_HEADER};
 use sha2::{Digest, Sha256};
 use solana_pubkey::Pubkey;
 
@@ -30,7 +30,7 @@ pub enum Reject {
     SlotMismatch,
     /// More than `CANDIDATE_LIFETIME` slots behind the tip.
     TooOld,
-    /// More than `WINDOW` slots ahead of the tip.
+    /// More than `MAX_LEAD_SLOTS` slots ahead of the tip.
     TooNew,
     /// Not after the onchain `Latest` slot.
     NotNewerThanLatest,
@@ -117,6 +117,11 @@ pub async fn accept(
     r
 }
 
+/// A checkpoint is a finalized slot, so a post can be ahead of the
+/// coordinator's processed tip only by RPC lag: up to this many slots. Not a
+/// cadence.
+pub const MAX_LEAD_SLOTS: u64 = 64;
+
 fn unavailable(e: anyhow::Error) -> Reject {
     tracing::warn!("rpc: {e:#}");
     Reject::ChainUnavailable
@@ -147,7 +152,7 @@ async fn check_and_store(
         return Err(Reject::TooOld);
     }
     // A checkpoint is a finalized slot: ahead of our tip only by RPC lag.
-    if slot > tip.slot.saturating_add(WINDOW) {
+    if slot > tip.slot.saturating_add(MAX_LEAD_SLOTS) {
         return Err(Reject::TooNew);
     }
     if tip.latest.is_some_and(|l| slot <= l.slot) {
@@ -182,7 +187,7 @@ async fn check_and_store(
 
     // Cheap checks before verifying: a repeat, or one candidate too many.
     let key: CandidateKey = (slot, Sha256::digest(message).into());
-    let window = slot / WINDOW;
+    let window = state.cadence().window_start(slot);
     if let Some(done) = state.lock().admit(&key, rank, vote, window, Some(&sig)) {
         return done;
     }
