@@ -45,6 +45,10 @@ pub const GAP_FILL_EVERY: Duration = Duration::from_secs(30);
 /// (websockets can drop without a close frame).
 pub const SILENCE: Duration = Duration::from_secs(60);
 pub const SNAPSHOT_EVERY: Duration = Duration::from_secs(60);
+/// How often the key snapshot also reads unstaked vote accounts' keys (the
+/// minute snapshots read staked ones, the stake sets' and the last
+/// snapshot's).
+pub const FULL_SCAN_EVERY: Duration = Duration::from_secs(30 * 60);
 /// Checkpoints re-derived per store read.
 pub const DERIVE_BATCH: u32 = 200;
 /// `getTransaction` calls in flight during a gap fill.
@@ -135,6 +139,8 @@ pub struct Indexer<C> {
     /// The last key snapshot, until a gap fill passes its slot and its
     /// baselines are seeded.
     unseeded: Mutex<Option<KeySnapshot>>,
+    /// When a key snapshot last read every vote account.
+    full_scan_at: Mutex<Option<tokio::time::Instant>>,
 }
 
 impl<C: Chain> Indexer<C> {
@@ -168,6 +174,7 @@ impl<C: Chain> Indexer<C> {
             keys,
             schedule,
             unseeded: Mutex::new(None),
+            full_scan_at: Mutex::new(None),
         })
     }
 
@@ -270,14 +277,20 @@ impl<C: Chain> Indexer<C> {
     }
 
     /// Reads the `FalconKey` account of every known vote account into
-    /// [`Self::keys`], and keeps the snapshot for [`Self::seed`]. Known: what
-    /// `getVoteAccounts` lists, every vote in a stored stake set, and every
-    /// vote of the last snapshot (so a key stays visible after its vote
-    /// account leaves RPC's list). A key whose vote account is in none of
-    /// these has no stake to report.
+    /// [`Self::keys`], and keeps the snapshot for [`Self::seed`]. Known: the
+    /// staked ones `getVoteAccounts` lists (every one, unstaked included, at
+    /// most every [`FULL_SCAN_EVERY`]: thousands on devnet), every vote in a
+    /// stored stake set, and every vote of the last snapshot (so a key stays
+    /// visible after its vote account leaves RPC's list).
     pub async fn snapshot_keys(&self) -> Result<()> {
+        let now = tokio::time::Instant::now();
+        let full = self
+            .full_scan_at
+            .lock()
+            .unwrap()
+            .is_none_or(|at| now.duration_since(at) >= FULL_SCAN_EVERY);
         let mut votes: std::collections::BTreeSet<Pubkey> =
-            self.chain.vote_accounts().await?.into_iter().collect();
+            self.chain.vote_accounts(full).await?.into_iter().collect();
         for epoch in self.store.stake_set_epochs().await? {
             if let Some(set) = self.store.stake_set(epoch).await? {
                 votes.extend(set.entries.iter().map(|(v, _)| *v));
@@ -288,6 +301,9 @@ impl<C: Chain> Indexer<C> {
         }
         let votes: Vec<Pubkey> = votes.into_iter().collect();
         let (slot, accounts) = self.chain.falcon_keys(&votes).await?;
+        if full {
+            *self.full_scan_at.lock().unwrap() = Some(now);
+        }
         let snap = parse_keys(slot, &accounts);
         *self.unseeded.lock().unwrap() = Some(snap.clone());
         *self.keys.write().unwrap() = Some(snap);
@@ -747,7 +763,7 @@ mod tests {
             pending_epoch: None,
             counter: 1,
         };
-        chain.0.lock().unwrap().votes = vec![listed, dropped];
+        chain.0.lock().unwrap().votes = vec![(listed, 1), (dropped, 1)];
         chain.0.lock().unwrap().stake_sets = vec![stake_data(2, &[(staked, 10)])];
         chain.0.lock().unwrap().keys = (
             50,
@@ -777,9 +793,59 @@ mod tests {
         want.sort();
         assert_eq!(found(&ix), want);
         // `dropped` leaves getVoteAccounts: still read, from the last snapshot.
-        chain.0.lock().unwrap().votes = vec![listed];
+        chain.0.lock().unwrap().votes = vec![(listed, 1)];
         ix.snapshot_keys().await.unwrap();
         assert_eq!(found(&ix), want);
+    }
+
+    /// Each minute reads only staked vote accounts (with the stake sets and
+    /// the last snapshot); every [`FULL_SCAN_EVERY`] it reads them all, so a
+    /// public RPC is not flooded (devnet has thousands of unstaked ones).
+    #[tokio::test(start_paused = true)]
+    async fn unstaked_vote_accounts_are_read_every_half_hour() {
+        let chain = Arc::new(FakeChain::new());
+        let (staked, unstaked, later) = (pk(1), pk(2), pk(3));
+        let st = KeyState {
+            registered_slot: 5,
+            bls_recovery: true,
+            pending_epoch: None,
+            counter: 1,
+        };
+        chain.0.lock().unwrap().votes = vec![(staked, 5), (unstaked, 0)];
+        chain.0.lock().unwrap().keys = (
+            50,
+            vec![falcon_key_data(&staked, st), falcon_key_data(&unstaked, st)],
+        );
+        let (_store, ix) = setup(chain.clone(), 0).await;
+        let has = |ix: &Indexer<FakeChain>, v: &Pubkey| {
+            ix.keys
+                .read()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .keys
+                .contains_key(v)
+        };
+        // The first snapshot reads every vote account.
+        ix.snapshot_keys().await.unwrap();
+        assert!(has(&ix, &staked) && has(&ix, &unstaked));
+        // An unstaked validator registers: not read by the minute snapshots...
+        chain.0.lock().unwrap().votes.push((later, 0));
+        chain
+            .0
+            .lock()
+            .unwrap()
+            .keys
+            .1
+            .push(falcon_key_data(&later, st));
+        tokio::time::advance(Duration::from_secs(60)).await;
+        ix.snapshot_keys().await.unwrap();
+        assert!(!has(&ix, &later));
+        assert!(has(&ix, &unstaked), "kept from the last snapshot");
+        // ...until the next full read.
+        tokio::time::advance(FULL_SCAN_EVERY).await;
+        ix.snapshot_keys().await.unwrap();
+        assert!(has(&ix, &later));
     }
 
     #[tokio::test]
@@ -816,7 +882,7 @@ mod tests {
             pending_epoch: None,
             counter: 1,
         };
-        chain.0.lock().unwrap().votes = vec![old, quiet, new];
+        chain.0.lock().unwrap().votes = vec![(old, 1), (quiet, 1), (new, 1)];
         chain.0.lock().unwrap().keys = (
             190,
             vec![

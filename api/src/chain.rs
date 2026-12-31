@@ -57,9 +57,9 @@ pub trait Chain: Send + Sync + 'static {
     /// Data of the epoch-stakes `current` and `previous` accounts (those
     /// that exist).
     async fn stake_sets(&self) -> Result<Vec<Vec<u8>>>;
-    /// Every vote account `getVoteAccounts` lists, unstaked and delinquent
-    /// ones included.
-    async fn vote_accounts(&self) -> Result<Vec<Pubkey>>;
+    /// The vote accounts `getVoteAccounts` lists with activated stake, or
+    /// with `unstaked`, every one (thousands on devnet).
+    async fn vote_accounts(&self, unstaked: bool) -> Result<Vec<Pubkey>>;
     /// The `FalconKey` accounts of `votes` that exist (read at their PDAs:
     /// `getProgramAccounts` is gone in Agave 5.0), with the slot they were
     /// read at.
@@ -262,11 +262,12 @@ impl Chain for RpcChain {
             .collect()
     }
 
-    async fn vote_accounts(&self) -> Result<Vec<Pubkey>> {
+    async fn vote_accounts(&self, unstaked: bool) -> Result<Vec<Pubkey>> {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct Vote {
             vote_pubkey: String,
+            activated_stake: u64,
         }
         #[derive(Deserialize)]
         struct Status {
@@ -276,12 +277,13 @@ impl Chain for RpcChain {
         let r: Status = self
             .call(
                 "getVoteAccounts",
-                json!([{"commitment": "finalized", "keepUnstakedDelinquents": true}]),
+                json!([{"commitment": "finalized", "keepUnstakedDelinquents": unstaked}]),
             )
             .await?;
         r.current
             .iter()
             .chain(&r.delinquent)
+            .filter(|v| unstaked || v.activated_stake > 0)
             .map(|v| {
                 v.vote_pubkey
                     .parse()
@@ -302,7 +304,10 @@ impl Chain for RpcChain {
             .collect();
         let mut slot = 0u64;
         let mut data = Vec::new();
-        for batch in addrs.chunks(MULTIPLE_ACCOUNTS) {
+        for (i, batch) in addrs.chunks(MULTIPLE_ACCOUNTS).enumerate() {
+            if i > 0 {
+                tokio::time::sleep(BATCH_GAP).await;
+            }
             let mut config = json!({"encoding": "base64", "commitment": "finalized"});
             if slot > 0 {
                 config["minContextSlot"] = slot.into();
@@ -325,6 +330,10 @@ impl Chain for RpcChain {
 
 /// Addresses per `getMultipleAccounts`: the RPC limit.
 pub const MULTIPLE_ACCOUNTS: usize = 100;
+
+/// Pause between `getMultipleAccounts` batches: public RPC allows about 40
+/// calls of one method per 10 s.
+pub const BATCH_GAP: Duration = Duration::from_millis(300);
 
 /// How often the websocket is pinged, so a quiet cluster still shows the
 /// connection alive (the pong is a frame) and a dead one fails a write.
@@ -419,8 +428,8 @@ pub mod fake {
         pub txs: Vec<RpcTransaction>,
         pub slot: u64,
         pub stake_sets: Vec<Vec<u8>>,
-        /// What `getVoteAccounts` lists.
-        pub votes: Vec<Pubkey>,
+        /// What `getVoteAccounts` lists, with each one's activated stake.
+        pub votes: Vec<(Pubkey, u64)>,
         /// Every `FalconKey` account on the fake chain; `falcon_keys` returns
         /// those of the votes asked for.
         pub keys: (u64, Vec<Vec<u8>>),
@@ -503,8 +512,13 @@ pub mod fake {
             Ok(self.0.lock().unwrap().stake_sets.clone())
         }
 
-        async fn vote_accounts(&self) -> Result<Vec<Pubkey>> {
-            Ok(self.0.lock().unwrap().votes.clone())
+        async fn vote_accounts(&self, unstaked: bool) -> Result<Vec<Pubkey>> {
+            let g = self.0.lock().unwrap();
+            Ok(g.votes
+                .iter()
+                .filter(|(_, stake)| unstaked || *stake > 0)
+                .map(|(v, _)| *v)
+                .collect())
         }
 
         async fn falcon_keys(&self, votes: &[Pubkey]) -> Result<(u64, Vec<Vec<u8>>)> {
