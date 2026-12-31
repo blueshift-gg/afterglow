@@ -92,8 +92,10 @@ not kept); they are older than the switch and expire within 448 slots, and
 - The finalizer is unchanged.
 
 **Sidecar.**
-- Fetches `GET /v1/cadence` at the start of each session and every 5
-  minutes. A `404` (a coordinator older than this) means the default
+- Fetches `GET /v1/cadence` at the start of each session, when the
+  coordinator restarts (a new boot id) and every minute (amended after the
+  final review: 5 minutes was one refresh per 1,500-slot notice at 200 ms
+  slots). A `404` (a coordinator older than this) means the default
   cadence, 64 from genesis. Until it has one that passes the bounds and rules, it signs
   nothing (and says so in its log and in `check`). A failed fetch keeps the
   last accepted cadence; an answer outside the bounds is logged at error

@@ -3,7 +3,8 @@
 //!
 //! Every sidecar pointed at one coordinator signs on its cadence, so their
 //! signatures land on the same slots. A sidecar fetches it at the start of
-//! each session and every [`REFRESH_EVERY`], and signs nothing until it has
+//! each session, when the coordinator restarts (a new boot id) and every
+//! [`REFRESH_EVERY`], and signs nothing until it has
 //! one. A cadence outside the bounds `afterglow_core` sets is refused, so a
 //! coordinator cannot make validators sign every slot.
 
@@ -16,8 +17,10 @@ use tokio::sync::{watch, Notify};
 
 use crate::commands::redact_url;
 
-/// How often the cadence is fetched again, besides each new session.
-pub const REFRESH_EVERY: Duration = Duration::from_secs(300);
+/// How often the cadence is fetched again, besides each new session and
+/// each coordinator restart: a change announced with the minimum notice
+/// (1,500 slots, 300 s at 200 ms slots) is seen within a few tries.
+pub const REFRESH_EVERY: Duration = Duration::from_secs(60);
 
 /// `GET <coordinator>/v1/cadence`, validated. A 404 is a coordinator from
 /// before the cadence was configurable: [`Cadence::DEFAULT`].
@@ -213,6 +216,18 @@ mod tests {
             async move { rx.borrow().is_some_and(|c| c.window == 256) }
         })
         .await;
+    }
+
+    /// A change announced with the minimum notice reaches a sidecar through
+    /// several refreshes even at 200 ms slots, with fetches failing for a
+    /// while.
+    #[test]
+    fn refreshes_fit_in_the_notice() {
+        let notice = Duration::from_millis(200) * afterglow_core::MIN_NOTICE_SLOTS as u32;
+        assert!(
+            notice >= REFRESH_EVERY * 4,
+            "{notice:?} vs {REFRESH_EVERY:?}"
+        );
     }
 
     #[test]

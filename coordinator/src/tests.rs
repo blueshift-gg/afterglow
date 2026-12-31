@@ -329,7 +329,8 @@ async fn stale_key_is_refetched_and_old_key_signers_dropped() {
         let g = e.state.lock();
         // It was the candidate's only signer, so the candidate went too.
         assert!(!g.candidates.contains_key(&(TIP, r_key(&a))));
-        assert!(!g.vote_windows.contains_key(&(v.vote, TIP / 64)));
+        let window = Cadence::DEFAULT.window_start(TIP);
+        assert!(!g.vote_windows.contains_key(&(v.vote, window)));
     }
     // The validator's real post (key B) for the same message is stored.
     let with_b = post_with(v, &a, &GENESIS, &b.sk);
@@ -531,7 +532,10 @@ async fn signer_under_an_older_counter_is_not_a_duplicate() {
     let c = &g.candidates[&(TIP, r_key(&a))];
     assert_eq!(c.signers.len(), 1);
     assert_eq!(Some(c.signers[&0].generation), g.cached_generation(&v.vote));
-    assert_eq!(g.vote_windows[&(v.vote, TIP / 64 * 64)].len(), 1);
+    assert_eq!(
+        g.vote_windows[&(v.vote, Cadence::DEFAULT.window_start(TIP))].len(),
+        1
+    );
 }
 
 #[tokio::test]
@@ -690,7 +694,8 @@ async fn two_messages_same_slot_are_separate_candidates() {
 async fn third_candidate_per_vote_per_window_rejected() {
     let e = Env::new(&[1]);
     let v = &e.vals[0];
-    // The window is slot / 64, from the attestation's own slot: these are
+    // The window (of the default cadence, 64 slots from 0) is the
+    // attestation's own slot's, not the tip's: these are
     // all in window 77 (4928..=4991), an earlier window than the tip's (78).
     let w = 77 * 64;
     e.accept(post(v, w, 1)).await.unwrap();
@@ -2972,6 +2977,16 @@ fn classify_beyond_newest_is_not_yet_closed() {
     assert_eq!(
         classify(&[], 127, &Cadence::DEFAULT),
         Checkpointness::NotYetClosed
+    );
+}
+
+/// Older than the oldest entry: past the coordinator's horizon (its RPC
+/// nodes may disagree on the tip), so too old, never "not a checkpoint".
+#[test]
+fn classify_before_the_oldest_entry_is_too_old() {
+    assert_eq!(
+        classify(&entries(&[100, 101, 200]), 63, &Cadence::DEFAULT),
+        Checkpointness::BeforeHorizon
     );
 }
 

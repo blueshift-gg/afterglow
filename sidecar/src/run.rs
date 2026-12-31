@@ -461,8 +461,10 @@ where
     // Beside the slot record (`<vote>.slot`), so a restart can still re-post
     // what it signed before.
     let store = cfg.falcon_key.with_file_name(format!("{vote}.posts.json"));
+    let mut cadence = CadenceHandle::spawn(reqwest::Client::new(), cfg.coordinator.clone());
     let mut poster = Poster::new(&cfg.coordinator, tip_rx, metrics.clone())
         .with_lock_command(lock_command)
+        .with_restart_notify(cadence.refresh.clone())
         .with_store(store);
     // What was still retrying when the last run ended goes out again now,
     // whether or not the coordinator restarted.
@@ -470,7 +472,6 @@ where
     tracing::info!(%vote, coordinator = %cfg.coordinator, "{} running", client.binary());
 
     // SIGTERM is what `systemctl stop` sends.
-    let mut cadence = CadenceHandle::spawn(reqwest::Client::new(), cfg.coordinator.clone());
     let mut term = signal(SignalKind::terminate()).context("SIGTERM handler")?;
     let result = tokio::select! {
         r = run_loop(&mut source, &signer, &mut mark, &mut poster, &tip_tx, &metrics, &mut cadence) => r,

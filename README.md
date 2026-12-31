@@ -164,7 +164,7 @@ at `GET /v1/cadence`: `{window, from_slot, next}`, windows of `window` slots
 counted from `from_slot`, and at most one scheduled change `next = {window,
 from_slot}` (announced at least 1,500 slots ahead, on a window boundary).
 Windows are 32 to 4,096 slots. A sidecar fetches it when it starts, at each
-new session and every 5 minutes, signs nothing until it has one, refuses one
+new session, when the coordinator restarts (a new boot id) and every minute, signs nothing until it has one, refuses one
 out of bounds, and treats a 404 (an older coordinator) as 64 slots from 0.
 The coordinator verifies only the cadence's checkpoints: it refuses any
 other slot from its cached `SlotHashes` before looking at the signature.

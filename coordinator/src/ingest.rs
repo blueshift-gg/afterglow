@@ -138,6 +138,9 @@ pub enum Checkpointness {
     /// The newest entry, or newer: the block closing its window is not
     /// visible yet.
     NotYetClosed,
+    /// Older than the oldest entry: beyond what this coordinator can judge.
+    /// (Its tip and its `SlotHashes` may come from different RPC nodes.)
+    BeforeHorizon,
 }
 
 /// `entries` are `SlotHashes`, newest first, so each entry's child is the
@@ -148,6 +151,9 @@ pub fn classify(entries: &[(u64, [u8; 32])], slot: u64, cadence: &Cadence) -> Ch
     };
     if slot >= newest {
         return Checkpointness::NotYetClosed;
+    }
+    if entries.last().is_some_and(|&(oldest, _)| slot < oldest) {
+        return Checkpointness::BeforeHorizon;
     }
     // Newest first: descending slots.
     match entries.binary_search_by(|(s, _)| slot.cmp(s)) {
@@ -212,6 +218,7 @@ async fn check_and_store(
             Checkpointness::Checkpoint => {}
             Checkpointness::NotACheckpoint => return Err(Reject::NotACheckpoint),
             Checkpointness::NotYetClosed => return Err(Reject::NotYetClosed),
+            Checkpointness::BeforeHorizon => return Err(Reject::TooOld),
         }
     }
 
