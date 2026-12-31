@@ -250,6 +250,12 @@ pub struct StateConfig {
     /// The checkpoint cadence announced at `GET /v1/cadence`; a vote's
     /// candidate allowance is per window of it.
     pub cadence: Cadence,
+    /// Refuse posts whose slot is not a checkpoint of `cadence` (from
+    /// `SlotHashes`). Always on in a deployment; off only for fakes that
+    /// post arbitrary slots (tests, loadgen).
+    pub check_checkpoints: bool,
+    /// How long a fetched `SlotHashes` is reused.
+    pub slot_hashes_ttl: Duration,
 }
 
 impl Default for StateConfig {
@@ -273,9 +279,14 @@ impl Default for StateConfig {
             balance_ttl: Duration::from_secs(5),
             low_balance_lamports: 1_000_000_000,
             cadence: Cadence::DEFAULT,
+            check_checkpoints: true,
+            slot_hashes_ttl: Duration::from_secs(2),
         }
     }
 }
+
+/// `SlotHashes` entries, newest first.
+pub type SlotHashes = Arc<Vec<(u64, [u8; 32])>>;
 
 pub struct State {
     inner: Arc<Mutex<Inner>>,
@@ -293,6 +304,9 @@ pub struct State {
     pub finalizing: tokio::sync::Mutex<()>,
     /// Held by the tip or stake-set fetch in flight.
     fetching: tokio::sync::Mutex<()>,
+    /// The last `SlotHashes` read and when, and the fetch in flight.
+    slot_hashes: Mutex<Option<(Instant, SlotHashes)>>,
+    slot_hashes_fetching: tokio::sync::Mutex<()>,
     /// The payer's balance: when it was last asked for, and the last answer.
     balance: tokio::sync::Mutex<(Option<Instant>, Option<u64>)>,
     pub metrics: Metrics,
@@ -314,6 +328,39 @@ impl State {
         self.cfg.cadence
     }
 
+    /// Whether posts must be checkpoints of the cadence.
+    pub fn checks_checkpoints(&self) -> bool {
+        self.cfg.check_checkpoints
+    }
+
+    /// The cluster's finalized `SlotHashes`, newest first, reused for
+    /// `slot_hashes_ttl`. One fetch at a time: the rest use the last one, or
+    /// wait for the first, so a burst of posts costs one RPC call.
+    pub async fn slot_hashes(&self, chain: &impl Chain) -> Result<SlotHashes> {
+        let fresh = |at: &Instant| at.elapsed() < self.cfg.slot_hashes_ttl;
+        let cached = self.slot_hashes.lock().unwrap().clone();
+        if let Some((_, h)) = cached.as_ref().filter(|(at, _)| fresh(at)) {
+            return Ok(h.clone());
+        }
+        let _one = match (self.slot_hashes_fetching.try_lock(), &cached) {
+            (Ok(g), _) => g,
+            (Err(_), Some((_, h))) => return Ok(h.clone()),
+            (Err(_), None) => self.slot_hashes_fetching.lock().await,
+        };
+        if let Some((_, h)) = self
+            .slot_hashes
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|(at, _)| fresh(at))
+        {
+            return Ok(h.clone());
+        }
+        let h: SlotHashes = Arc::new(chain.slot_hashes().await?);
+        *self.slot_hashes.lock().unwrap() = Some((Instant::now(), h.clone()));
+        Ok(h)
+    }
+
     pub fn new(cfg: StateConfig) -> Self {
         let inner = Arc::new(Mutex::new(Inner {
             cadence: cfg.cadence,
@@ -333,6 +380,8 @@ impl State {
             paid_limiter: RateLimiter::new(cfg.paid_rate.0, cfg.paid_rate.1),
             finalizing: tokio::sync::Mutex::new(()),
             fetching: tokio::sync::Mutex::new(()),
+            slot_hashes: Mutex::new(None),
+            slot_hashes_fetching: tokio::sync::Mutex::new(()),
             balance: tokio::sync::Mutex::new((None, None)),
             cfg,
             metrics: Metrics::default(),

@@ -79,12 +79,13 @@ impl Reject {
         match self {
             Reject::BadEncoding | Reject::SlotMismatch => StatusCode::BAD_REQUEST,
             // The coordinator's RPC node may only be behind: sidecars retry 425.
-            Reject::TooNew => StatusCode::TOO_EARLY,
+            Reject::TooNew | Reject::NotYetClosed => StatusCode::TOO_EARLY,
             Reject::WrongGenesis
             | Reject::TooOld
             | Reject::NotNewerThanLatest
             | Reject::BadSignature
-            | Reject::TooManyCandidates => StatusCode::UNPROCESSABLE_ENTITY,
+            | Reject::TooManyCandidates
+            | Reject::NotACheckpoint => StatusCode::UNPROCESSABLE_ENTITY,
             Reject::NotStaked | Reject::NotRegistered => StatusCode::NOT_FOUND,
             Reject::NoStakeSet | Reject::ChainUnavailable | Reject::KeyChanged => {
                 StatusCode::SERVICE_UNAVAILABLE
@@ -110,7 +111,14 @@ impl Reject {
             Reject::NotRegistered => "vote account has no Falcon key eligible at this checkpoint",
             Reject::BadSignature => "signature does not verify against the registered Falcon key",
             Reject::TooManyCandidates => {
-                "vote already signed 2 other candidates in this 64-slot window"
+                "vote already signed 2 other candidates in this window of the cadence"
+            }
+            Reject::NotACheckpoint => {
+                "slot is not the last block of its window on this coordinator's cadence \
+                 (GET /v1/cadence)"
+            }
+            Reject::NotYetClosed => {
+                "the block closing this slot's window is not finalized here yet; retry"
             }
             Reject::RateLimited => "rate limited; retry later",
             Reject::ChainUnavailable => "RPC unavailable; retry later",

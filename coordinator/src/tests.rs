@@ -23,7 +23,7 @@ use tower::ServiceExt;
 use crate::chain::LatestInfo;
 use crate::fake::{stake_set_data, FakeChain, KeyMeta};
 use crate::http::{router, serve_until, App};
-use crate::ingest::{accept, Accepted, Reject};
+use crate::ingest::{accept, classify, Accepted, Checkpointness, Reject};
 use crate::state::{Auth, KeyEntry, State, StateConfig, CLOSE_DELAY};
 
 const GENESIS: [u8; 32] = [7; 32];
@@ -56,6 +56,9 @@ fn test_config() -> StateConfig {
         balance_ttl: Duration::ZERO,
         paid_ip_rate: (1000, 1000),
         paid_rate: (1000, 1000),
+        // These tests post arbitrary slots on a chain with no blocks
+        // modelled; `checked` turns the check on.
+        check_checkpoints: false,
         ..StateConfig::default()
     }
 }
@@ -2921,4 +2924,163 @@ async fn docs_page_is_served_offline() {
         "{}",
         resp.status()
     );
+}
+
+// ---------------------------------------------------------------- checkpoints
+
+/// Newest-first `SlotHashes` entries for `slots` (given oldest first).
+fn entries(slots: &[u64]) -> Vec<(u64, [u8; 32])> {
+    slots.iter().rev().map(|&s| (s, [0u8; 32])).collect()
+}
+
+#[test]
+fn classify_last_block_of_window_is_a_checkpoint() {
+    let c = Cadence::DEFAULT;
+    assert_eq!(
+        classify(&entries(&[62, 63, 64]), 63, &c),
+        Checkpointness::Checkpoint
+    );
+    assert_eq!(
+        classify(&entries(&[62, 63, 64]), 62, &c),
+        Checkpointness::NotACheckpoint
+    );
+}
+
+#[test]
+fn classify_accepts_last_block_before_a_skipped_boundary() {
+    assert_eq!(
+        classify(&entries(&[60, 65]), 60, &Cadence::DEFAULT),
+        Checkpointness::Checkpoint
+    );
+}
+
+#[test]
+fn classify_newest_entry_is_not_yet_closed() {
+    assert_eq!(
+        classify(&entries(&[62, 63]), 63, &Cadence::DEFAULT),
+        Checkpointness::NotYetClosed
+    );
+}
+
+#[test]
+fn classify_beyond_newest_is_not_yet_closed() {
+    assert_eq!(
+        classify(&entries(&[62, 63]), 127, &Cadence::DEFAULT),
+        Checkpointness::NotYetClosed
+    );
+    assert_eq!(
+        classify(&[], 127, &Cadence::DEFAULT),
+        Checkpointness::NotYetClosed
+    );
+}
+
+#[test]
+fn classify_absent_older_slot_is_not_a_checkpoint() {
+    assert_eq!(
+        classify(&entries(&[60, 65]), 63, &Cadence::DEFAULT),
+        Checkpointness::NotACheckpoint
+    );
+}
+
+#[test]
+fn state_config_checks_checkpoints() {
+    assert!(StateConfig::default().check_checkpoints);
+    let env = |k: &str| (k == "RPC_URL").then(|| "http://x".to_string());
+    let cfg = crate::config::Config::from_sources(None, env).unwrap();
+    assert!(cfg.state_config().check_checkpoints);
+}
+
+/// `e` with the checkpoint check on, `cadence`, and a block at every slot of
+/// `blocks`.
+fn checked(e: &mut Env, cadence: Cadence, blocks: std::ops::RangeInclusive<u64>) {
+    e.state = State::new(StateConfig {
+        check_checkpoints: true,
+        slot_hashes_ttl: Duration::ZERO,
+        cadence,
+        ..test_config()
+    });
+    e.chain.with(|c| c.blocks = blocks.collect());
+}
+
+#[tokio::test]
+async fn non_checkpoint_slots_are_refused_before_verifying() {
+    let mut e = Env::new(&[3, 1]);
+    checked(&mut e, Cadence::DEFAULT, 4400..=5000);
+    e.accept(post(&e.vals[0], 4991, 1)).await.unwrap();
+    // A garbage signature is never looked at.
+    let mut bad = post(&e.vals[0], 4990, 1);
+    bad.signature = "00".repeat(afterglow::FALCON_SIG_LEN);
+    assert_eq!(e.accept(bad).await, Err(Reject::NotACheckpoint));
+    assert_eq!(
+        e.state.metrics.rejected[Reject::BadSignature as usize].load(Relaxed),
+        0
+    );
+    assert_eq!(
+        e.accept(post(&e.vals[0], 5000, 1)).await,
+        Err(Reject::NotYetClosed)
+    );
+}
+
+#[tokio::test]
+async fn slot_hashes_failure_is_unavailable() {
+    let mut e = Env::new(&[3, 1]);
+    checked(&mut e, Cadence::DEFAULT, 4400..=5000);
+    e.chain.with(|c| c.slot_hashes_fail = true);
+    assert_eq!(
+        e.accept(post(&e.vals[0], 4991, 1)).await,
+        Err(Reject::ChainUnavailable)
+    );
+}
+
+#[tokio::test]
+async fn slot_hashes_are_cached() {
+    let mut e = Env::new(&[3, 1]);
+    checked(&mut e, Cadence::DEFAULT, 4400..=5000);
+    e.state = State::new(StateConfig {
+        check_checkpoints: true,
+        slot_hashes_ttl: Duration::from_secs(60),
+        ..test_config()
+    });
+    e.accept(post(&e.vals[0], 4991, 1)).await.unwrap();
+    e.accept(post(&e.vals[1], 4991, 1)).await.unwrap();
+    assert_eq!(e.chain.with(|c| c.slot_hashes_fetches), 1);
+}
+
+#[tokio::test]
+async fn finalizes_across_a_cadence_switch() {
+    let mut e = Env::new(&[10; 10]);
+    let cadence = Cadence {
+        window: 64,
+        from_slot: 0,
+        next: Some(Change {
+            window: 128,
+            from_slot: 5120,
+        }),
+    };
+    checked(&mut e, cadence, 4600..=5400);
+    init_latest(&e);
+    let p = payer();
+    e.chain.with(|c| c.slot = 5130);
+    e.sign(0..10, 5119, 1).await; // the old schedule's last window
+    let f = finalizer::tick(&e.state, &e.chain, &p).await.unwrap();
+    assert_eq!(f.slot, 5119);
+    e.chain.with(|c| c.slot = 5260);
+    // An old-grid boundary, now in the middle of a 128-slot window.
+    assert_eq!(
+        e.accept(post(&e.vals[0], 5183, 1)).await,
+        Err(Reject::NotACheckpoint)
+    );
+    e.sign(0..10, 5247, 1).await;
+    let f = finalizer::tick(&e.state, &e.chain, &p).await.unwrap();
+    assert_eq!(f.slot, 5247);
+    assert_eq!(e.chain.with(|c| c.latest).unwrap().slot, 5247);
+}
+
+#[test]
+fn checkpoint_rejects_have_their_statuses() {
+    assert_eq!(
+        Reject::NotACheckpoint.status(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    assert_eq!(Reject::NotYetClosed.status(), StatusCode::TOO_EARLY);
 }
