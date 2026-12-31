@@ -1,5 +1,5 @@
-# afterglow-coordinator on one network, in its own namespace. Rendered and
-# applied by k8s/deploy.sh.
+# afterglow-coordinator on one network, in its own namespace. Rendered with
+# k8s/networks/<network>.env and applied by .github/workflows/service-deploy.yml.
 # Exactly one replica, replaced rather than rolled: candidates are held in
 # memory and one payer finalizes. Sidecars re-post what a restart loses.
 apiVersion: apps/v1
@@ -43,8 +43,22 @@ spec:
           env:
             - name: RUST_LOG
               value: "info"
+            # May carry an API key: from the secret, never in the manifest.
+            - name: RPC_URL
+              valueFrom:
+                secretKeyRef:
+                  name: afterglow-coordinator
+                  key: rpc-url
+            - name: GENESIS_HASH
+              value: "${GENESIS_HASH}"
+            - name: PRIORITY_FEE
+              value: "${PRIORITY_FEE}"
+            - name: LOW_BALANCE_LAMPORTS
+              value: "${LOW_BALANCE_LAMPORTS}"
+            - name: PAYER
+              value: /etc/afterglow/payer.json
           volumeMounts:
-            - name: config
+            - name: payer
               mountPath: /etc/afterglow
               readOnly: true
           # Both probes only check that the process serves at all. /health must
@@ -74,10 +88,13 @@ spec:
             capabilities:
               drop: ["ALL"]
       volumes:
-        # coordinator.toml (it holds the RPC URL) and payer.json.
-        - name: config
+        # payer.json only.
+        - name: payer
           secret:
             secretName: afterglow-coordinator
+            items:
+              - key: payer.json
+                path: payer.json
             defaultMode: 0440
 ---
 apiVersion: v1

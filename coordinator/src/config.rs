@@ -89,6 +89,58 @@ impl Config {
         Ok(c)
     }
 
+    /// The settings a deployment sets per network, from `env` (empty counts
+    /// as unset) over `file` (a `coordinator.toml`'s text). Without a file,
+    /// `RPC_URL` is required and everything else takes its default.
+    ///
+    /// | Variable | Setting |
+    /// |---|---|
+    /// | `RPC_URL` | `rpc` |
+    /// | `GENESIS_HASH` | `genesis_hash` |
+    /// | `PAYER` | `payer` (a keypair file's path) |
+    /// | `PRIORITY_FEE` | `priority_fee` |
+    /// | `LOW_BALANCE_LAMPORTS` | `low_balance_lamports` |
+    pub fn from_sources(file: Option<&str>, env: impl Fn(&str) -> Option<String>) -> Result<Self> {
+        let get = |k: &str| env(k).filter(|v| !v.is_empty());
+        let mut c = match file {
+            Some(text) => Self::parse(text)?,
+            None => {
+                let rpc = get("RPC_URL").context(
+                    "no coordinator.toml and no RPC_URL: set one of them (RPC_URL alone is enough)",
+                )?;
+                // Defaults for everything else, as an empty file would give.
+                let mut c = Self::parse("rpc = \"\"")?;
+                c.rpc = rpc;
+                c
+            }
+        };
+        if let Some(v) = get("RPC_URL") {
+            c.rpc = v;
+        }
+        if let Some(v) = get("GENESIS_HASH") {
+            parse_hash(&v).context("GENESIS_HASH")?;
+            c.genesis_hash = Some(v);
+        }
+        if let Some(v) = get("PAYER") {
+            c.payer = Some(PathBuf::from(v));
+        }
+        let number = |k: &str| -> Result<Option<u64>> {
+            get(k)
+                .map(|v| {
+                    v.parse::<u64>()
+                        .with_context(|| format!("{k}: not a whole number: {v:?}"))
+                })
+                .transpose()
+        };
+        if let Some(v) = number("PRIORITY_FEE")? {
+            c.priority_fee = v;
+        }
+        if let Some(v) = number("LOW_BALANCE_LAMPORTS")? {
+            c.low_balance_lamports = v;
+        }
+        Ok(c)
+    }
+
     pub fn state_config(&self) -> StateConfig {
         let d = StateConfig::default();
         StateConfig {
@@ -166,6 +218,96 @@ low_balance_lamports = 5
             .trusted_proxies
             .contains("10.2.3.4".parse().unwrap()));
         assert!(Config::parse("rpc = \"x\"\ntrusted_proxies = [\"10.0.0.0/40\"]").is_err());
+    }
+
+    fn env(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let pairs: Vec<(String, String)> = pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        move |k| pairs.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone())
+    }
+
+    #[test]
+    fn env_alone_is_a_config_with_defaults() {
+        let c = Config::from_sources(None, env(&[("RPC_URL", "http://r")])).unwrap();
+        assert_eq!(c.rpc, "http://r");
+        assert_eq!(c.bind, default_bind());
+        assert_eq!((c.payer.as_ref(), c.priority_fee), (None, 0));
+        assert_eq!(c.low_balance_lamports, 1_000_000_000);
+    }
+
+    #[test]
+    fn env_overrides_the_file() {
+        let file = r#"
+rpc = "http://file"
+genesis_hash = "11111111111111111111111111111111"
+payer = "/file.json"
+priority_fee = 1
+low_balance_lamports = 2
+ip_rate = [5, 10]
+"#;
+        let c = Config::from_sources(
+            Some(file),
+            env(&[
+                ("RPC_URL", "http://env"),
+                (
+                    "GENESIS_HASH",
+                    "AE5oKD8UMTERYvmqBFaUepp6YFXUHzaeZfsxm4swKqFC",
+                ),
+                ("PAYER", "/env.json"),
+                ("PRIORITY_FEE", "7"),
+                ("LOW_BALANCE_LAMPORTS", "8"),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(c.rpc, "http://env");
+        assert_eq!(
+            c.genesis_hash.as_deref(),
+            Some("AE5oKD8UMTERYvmqBFaUepp6YFXUHzaeZfsxm4swKqFC")
+        );
+        assert_eq!(c.payer, Some(PathBuf::from("/env.json")));
+        assert_eq!((c.priority_fee, c.low_balance_lamports), (7, 8));
+        // What env does not name stays as the file has it.
+        assert_eq!(c.state_config().ip_rate, (5, 10));
+    }
+
+    #[test]
+    fn empty_env_values_are_unset() {
+        let c = Config::from_sources(
+            Some("rpc = \"http://file\"\npriority_fee = 3"),
+            env(&[("RPC_URL", ""), ("PRIORITY_FEE", ""), ("PAYER", "")]),
+        )
+        .unwrap();
+        assert_eq!(c.rpc, "http://file");
+        assert_eq!(c.priority_fee, 3);
+        assert_eq!(c.payer, None);
+    }
+
+    #[test]
+    fn no_file_and_no_rpc_url_is_an_error_naming_both() {
+        let err = Config::from_sources(None, env(&[]))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("RPC_URL") && err.contains("coordinator.toml"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn bad_env_numbers_and_hashes_are_errors_naming_the_variable() {
+        let base = [("RPC_URL", "http://r")];
+        for (var, bad) in [
+            ("PRIORITY_FEE", "lots"),
+            ("LOW_BALANCE_LAMPORTS", "-1"),
+            ("GENESIS_HASH", "nope"),
+        ] {
+            let mut pairs = base.to_vec();
+            pairs.push((var, bad));
+            let err = format!("{:#}", Config::from_sources(None, env(&pairs)).unwrap_err());
+            assert!(err.contains(var), "{var}: {err}");
+        }
     }
 
     #[test]

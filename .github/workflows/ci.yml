@@ -213,8 +213,8 @@ jobs:
           echo "$out"
           if grep -q 'afterglow-' <<<"$out"; then exit 1; fi
 
-  # The manifests of every service and network, rendered as k8s/deploy.sh
-  # applies them.
+  # The manifests of every service and network, rendered as service-deploy.yml
+  # renders them: each manifest's own ${VARS}, all required.
   k8s:
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -227,7 +227,19 @@ jobs:
           for env in k8s/networks/*.env; do
             network=$(basename "$env" .env)
             for service in coordinator api; do
-              k8s/deploy.sh --render "$service" "$network" "example/$service:0" >"$out/$service-$network.yaml"
+              (
+                set -a
+                # shellcheck disable=SC1090
+                . "$env"
+                set +a
+                export IMAGE="example/$service:0" SECRETS_SHA=ci NETWORK="$network"
+                manifest="k8s/base/$service.yaml"
+                # shellcheck disable=SC2016  # literal ${VARS}, not expansions
+                vars=$(grep -o '\${[A-Z_]*}' "$manifest" | sort -u | tr -d '${}')
+                for v in $vars; do [ -n "${!v:-}" ] || { echo "$network: $v is not set for $service" >&2; exit 1; }; done
+                # shellcheck disable=SC2016,SC2086  # one word per variable
+                envsubst "$(printf '${%s} ' $vars)" <"$manifest" >"$out/$service-$network.yaml"
+              )
             done
           done
           NAMESPACE=example envsubst <k8s/setup/namespace.yaml >"$out/namespace.yaml"

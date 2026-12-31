@@ -11,9 +11,12 @@ secrets and resource cap. Deploying one never restarts or changes another.
 | GitHub environment | `coordinator-<network>` | `api-<network>` |
 | Its secrets | `DEPLOY_KUBECONFIG`, `RPC_URL`, `PAYER_KEYPAIR` | `DEPLOY_KUBECONFIG`, `RPC_URL`, `DATABASE_URL`, optional `WS_URL` |
 | Devnet | `https://devnet.afterglow.blueshift.gg` | `https://devnet.afterglow.blueshift.gg/api` |
+| Edgenet | `https://edgenet.afterglow.blueshift.gg` | `https://edgenet.afterglow.blueshift.gg/api` |
 
-Merging to `master` deploys nothing. Public settings are in
-`k8s/networks/<network>.env`.
+Merging to `master` deploys nothing. A deploy uses master's manifests and
+public settings (`k8s/networks/<network>.env`); the version picks only the
+image. Adding a network needs no release: add its env file, then set up its
+namespaces and environments below.
 
 A network has one host. `/api` goes to its API and the coordinator's own paths
 (`/v1`, `/docs`, `/openapi.json`, `/health`) to its coordinator; they are still
@@ -117,7 +120,9 @@ credential, and the source is public already.
 
 A deploy finishes only when the pod's own `/health` is green, and otherwise
 prints why. To roll back, run the workflow with the older version: it uses
-that release's image and manifests. A released version is never rebuilt.
+that release's image with master's manifests, so versions before 0.1.1 (which
+read a config file, not the environment) can't be deployed. A released version
+is never rebuilt.
 
 Then check from outside:
 

@@ -53,7 +53,7 @@ rules:
   - apiGroups: ["apps"]
     resources: ["replicasets"]
     verbs: ["get", "list", "watch"]
-  # deploy.sh reads the pod's own /health.
+  # The deploy reads the pod's own /health.
   - apiGroups: [""]
     resources: ["pods/portforward"]
     verbs: ["create"]

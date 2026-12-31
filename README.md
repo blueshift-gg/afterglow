@@ -626,8 +626,14 @@ than `Latest`.
 
 ```sh
 cargo build --release -p afterglow-coordinator
-afterglow-coordinator --config /etc/afterglow/coordinator.toml   # this default path
+afterglow-coordinator --config /etc/afterglow/coordinator.toml   # this default path, read if it exists
+RPC_URL=https://<rpc> afterglow-coordinator                       # or from the environment alone
 ```
+
+`RPC_URL`, `GENESIS_HASH`, `PAYER` (the keypair file's path), `PRIORITY_FEE`
+and `LOW_BALANCE_LAMPORTS` override the file's `rpc`, `genesis_hash`, `payer`,
+`priority_fee` and `low_balance_lamports`; empty values count as unset. With
+`RPC_URL` set the file is optional. The cluster deploy uses only these.
 
 On SIGTERM or Ctrl-C it stops taking connections and exits once the requests
 in flight finish, or after 5 s (open `/v1/stream` responses never finish).
