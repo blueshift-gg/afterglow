@@ -291,7 +291,7 @@ Expected: PASS, no warnings.
 
 ```bash
 git add sidecar agave firedancer
-git commit -m "sidecar: keygen --dir, pubkey, and key names in status"
+git commit -m "sidecar: JSON keygen, pubkey, and key names in status"
 ```
 
 ### Task 6: Docs, packaging and scripts
