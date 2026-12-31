@@ -2,9 +2,9 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Add a JSON Falcon-512 key file form named `<base58(sha256(pk))>.json`, holding only the secret key, with a constant-time secret-to-public derivation, while the raw PQClean pair keeps working.
+**Goal:** Add a JSON Falcon-512 key file form (default name `<base58(sha256(pk))>.json`, any name accepted), holding only the secret key, with a constant-time secret-to-public derivation, while the raw PQClean pair keeps working.
 
-**Architecture:** `afterglow-client` gets a `falcon_key` module: constant-time `public_from_secret`, `public_from_prepared` (public data) and `key_name`. The `sidecar` crate gets a `keyfile` module that detects the form (JSON if the first non-whitespace byte is `[`) and reads/writes files; `FalconKeypair` and every command go through it. CLI: `keygen --dir`, new `pubkey`, `--new-falcon` accepts all forms, `status` prints names.
+**Architecture:** `afterglow-client` gets a `falcon_key` module: constant-time `public_from_secret`, `public_from_prepared` (public data) and `key_name`. The `sidecar` crate gets a `keyfile` module that detects the form (JSON if the first non-whitespace byte is `[`) and reads/writes files; `FalconKeypair` and every command go through it. CLI: `keygen [--out]` writes JSON (default name from the key), new `pubkey`, `--new-falcon` accepts all forms, `status` prints names.
 
 **Tech Stack:** Rust 1.100.1, `pqcrypto-falcon` 0.4 (test oracle and signing), `solana-falcon512` 0.2.1 (prepared form), `sha2`, `bs58` 0.5, `zeroize` 1.9, `serde_json`, Valgrind memcheck in CI.
 
@@ -13,21 +13,21 @@
 ## Global Constraints
 
 - Secret key: 1281 bytes, first byte `0x59`. Public key: 897 bytes, first byte `0x09`. Prepared key: 1024 bytes (512 × u16 LE as stored by the program). q = 12289, n = 512.
-- JSON key: array of exactly 1281 integers 0..=255, written compact (no spaces), mode 0600, `create_new`, fsynced. Name: `<base58(sha256(pk))>.json`.
+- JSON key: array of exactly 1281 integers 0..=255, written compact (no spaces), mode 0600, `create_new`, fsynced. Any filename; `keygen`'s default is `<base58(sha256(pk))>.json`.
 - JSON export: array of the 897 public-key bytes, conventionally `<name>.pub.json`.
 - Form detection: first non-whitespace byte `[` means JSON, anything else raw. JSON of length 1281 with `0x59` is a secret key, 897 with `0x09` an export, anything else refused.
 - Constant-time in `public_from_secret` (decode, NTT, division, inverse NTT): no branch, index, loop bound, `/` or `%` on secret-derived values. One branch on the validity accumulator after all work. Zeroize f, g and all intermediates.
 - Forbidden f/g coefficient: -32 (6-bit). Non-invertible f (zero NTT coefficient) is invalid.
-- `keygen` writes only JSON; `--out` is removed.
+- `keygen [--out <path>]` writes only JSON: `<path>` a directory or omitted (current dir) → `<path>/<name>.json`, else exactly `<path>`.
 - Raw key: if `<file>.pub` exists it must equal the derived key (refuse otherwise); if missing, derive.
-- A JSON key whose filename is not `<name>.json` loads with a warning; `check` shows a warning line, not a failure.
+- Filenames are never checked.
 - No attribution lines in commits.
 
 ## Review Focus
 
 1. A JSON key file with a trailing newline or pretty-printed whitespace (hand-edited, or written by another tool): must load. Test in Task 4.
 2. `falcon_key` pointing at a `.pub.json` export (operator confusion): `run`/`check` must refuse with a message saying it is a public key, not a secret key. Test in Task 4.
-3. `keygen --dir` into a directory that already holds that exact key name (practically impossible, but `create_new` must refuse rather than overwrite) and into a missing directory (clear error). Test in Task 5.
+3. `keygen --out` naming an existing file (must refuse, never overwrite) or a path in a missing directory (clear error). Test in Task 5.
 4. `--new-falcon` given a raw key whose `.pub` is missing: must derive from the secret, not fail. Test in Task 4.
 5. `status` on a vote whose onchain prepared key is not a valid Falcon key's prepared form: must print the onchain hex hash instead of failing. Test in Task 5.
 
@@ -204,10 +204,9 @@ git commit -m "ci: check the Falcon public key derivation is constant-time under
   - `pub enum KeyFile { Secret { secret: Zeroizing<Vec<u8>>, public: Vec<u8>, json: bool }, Public(Vec<u8>) }`
   - `pub fn read(path: &Path) -> Result<KeyFile>`: detects the form; raw files read `<file>.pub` if present and require it to equal the derived key, else derive.
   - `pub fn read_public(path: &Path) -> Result<Vec<u8>>`: any form; for a raw key reads only `<file>.pub` when it exists (secret untouched), else derives. Replaces `signer::load_public`.
-  - `pub fn write_json_secret(dir: &Path, secret: &[u8], public: &[u8]) -> Result<PathBuf>`: writes `<dir>/<key_name>.json` per Global Constraints, returns the path.
+  - `pub fn write_json_secret(path: &Path, secret: &[u8]) -> Result<()>`: writes the JSON key at exactly `path` per Global Constraints.
   - `pub fn write_json_public(path: &Path, public: &[u8]) -> Result<()>`.
-  - `pub fn name_warning(path: &Path, public: &[u8]) -> Option<String>`: for a JSON secret key whose file name is not `<key_name>.json`, the warning text naming the proper name.
-  - `FalconKeypair::load(path)` uses `read`, refuses `KeyFile::Public` with "is a public key export, not a secret key", keeps the sign-and-verify probe, and logs `name_warning` via `tracing::warn!`.
+  - `FalconKeypair::load(path)` uses `read`, refuses `KeyFile::Public` with "is a public key export, not a secret key", and keeps the sign-and-verify probe.
 
 - [ ] **Step 1: Write the failing tests** (`keyfile.rs` tests)
 
@@ -219,8 +218,8 @@ git commit -m "ci: check the Falcon public key derivation is constant-time under
 #[test] fn export_is_refused_as_a_secret_key() // write_json_public then FalconKeypair::load errs with "public key export"
 #[test] fn export_is_accepted_by_read_public()
 #[test] fn bad_json_is_refused() // 1280 values; a value 256; a string element; 897 values with first byte 0x59
-#[test] fn renamed_json_key_loads_with_a_warning() // name_warning is Some and contains the key_name
-#[test] fn written_json_key_is_0600_compact_and_named() // mode 0o600, no b' ' in file, file_name == key_name(public) + ".json"
+#[test] fn json_key_under_any_name_loads() // e.g. falcon.json
+#[test] fn written_json_key_is_0600_compact_and_never_overwrites() // mode 0o600, no b' ' in file, second write to the same path errs
 ```
 
 - [ ] **Step 2: Run to verify they fail**
@@ -247,29 +246,29 @@ git commit -m "sidecar: read Falcon keys as <hash>.json or the PQClean pair"
 ### Task 5: CLI, `check` and `status`
 
 **Files:**
-- Modify: `sidecar/src/cli.rs` (`Keygen { dir: PathBuf }`; new `Pubkey { file: PathBuf, #[arg(long)] out: Option<PathBuf> }`; `--new-falcon` help text: "A key file, a .pub.json export, or a PQClean key (only its .pub is read)")
+- Modify: `sidecar/src/cli.rs` (`Keygen { #[arg(long)] out: Option<PathBuf> }`; new `Pubkey { file: PathBuf, #[arg(long)] out: Option<PathBuf> }`; `--new-falcon` help text: "A key file, a .pub.json export, or a PQClean key (only its .pub is read)")
 - Modify: `sidecar/src/commands.rs` (`keygen`, new `pubkey`, `rotate`/`request_reregister`/`finish_reregister` use `keyfile::read_public`, `status`)
-- Modify: `sidecar/src/check.rs` ("key files" line and its fix hint; warning line for a misnamed JSON key)
+- Modify: `sidecar/src/check.rs` ("key files" line and its fix hint)
 - Test: existing test modules in `commands.rs` and `check.rs`
 
 **Interfaces:**
-- Consumes: `keyfile::{read, read_public, write_json_secret, write_json_public, name_warning}` (Task 4); `key_name`, `public_from_prepared` (Tasks 1-2).
+- Consumes: `keyfile::{read, read_public, write_json_secret, write_json_public}` (Task 4); `key_name`, `public_from_prepared` (Tasks 1-2).
 - Produces:
-  - `pub fn keygen(dir: &Path) -> Result<PathBuf>`: prints the path alone on stdout.
+  - `pub fn keygen(out: Option<&Path>) -> Result<PathBuf>`: resolves the path per Global Constraints, writes, prints the path alone on stdout.
   - `pub fn pubkey(file: &Path, out: Option<&Path>) -> Result<String>`: returns (and the CLI prints) the name; writes the export when `out` is given.
   - `status` lines: `falcon key: <name>`; mismatch: `DIFFERS from the loaded key (onchain <name>)`, or `(onchain sha256 <hex of prepared>)` when `public_from_prepared` returns `None`.
 
 - [ ] **Step 1: Write the failing tests**
 
 ```rust
-#[test] fn keygen_writes_a_named_json_key_and_prints_its_path() // returned path == dir/<key_name>.json, file loads
-#[test] fn keygen_into_a_missing_dir_fails_clearly() // error mentions the dir
-#[test] fn keygen_never_overwrites() // pre-create dir/<name>.json is impractical: test write_json_secret twice with the same key errs "refusing to overwrite"
+#[test] fn keygen_into_a_dir_names_the_file_after_the_key() // keygen(Some(dir)) == dir/<key_name(public)>.json, loads
+#[test] fn keygen_to_a_file_path_uses_it_exactly() // keygen(Some(dir/"falcon.json")) == that path, loads
+#[test] fn keygen_into_a_missing_dir_fails_clearly() // dir/missing/x.json: error mentions the path
+#[test] fn keygen_never_overwrites() // existing file at --out: errs "refusing to overwrite"
 #[test] fn pubkey_prints_the_same_name_for_every_form() // JSON key, its export, raw pair, raw without .pub -> same String
 #[test] fn pubkey_out_writes_an_export_new_falcon_accepts() // rotate test path: export as --new-falcon, posted new_falcon_pubkey == public
 #[tokio::test] async fn status_prints_key_names() // loaded name; onchain mismatch shows onchain key's name
 #[tokio::test] async fn status_falls_back_to_hex_for_an_unrecoverable_onchain_key() // prepared [0xFF;1024]
-#[test] fn check_warns_on_a_misnamed_json_key() // new Outcome::Warn(String), printed as `warn`, does not make the report fail
 ```
 
 Update existing assertions that expect the old `status` hex line or the `keygen --out` hint.
@@ -281,7 +280,7 @@ Expected: new tests FAIL.
 
 - [ ] **Step 3: Implement the commands and CLI changes**
 
-`check`'s fix hint becomes `make one with \`{binary} keygen --dir {dir}\` and set falcon_key to the path it prints`. Both binaries (`agave`, `firedancer`) pick the commands up through the shared `KeyCommand`; check `agave/src/main.rs` and `firedancer/src/main.rs` compile without change, else adapt their dispatch.
+`check`'s fix hint becomes `make one with \`{binary} keygen --out {dir}\` and set falcon_key to the path it prints`. Both binaries (`agave`, `firedancer`) pick the commands up through the shared `KeyCommand`; check `agave/src/main.rs` and `firedancer/src/main.rs` compile without change, else adapt their dispatch.
 
 - [ ] **Step 4: Run everything**
 
@@ -300,9 +299,9 @@ git commit -m "sidecar: keygen --dir, pubkey, and key names in status"
 **Files:**
 - Modify: `README.md` (operator guide install steps, key commands, BLS recovery, `status` example, "key file format" mentions)
 - Modify: `packaging/config/agave.toml.example`, `packaging/config/firedancer.toml.example` (`falcon_key = "/var/lib/afterglow/<name>.json"` with a comment that `keygen` prints it)
-- Modify: `scripts/install.sh` (next steps: `keygen --dir /var/lib/afterglow`, then set `falcon_key` to the printed path; register uses that path)
+- Modify: `scripts/install.sh` (next steps: `keygen --out /var/lib/afterglow`, then set `falcon_key` to the printed path; register uses that path)
 - Modify: `docs/ops/runbooks.md`
-- Modify: `scripts/e2e-local.sh`, `scripts/cluster/run.py`, `scripts/fd/cluster.sh` (capture the path `keygen --dir` prints; use it for `--falcon` and `falcon_key`)
+- Modify: `scripts/e2e-local.sh`, `scripts/cluster/run.py`, `scripts/fd/cluster.sh` (keep `keygen --out <file>`, now JSON; drop any use of `<file>.pub`)
 
 **Interfaces:**
 - Consumes: CLI from Task 5.
@@ -313,7 +312,7 @@ Mention once in the README that the PQClean pair still works and that the JSON f
 
 - [ ] **Step 2: Verify the scripts and installer**
 
-Run: `bash -n scripts/install.sh scripts/e2e-local.sh scripts/fd/cluster.sh && python3 -m py_compile scripts/cluster/run.py && scripts/install.sh agave --dry-run | grep -- "keygen --dir"`
+Run: `bash -n scripts/install.sh scripts/e2e-local.sh scripts/fd/cluster.sh && python3 -m py_compile scripts/cluster/run.py && scripts/install.sh agave --dry-run | grep -- "keygen --out /var/lib/afterglow"`
 Expected: no syntax errors; the dry run prints the new keygen step.
 
 - [ ] **Step 3: Run the local end-to-end script if the environment allows** (`scripts/e2e-local.sh`, needs the Alpenglow test validator). Expected: registers and finalizes as before. If it cannot run here, say so in the PR.

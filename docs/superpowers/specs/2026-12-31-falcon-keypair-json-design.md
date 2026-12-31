@@ -20,8 +20,10 @@ name for the local and the onchain key.
 
 Goals:
 
-- New key file form: a JSON array of the 1281 secret-key bytes, named
-  `<base58(sha256(public key))>.json`. `keygen` writes only this form.
+- New key file form: a JSON array of the 1281 secret-key bytes. Any
+  filename works; `keygen`'s default name is
+  `<base58(sha256(public key))>.json`, as `solana-keygen grind` names
+  files after the key. `keygen` writes only this form.
 - The old form (`<file>` raw secret key plus `<file>.pub`) keeps working
   everywhere a key file is accepted, with no conversion step.
 - For a JSON key, the public key is computed from the secret key.
@@ -99,8 +101,9 @@ Anti-goals (a failure even if it works):
 - **JSON key (new):** a JSON array of exactly 1281 integers in 0..=255,
   the PQClean Falcon-512 secret key encoding unchanged (first byte
   `0x59`). Written compact, no spaces (`[89,3,250,...]`), like
-  `solana-keygen`. Named `<base58(sha256(pk))>.json`, `pk` the 897-byte
-  PQClean public key (first byte `0x09`) derived from it. Written with
+  `solana-keygen`. Any name; `keygen` defaults to
+  `<base58(sha256(pk))>.json`, `pk` the 897-byte PQClean public key
+  (first byte `0x09`) derived from it. Written with
   mode 0600 and `create_new` (never overwrites), fsynced, as
   `FalconKeypair::save` does today.
 - **JSON public-key export (new):** a JSON array of the 897 public-key
@@ -152,17 +155,16 @@ The F part of the secret key is not read (not needed for h).
   exercises the derivation on every old key.
 - Either way, keep today's sign-and-verify probe with the final public
   key: a wrong derivation can never reach signing.
-- JSON key whose filename is not `<derived name>.json`: log a warning,
-  and `check` prints a warning line (not a failure). A renamed file still
-  works; the operator is told its proper name. Raw keys have no naming
-  rule.
+- The filename is never checked, for either form.
 
 ### 5.4 CLI (both binaries, shared `sidecar` crate)
 
-- `keygen --dir <dir>`: writes `<dir>/<name>.json` and prints its full
-  path on stdout (one line, so scripts can capture it). `--out` is
-  removed: new keys are always JSON (Dean: no other users yet, breaking
-  existing scripts does not matter).
+- `keygen [--out <path>]`: writes a JSON key. If `<path>` is a
+  directory, or `--out` is omitted (the current directory), the file is
+  `<path>/<name>.json`; otherwise it is `<path>` exactly. Prints the path
+  written on stdout (one line, so scripts can capture it). New keys are
+  always JSON; `--out` no longer writes the raw pair (Dean: no other
+  users yet, breaking existing scripts does not matter).
 - `pubkey <file>`: prints the key's name (base58 of the sha256 of the
   public key). Accepts a JSON key, a JSON export, or a raw key (reads
   `<file>.pub` if present, else derives). `pubkey <file> --out <path>`
@@ -200,11 +202,11 @@ documented requirement, rather than adding a public-key config field
 
 `README.md` (operator guide, key commands, BLS recovery, `status`),
 `packaging/config/*.toml.example`, `scripts/install.sh` next steps
-(`keygen --dir`, then put the printed path in `falcon_key`),
+(`keygen --out /var/lib/afterglow`, then put the printed path in
+`falcon_key`),
 `docs/ops/runbooks.md`, the `agave` and `firedancer` config docs, and
 the test scripts (`scripts/e2e-local.sh`, `scripts/cluster/run.py`,
-`scripts/fd/cluster.sh`), which move to `keygen --dir` and take the key
-path from its output.
+`scripts/fd/cluster.sh`), which keep `keygen --out <file>` (now JSON).
 
 ## 6. Security notes
 
@@ -246,7 +248,7 @@ file bytes pass through ordinary buffers. Unchanged by this design.
 - Forms: a JSON key and the same key in raw form give the same name and
   public key; a raw key without `.pub` loads; a raw pair whose `.pub`
   does not match is refused; a JSON export works for `--new-falcon` and
-  `pubkey`; a renamed JSON key loads with a warning.
+  `pubkey`; a JSON key under any filename loads.
 
 ### 7.2 Constant time
 
@@ -271,4 +273,3 @@ memory access that depends on undefined data. Runs in CI on Linux
 - No `convert-key` command.
 - Commands on a JSON key read the secret file and must run as the
   service user (5.5); no separate public-key config field.
-- A misnamed JSON key warns, it does not fail.
