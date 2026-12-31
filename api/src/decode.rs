@@ -150,7 +150,7 @@ pub enum KeyChange {
     ReregisterCancelled,
     ReregisterFinished,
     /// Not an instruction: the key's onchain state, read by
-    /// `getProgramAccounts`, for a key whose history starts before the
+    /// the key snapshot, for a key whose history starts before the
     /// indexed range. See [`crate::keys`].
     Baseline(crate::keys::KeyState),
 }

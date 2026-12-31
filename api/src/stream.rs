@@ -96,6 +96,11 @@ impl Hub {
         self.rows.lock().unwrap().latest_final_offchain
     }
 
+    /// The live rows, oldest slot first.
+    pub fn live(&self) -> Vec<CheckpointEvent> {
+        self.rows.lock().unwrap().rows.values().cloned().collect()
+    }
+
     /// The live rows, oldest slot first, and a receiver for what follows:
     /// taken under one lock, so nothing falls between them.
     pub fn subscribe(&self) -> (Vec<CheckpointEvent>, broadcast::Receiver<CheckpointEvent>) {

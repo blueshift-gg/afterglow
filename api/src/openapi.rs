@@ -13,7 +13,8 @@ use utoipa::{OpenApi, ToSchema};
 use utoipa_swagger_ui::SwaggerUi;
 
 use crate::http::{
-    Checkpoint, CheckpointDetail, RecentCheckpoint, Signer, Summary, Validator, ValidatorDetail,
+    Checkpoint, CheckpointDetail, PendingCheckpoint, RecentCheckpoint, Signer, Summary, Validator,
+    ValidatorDetail,
 };
 
 /// The body of every error response.
@@ -57,8 +58,9 @@ History starts at the network's v2 program upgrade (`INDEX_FROM_SLOT`).
 - *Snapshots* every 60 s: the epoch-stakes program's `current` and \
 `previous` stake sets (each epoch stored once; a signer's rank in a \
 checkpoint's bitmap is its index in that epoch's set), and every `FalconKey` \
-account by `getProgramAccounts` (the current key state shown by \
-`/v1/validators`).
+account of every known vote account, read at its PDA (the current key state \
+shown by `/v1/validators`). Known: every vote account `getVoteAccounts` lists, \
+every vote in a stored stake set, and every vote of the last snapshot.
 - *The coordinator's stream* (`/v1/stream`), for checkpoints still \
 collecting signatures or final offchain only.
 
@@ -77,7 +79,7 @@ processed transaction. Errors are `{\"code\", \"message\"}` JSON, including \
 #[derive(OpenApi)]
 #[openapi(
     info(title = "Afterglow API", license(name = "See the repository")),
-    paths(health, metrics, summary, validators, validator, checkpoints, checkpoint, stream),
+    paths(health, metrics, summary, validators, validator, checkpoints, checkpoint, pending, stream),
     components(schemas(
         Summary,
         Validator,
@@ -85,6 +87,7 @@ processed transaction. Errors are `{\"code\", \"message\"}` JSON, including \
         RecentCheckpoint,
         Checkpoint,
         CheckpointDetail,
+        PendingCheckpoint,
         Signer,
         CheckpointState,
         CheckpointEvent,
@@ -150,7 +153,7 @@ fn metrics() {}
 /// Stakes are over the *current* stake set: the newest epoch the indexer
 /// has stored from the epoch-stakes program. `registered_stake` sums the
 /// stake of vote accounts that have a `FalconKey` account in the last
-/// `getProgramAccounts` snapshot (refreshed every 60 s); `locked_stake` sums
+/// key snapshot (refreshed every 60 s); `locked_stake` sums
 /// those whose key is locked in that snapshot (BLS recovery off, no
 /// re-registration pending). `latest_finalized_slot` is the newest
 /// checkpoint indexed from a `FinalizedEvent`. `latest_final_offchain_slot`
@@ -169,7 +172,7 @@ fn summary() {}
 
 /// Every registered vote account
 ///
-/// One entry per `FalconKey` account in the last `getProgramAccounts`
+/// One entry per `FalconKey` account in the last key
 /// snapshot (refreshed every 60 s), sorted by stake, largest first.
 /// `falcon_key_hash` is sha256 of the stored (prepared) key, as the sidecar's
 /// `status` command prints it. `registered_slot`, `bls_recovery`,
@@ -242,7 +245,7 @@ fn checkpoints() {}
 /// checkpoint's slot, replayed from the registry instructions the indexer
 /// decoded (`set_bls_recovery`, `request_reregister`, `cancel_reregister`,
 /// `finish_reregister`; keys registered before the indexed history start
-/// from their `getProgramAccounts` state once the indexer has caught up).
+/// from their snapshotted account state once the indexer has caught up).
 /// When the epoch's stake set was never stored, signers are listed by rank
 /// with `vote`, `stake` and `locked_at_the_time` `null`;
 /// `locked_at_the_time` is also `null` for a signer whose state then is
@@ -258,6 +261,22 @@ fn checkpoints() {}
     ))]
 #[allow(dead_code)]
 fn checkpoint() {}
+
+/// Checkpoints still collecting signatures
+///
+/// The checkpoints validators are signing now, offchain, newest slot first:
+/// `pending` (verified signatures below 60% of the epoch's stake) and
+/// `final_offchain` (at or above 60%, not yet finalized onchain). One row
+/// per `(slot, message_hash)`, so competing bank hashes at one slot are
+/// separate rows. From the coordinator's stream as the API holds it (kept
+/// 448 slots behind the newest slot seen); empty while the stream is down
+/// and after an API restart until events arrive. Percentages are of
+/// `total_stake`, 0–100 with four decimals.
+#[utoipa::path(get, path = "/v1/pending", tag = "checkpoints", responses(
+    (status = 200, description = "Newest slot first.", body = [PendingCheckpoint]),
+))]
+#[allow(dead_code)]
+fn pending() {}
 
 /// Live checkpoint stream (Server-Sent Events)
 ///

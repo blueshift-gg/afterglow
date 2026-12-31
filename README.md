@@ -725,8 +725,10 @@ Where its data comes from:
   Falcon key's history). Failed transactions are skipped. History starts at
   `INDEX_FROM_SLOT`, the network's v2 program upgrade.
 - **Snapshots** every 60 s: the epoch-stakes `current` and `previous` sets
-  (each epoch stored once) and every `FalconKey` account by
-  `getProgramAccounts`. Keys registered before `INDEX_FROM_SLOT` get their
+  (each epoch stored once) and the `FalconKey` account of every known vote
+  account, read at its PDA with `getMultipleAccounts` (`getProgramAccounts`
+  is gone in Agave 5.0). Known: every vote account `getVoteAccounts` lists,
+  every vote in a stored stake set, and every vote of the last snapshot. Keys registered before `INDEX_FROM_SLOT` get their
   history seeded from that snapshot once the indexer has caught up.
 - **Coordinator** `GET /v1/stream`, passed through, for checkpoints still
   collecting or final offchain.
@@ -768,11 +770,12 @@ create it once, e.g. `kubectl exec` into the Postgres pod and run
 
 | Endpoint | Returns |
 |---|---|
-| `GET /v1/summary` | `{registered_stake, locked_stake, total_stake, epoch, latest_finalized_slot, latest_final_offchain_slot, latest_pq_final_slot}` |
-| `GET /v1/validators` | Every registered vote account: `{vote, falcon_key_hash, registered_slot, bls_recovery, pending_reregister_epoch, counter, stake, last_signed_slot, locked}` |
+| `GET /v1/summary` | `{registered_stake, locked_stake, total_stake, registered_stake_pct, locked_stake_pct, registered_validators, locked_validators, total_validators, epoch, latest_finalized_slot, latest_final_offchain_slot, latest_pq_final_slot}`; percentages are 0–100 with four decimals, `null` while the total is unknown |
+| `GET /v1/validators` | Every registered vote account: `{vote, falcon_key_hash, registered_slot, bls_recovery, pending_reregister_epoch, counter, stake, stake_pct, last_signed_slot, locked}` |
 | `GET /v1/validators/{vote}` | One of those, plus `recent: [{slot, signed}]` for the newest 50 checkpoints |
-| `GET /v1/checkpoints?before=&limit=` | Finalized checkpoints newest first (limit 50, max 100): `{slot, bank_hash, quorum, epoch, state, signed_stake, locked_stake, unknown_stake, total_stake, pq_final, signers, txs}` |
+| `GET /v1/checkpoints?before=&limit=` | Finalized checkpoints newest first (limit 50, max 100): `{slot, bank_hash, quorum, epoch, state, signed_stake, locked_stake, unknown_stake, total_stake, signed_stake_pct, locked_stake_pct, pq_final, signers, txs}` |
 | `GET /v1/checkpoints/{slot}` | One, with `signers: [{rank, vote, stake, locked_at_the_time}]` (`null`s when the epoch's stake set is unknown to the API) |
+| `GET /v1/pending` | Checkpoints still collecting signatures offchain, newest slot first: `{slot, message_hash, bank_hash, state, signers, signed_stake, signed_stake_pct, locked_stake, locked_stake_pct, total_stake, threshold_pct}`, `state` being `pending` (below 60%) or `final_offchain` (at or above, not yet onchain) |
 | `GET /v1/stream` | The coordinator's SSE stream; a new subscriber first gets the latest event of every live candidate |
 | `GET /health`, `GET /metrics` | 503 when the indexer last caught up to a new finalized slot more than 5 minutes ago or the coordinator stream is down; Prometheus text |
 

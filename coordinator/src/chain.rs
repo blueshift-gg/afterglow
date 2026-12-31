@@ -143,7 +143,10 @@ pub trait Chain: Send + Sync + 'static {
     fn latest_blockhash(&self) -> impl Future<Output = Result<([u8; 32], u64)>> + Send;
     /// The current (confirmed) block height.
     fn block_height(&self) -> impl Future<Output = Result<u64>> + Send;
-    /// Quorum accounts whose opener is `opener`: `(address, data)`.
+    /// Quorum accounts still open whose opener is `opener`: `(address,
+    /// data)`. Found among the accounts of `opener`'s recent transactions
+    /// (`getProgramAccounts` is gone in Agave 5.0), back to
+    /// [`RECOVER_WINDOW`] slots before its newest one.
     fn quorums_opened_by(
         &self,
         opener: &Pubkey,
@@ -189,6 +192,22 @@ struct AccountWire {
     owner: String,
     data: (String, String),
 }
+
+/// How far back quorum recovery looks, in slots before the payer's newest
+/// transaction: eight times what a quorum normally lives (its candidate's
+/// lifetime, then [`crate::state::CLOSE_DELAY`] before it is closed). A
+/// quorum older than that is left open (its rent stays with it) only if
+/// `Latest` stood still for that long.
+pub const RECOVER_WINDOW: u64 =
+    8 * (afterglow_core::CANDIDATE_LIFETIME + crate::state::CLOSE_DELAY);
+/// At most this many of the payer's transactions are read.
+pub const RECOVER_MAX_TXS: usize = 20_000;
+/// `getTransaction` calls in flight during recovery.
+const RECOVER_CONCURRENCY: usize = 16;
+/// Signatures per `getSignaturesForAddress` page: the RPC limit.
+const SIGNATURE_PAGE: usize = 1000;
+/// Addresses per `getMultipleAccounts`: the RPC limit.
+const MULTIPLE_ACCOUNTS: usize = 100;
 
 impl RpcChain {
     pub fn new(url: String) -> Self {
@@ -403,32 +422,115 @@ impl Chain for RpcChain {
     }
 
     async fn quorums_opened_by(&self, opener: &Pubkey) -> Result<Vec<(Pubkey, Vec<u8>)>> {
+        use futures_util::{stream, StreamExt, TryStreamExt};
         #[derive(Deserialize)]
-        struct Keyed {
-            pubkey: String,
-            account: AccountWire,
+        struct SigWire {
+            signature: String,
+            slot: u64,
+            err: Option<Value>,
         }
-        let filters = json!([
-            {"memcmp": {"offset": 0, "bytes": bs58::encode(afterglow::QUORUM_DISC).into_string()}},
-            {"memcmp": {"offset": afterglow::Q_OPENER, "bytes": opener.to_string()}},
-        ]);
-        let r: Vec<Keyed> = self
-            .call(
-                "getProgramAccounts",
-                json!([
-                    Pubkey::new_from_array(afterglow::ID).to_string(),
-                    {"encoding": "base64", "commitment": "confirmed", "filters": filters}
-                ]),
-            )
-            .await?;
-        r.into_iter()
-            .map(|k| {
-                let data = base64::engine::general_purpose::STANDARD
-                    .decode(&k.account.data.0)
-                    .context("getProgramAccounts: bad base64")?;
-                Ok((Pubkey::new_from_array(decode32(&k.pubkey)?), data))
+        // The payer's successful transactions within the window of its newest.
+        let mut sigs = Vec::new();
+        let (mut before, mut newest) = (None::<String>, None::<u64>);
+        'pages: loop {
+            let mut config = json!({"limit": SIGNATURE_PAGE, "commitment": "confirmed"});
+            if let Some(b) = &before {
+                config["before"] = b.clone().into();
+            }
+            let page: Vec<SigWire> = self
+                .call(
+                    "getSignaturesForAddress",
+                    json!([opener.to_string(), config]),
+                )
+                .await?;
+            let Some(last) = page.last() else { break };
+            before = Some(last.signature.clone());
+            for s in &page {
+                let newest = *newest.get_or_insert(s.slot);
+                if s.slot.saturating_add(RECOVER_WINDOW) < newest || sigs.len() >= RECOVER_MAX_TXS {
+                    break 'pages;
+                }
+                if s.err.as_ref().is_none_or(Value::is_null) {
+                    sigs.push(s.signature.clone());
+                }
+            }
+        }
+        // Every account they touched, but the payer itself.
+        #[derive(Deserialize)]
+        struct TxWire {
+            transaction: TxBody,
+            meta: Option<TxMeta>,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct TxBody {
+            message: TxMessage,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct TxMessage {
+            account_keys: Vec<String>,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct TxMeta {
+            loaded_addresses: Option<Loaded>,
+        }
+        #[derive(Deserialize)]
+        struct Loaded {
+            writable: Vec<String>,
+        }
+        let txs: Vec<Option<TxWire>> = stream::iter(sigs)
+            .map(|sig| async move {
+                let params = json!([sig, {
+                    "encoding": "json",
+                    "commitment": "confirmed",
+                    // The coordinator sends TXv1 (SIMD-0385).
+                    "maxSupportedTransactionVersion": 1
+                }]);
+                self.call::<Option<TxWire>>("getTransaction", params).await
             })
-            .collect()
+            .buffer_unordered(RECOVER_CONCURRENCY)
+            .try_collect()
+            .await?;
+        let mine = opener.to_string();
+        let candidates: std::collections::BTreeSet<String> = txs
+            .into_iter()
+            .flatten()
+            .flat_map(|t| {
+                let loaded = t
+                    .meta
+                    .and_then(|m| m.loaded_addresses)
+                    .map(|l| l.writable)
+                    .unwrap_or_default();
+                t.transaction.message.account_keys.into_iter().chain(loaded)
+            })
+            .filter(|k| *k != mine)
+            .collect();
+        // Those that are quorums this payer opened, still open.
+        let candidates: Vec<String> = candidates.into_iter().collect();
+        let mut found = Vec::new();
+        for batch in candidates.chunks(MULTIPLE_ACCOUNTS) {
+            let r: WithContext<Vec<Option<AccountWire>>> = self
+                .call(
+                    "getMultipleAccounts",
+                    json!([batch, {"encoding": "base64", "commitment": "confirmed"}]),
+                )
+                .await?;
+            for (addr, account) in batch.iter().zip(r.value) {
+                let Some(account) = account else { continue };
+                let owner = decode32(&account.owner)?;
+                let data = base64::engine::general_purpose::STANDARD
+                    .decode(&account.data.0)
+                    .context("getMultipleAccounts: bad base64")?;
+                let opened_by_me = afterglow::Quorum::parse(&owner, &data)
+                    .is_ok_and(|q| q.opener() == &opener.to_bytes());
+                if opened_by_me {
+                    found.push((Pubkey::new_from_array(decode32(addr)?), data));
+                }
+            }
+        }
+        Ok(found)
     }
 
     async fn balance(&self, addr: &Pubkey) -> Result<u64> {
@@ -469,17 +571,102 @@ mod tests {
         assert_eq!(s.rank_of(&Pubkey::new_unique()), None);
     }
 
+    fn quorum_data(slot: u64, opener: &Pubkey) -> Vec<u8> {
+        let mut q = vec![0u8; afterglow::quorum_len(3)];
+        q[..8].copy_from_slice(&afterglow::QUORUM_DISC);
+        q[afterglow::Q_SLOT..afterglow::Q_SLOT + 8].copy_from_slice(&slot.to_le_bytes());
+        q[afterglow::Q_OPENER..afterglow::Q_OPENER + 32].copy_from_slice(opener.as_ref());
+        q[afterglow::Q_BITMAP_LEN..afterglow::Q_BITMAP_LEN + 4]
+            .copy_from_slice(&3u32.to_le_bytes());
+        q
+    }
+
+    /// Without `getProgramAccounts` (gone in Agave 5.0): the quorums still
+    /// open among the accounts of the payer's recent transactions, back to
+    /// [`RECOVER_WINDOW`] slots before its newest one.
+    #[tokio::test]
+    async fn recovers_open_quorums_from_the_payers_transactions() {
+        let payer = Pubkey::new_unique();
+        let (mine, closed, theirs, other) = (
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+        );
+        let old_mine = Pubkey::new_unique();
+        let newest = 100_000;
+        let tx = |slot, keys: Vec<Pubkey>, fetchable| MockTx {
+            signature: Signature::from(rand_bytes()),
+            slot,
+            keys,
+            fetchable,
+        };
+        let txs = vec![
+            tx(
+                newest,
+                vec![payer, mine, afterglow_client::ix::latest_address()],
+                true,
+            ),
+            tx(newest - 10, vec![payer, closed], true),
+            tx(newest - 20, vec![payer, theirs, other], true),
+            // Past the window: never fetched, even with an open quorum in it.
+            tx(newest - RECOVER_WINDOW - 1, vec![payer, old_mine], false),
+        ];
+        let url = mock_rpc_with(
+            vec![
+                (mine, afterglow::ID, quorum_data(newest, &payer)),
+                (
+                    theirs,
+                    afterglow::ID,
+                    quorum_data(newest, &Pubkey::new_unique()),
+                ),
+                (other, [7; 32], vec![1, 2, 3]),
+                (old_mine, afterglow::ID, quorum_data(1, &payer)),
+            ],
+            txs,
+        )
+        .await;
+        let found = RpcChain::new(url).quorums_opened_by(&payer).await.unwrap();
+        assert_eq!(found, vec![(mine, quorum_data(newest, &payer))]);
+    }
+
     /// A JSON-RPC node holding `accounts` (address → (owner, data)).
     async fn mock_rpc(accounts: Vec<(Pubkey, [u8; 32], Vec<u8>)>) -> String {
+        mock_rpc_with(accounts, vec![]).await
+    }
+
+    /// One of the payer's transactions in [`mock_rpc_with`]: its signature,
+    /// slot, account keys, and whether `getTransaction` may be asked for it.
+    #[derive(Clone)]
+    struct MockTx {
+        signature: Signature,
+        slot: u64,
+        keys: Vec<Pubkey>,
+        fetchable: bool,
+    }
+
+    /// [`mock_rpc`] plus the payer's history, newest first, served two
+    /// signatures a page.
+    async fn mock_rpc_with(accounts: Vec<(Pubkey, [u8; 32], Vec<u8>)>, txs: Vec<MockTx>) -> String {
         use axum::{routing::post, Json, Router};
         let accounts: HashMap<String, ([u8; 32], Vec<u8>)> = accounts
             .into_iter()
             .map(|(a, o, d)| (a.to_string(), (o, d)))
             .collect();
+        let account_json = |accounts: &HashMap<String, ([u8; 32], Vec<u8>)>, addr: &str| {
+            accounts.get(addr).map(|(o, d)| {
+                json!({
+                    "owner": bs58::encode(o).into_string(),
+                    "data": [base64::engine::general_purpose::STANDARD.encode(d), "base64"],
+                    "lamports": 1, "executable": false, "rentEpoch": 0, "space": d.len(),
+                })
+            })
+        };
         let app = Router::new().route(
             "/",
             post(move |Json(req): Json<Value>| {
                 let accounts = accounts.clone();
+                let txs = txs.clone();
                 async move {
                     let result = match req["method"].as_str().unwrap() {
                         "getSlot" => json!(1234),
@@ -487,14 +674,36 @@ mod tests {
                             "value": {"blockhash": bs58::encode([3u8; 32]).into_string(),
                                 "lastValidBlockHeight": 9}}),
                         "getBlockHeight" => json!(8),
-                        "getProgramAccounts" => {
-                            let f = &req["params"][1]["filters"];
-                            assert_eq!(f[0]["memcmp"]["bytes"], bs58::encode(afterglow::QUORUM_DISC).into_string());
-                            assert_eq!(f[1]["memcmp"]["offset"], afterglow::Q_OPENER);
-                            json!([{"pubkey": bs58::encode([6u8; 32]).into_string(), "account": {
-                                "owner": bs58::encode(afterglow::ID).into_string(),
-                                "data": [base64::engine::general_purpose::STANDARD.encode([1u8, 2]), "base64"],
-                                "lamports": 1, "executable": false, "rentEpoch": 0, "space": 2}}])
+                        "getSignaturesForAddress" => {
+                            let before = req["params"][1]["before"].as_str().map(|b| b.to_string());
+                            let start = match before {
+                                Some(b) => txs.iter().position(|t| t.signature.to_string() == b).unwrap() + 1,
+                                None => 0,
+                            };
+                            let page: Vec<Value> = txs[start.min(txs.len())..]
+                                .iter()
+                                .take(2)
+                                .map(|t| json!({"signature": t.signature.to_string(), "slot": t.slot, "err": null}))
+                                .collect();
+                            json!(page)
+                        }
+                        "getTransaction" => {
+                            let sig = req["params"][0].as_str().unwrap();
+                            let t = txs.iter().find(|t| t.signature.to_string() == sig).unwrap();
+                            assert!(t.fetchable, "fetched a transaction outside the window");
+                            let keys: Vec<String> = t.keys.iter().map(|k| k.to_string()).collect();
+                            json!({"slot": t.slot, "transaction": {"signatures": [sig],
+                                "message": {"accountKeys": keys}},
+                                "meta": {"err": null, "loadedAddresses": {"writable": [], "readonly": []}}})
+                        }
+                        "getMultipleAccounts" => {
+                            let value: Vec<Value> = req["params"][0]
+                                .as_array()
+                                .unwrap()
+                                .iter()
+                                .map(|a| account_json(&accounts, a.as_str().unwrap()).unwrap_or(Value::Null))
+                                .collect();
+                            json!({"context": {"slot": 1}, "value": value})
                         }
                         "getBalance" => json!({"context": {"slot": 1}, "value": 777}),
                         "getSignatureStatuses" => {
@@ -627,10 +836,6 @@ mod tests {
         );
         assert_eq!(c.latest_blockhash().await.unwrap(), ([3; 32], 9));
         assert_eq!(c.block_height().await.unwrap(), 8);
-        assert_eq!(
-            c.quorums_opened_by(&vote).await.unwrap(),
-            vec![(Pubkey::new_from_array([6; 32]), vec![1, 2])]
-        );
         let mut v4 = vec![0u8; 200];
         v4[..4].copy_from_slice(&3u32.to_le_bytes());
         v4[144] = 1;

@@ -57,8 +57,13 @@ pub trait Chain: Send + Sync + 'static {
     /// Data of the epoch-stakes `current` and `previous` accounts (those
     /// that exist).
     async fn stake_sets(&self) -> Result<Vec<Vec<u8>>>;
-    /// Every `FalconKey` account's data, with the slot it was read at.
-    async fn falcon_keys(&self) -> Result<(u64, Vec<Vec<u8>>)>;
+    /// Every vote account `getVoteAccounts` lists, unstaked and delinquent
+    /// ones included.
+    async fn vote_accounts(&self) -> Result<Vec<Pubkey>>;
+    /// The `FalconKey` accounts of `votes` that exist (read at their PDAs:
+    /// `getProgramAccounts` is gone in Agave 5.0), with the slot they were
+    /// read at.
+    async fn falcon_keys(&self, votes: &[Pubkey]) -> Result<(u64, Vec<Vec<u8>>)>;
     /// The oldest slot the node still has the block of.
     async fn first_available_block(&self) -> Result<u64>;
     /// Notes from `logsSubscribe` for the program at `finalized`. The
@@ -257,38 +262,69 @@ impl Chain for RpcChain {
             .collect()
     }
 
-    async fn falcon_keys(&self) -> Result<(u64, Vec<Vec<u8>>)> {
+    async fn vote_accounts(&self) -> Result<Vec<Pubkey>> {
         #[derive(Deserialize)]
-        struct Keyed {
-            account: AccountWire,
+        #[serde(rename_all = "camelCase")]
+        struct Vote {
+            vote_pubkey: String,
         }
-        let filters = json!([
-            {"dataSize": afterglow::FALCON_KEY_LEN},
-            {"memcmp": {"offset": 0, "bytes": bs58::encode(afterglow::FALCON_KEY_DISC).into_string()}},
-        ]);
-        let r: WithContext<Vec<Keyed>> = self
+        #[derive(Deserialize)]
+        struct Status {
+            current: Vec<Vote>,
+            delinquent: Vec<Vote>,
+        }
+        let r: Status = self
             .call(
-                "getProgramAccounts",
-                json!([program(), {
-                    "encoding": "base64",
-                    "commitment": "finalized",
-                    "withContext": true,
-                    "filters": filters
-                }]),
+                "getVoteAccounts",
+                json!([{"commitment": "finalized", "keepUnstakedDelinquents": true}]),
             )
             .await?;
-        let data = r
-            .value
-            .into_iter()
-            .map(|k| b64(&k.account.data.0))
-            .collect::<Result<_>>()?;
-        Ok((r.context.slot, data))
+        r.current
+            .iter()
+            .chain(&r.delinquent)
+            .map(|v| {
+                v.vote_pubkey
+                    .parse()
+                    .map_err(|e| anyhow!("getVoteAccounts: bad vote pubkey: {e}"))
+            })
+            .collect()
+    }
+
+    /// `getMultipleAccounts` in batches of [`MULTIPLE_ACCOUNTS`], each read
+    /// no older than the first (`minContextSlot`). The slot returned is the
+    /// newest read: a key that changed between two batches' slots has that
+    /// change in the indexed history, so seeding never takes its account
+    /// state (see [`crate::indexer::Indexer::seed`]).
+    async fn falcon_keys(&self, votes: &[Pubkey]) -> Result<(u64, Vec<Vec<u8>>)> {
+        let addrs: Vec<String> = votes
+            .iter()
+            .map(|v| crate::keys::falcon_key_address(v).to_string())
+            .collect();
+        let mut slot = 0u64;
+        let mut data = Vec::new();
+        for batch in addrs.chunks(MULTIPLE_ACCOUNTS) {
+            let mut config = json!({"encoding": "base64", "commitment": "finalized"});
+            if slot > 0 {
+                config["minContextSlot"] = slot.into();
+            }
+            let r: WithContext<Vec<Option<AccountWire>>> = self
+                .call("getMultipleAccounts", json!([batch, config]))
+                .await?;
+            slot = slot.max(r.context.slot);
+            for a in r.value.into_iter().flatten() {
+                data.push(b64(&a.data.0)?);
+            }
+        }
+        Ok((slot, data))
     }
 
     async fn subscribe(&self) -> Result<mpsc::Receiver<Note>> {
         subscribe_ws(&self.ws_url, PING_EVERY).await
     }
 }
+
+/// Addresses per `getMultipleAccounts`: the RPC limit.
+pub const MULTIPLE_ACCOUNTS: usize = 100;
 
 /// How often the websocket is pinged, so a quiet cluster still shows the
 /// connection alive (the pong is a frame) and a dead one fails a write.
@@ -383,6 +419,10 @@ pub mod fake {
         pub txs: Vec<RpcTransaction>,
         pub slot: u64,
         pub stake_sets: Vec<Vec<u8>>,
+        /// What `getVoteAccounts` lists.
+        pub votes: Vec<Pubkey>,
+        /// Every `FalconKey` account on the fake chain; `falcon_keys` returns
+        /// those of the votes asked for.
         pub keys: (u64, Vec<Vec<u8>>),
         /// Page size of `signatures` (to exercise paging).
         pub page: usize,
@@ -463,8 +503,24 @@ pub mod fake {
             Ok(self.0.lock().unwrap().stake_sets.clone())
         }
 
-        async fn falcon_keys(&self) -> Result<(u64, Vec<Vec<u8>>)> {
-            Ok(self.0.lock().unwrap().keys.clone())
+        async fn vote_accounts(&self) -> Result<Vec<Pubkey>> {
+            Ok(self.0.lock().unwrap().votes.clone())
+        }
+
+        async fn falcon_keys(&self, votes: &[Pubkey]) -> Result<(u64, Vec<Vec<u8>>)> {
+            let g = self.0.lock().unwrap();
+            let asked: std::collections::HashSet<_> = votes.iter().collect();
+            let found = g
+                .keys
+                .1
+                .iter()
+                .filter(|d| {
+                    afterglow::FalconKey::parse(&afterglow::ID, d)
+                        .is_ok_and(|k| asked.contains(&Pubkey::new_from_array(*k.vote())))
+                })
+                .cloned()
+                .collect();
+            Ok((g.keys.0, found))
         }
 
         async fn subscribe(&self) -> Result<mpsc::Receiver<Note>> {

@@ -66,7 +66,9 @@ impl App {
 /// `GET /v1/summary`.
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
 #[schema(examples(json!({
-    "registered_stake": 7200000, "locked_stake": 4100000, "total_stake": 10000000, "epoch": 812,
+    "registered_stake": 7200000, "locked_stake": 4100000, "total_stake": 10000000,
+    "registered_stake_pct": 72.0, "locked_stake_pct": 41.0,
+    "registered_validators": 412, "locked_validators": 230, "total_validators": 980, "epoch": 812,
     "latest_finalized_slot": 351936, "latest_final_offchain_slot": 352000, "latest_pq_final_slot": 351872
 })))]
 pub struct Summary {
@@ -76,6 +78,17 @@ pub struct Summary {
     pub locked_stake: u64,
     /// The current epoch's total stake.
     pub total_stake: u64,
+    /// `registered_stake` as a percentage of `total_stake` (0–100, four
+    /// decimals); `null` while the total is unknown.
+    pub registered_stake_pct: Option<f64>,
+    /// `locked_stake` as a percentage of `total_stake`.
+    pub locked_stake_pct: Option<f64>,
+    /// Vote accounts with a Falcon key, staked or not.
+    pub registered_validators: u64,
+    /// Of those, the ones whose key is locked now.
+    pub locked_validators: u64,
+    /// Vote accounts in the current epoch's stake set.
+    pub total_validators: u64,
     /// The epoch of the newest stake set; `null` before the first.
     pub epoch: Option<u64>,
     /// Newest checkpoint the program finalized.
@@ -92,7 +105,7 @@ pub struct Summary {
     "vote": "7Np41oeYqPefeNQEHSv1UDhYrehxin3NStELsSKCT4K2",
     "falcon_key_hash": "3f2a9c0de1b84a77c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c",
     "registered_slot": 340001, "bls_recovery": true, "pending_reregister_epoch": null,
-    "counter": 1, "stake": 1200000, "last_signed_slot": 351936, "locked": false
+    "counter": 1, "stake": 1200000, "stake_pct": 1.2, "last_signed_slot": 351936, "locked": false
 })))]
 pub struct Validator {
     pub vote: String,
@@ -106,6 +119,9 @@ pub struct Validator {
     pub counter: u64,
     /// Stake in the current epoch's set (0 if not in it).
     pub stake: u64,
+    /// `stake` as a percentage of the set's total (0–100, four decimals);
+    /// `null` before the first stake set.
+    pub stake_pct: Option<f64>,
     /// Newest finalized checkpoint it signed.
     pub last_signed_slot: Option<u64>,
     /// BLS recovery off and no re-registration pending.
@@ -136,6 +152,7 @@ pub struct ValidatorDetail {
     "slot": 1088, "bank_hash": "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90",
     "quorum": "Gk3rZ7q1ZQmK6bKXqZ5n2C9yq3wV8f1m4t7u5B6dJx2H", "epoch": 2, "state": "finalized",
     "signed_stake": 6200000, "locked_stake": 4100000, "unknown_stake": 0, "total_stake": 10000000,
+    "signed_stake_pct": 62.0, "locked_stake_pct": 41.0,
     "pq_final": false, "signers": 41,
     "txs": ["5VERv8NMvzbJMEkV8xnrLkEaWRtSz9CosKDYjCJjBRnbJLgp8uirBgmQpjKhoR4tjF3ZpRzrFmBV6UjKdiSZkQUW"]
 })))]
@@ -157,6 +174,11 @@ pub struct Checkpoint {
     /// snapshot. `null` when the stake set is unknown.
     pub unknown_stake: Option<u64>,
     pub total_stake: u64,
+    /// `signed_stake` as a percentage of `total_stake` (0–100, four decimals).
+    pub signed_stake_pct: Option<f64>,
+    /// `locked_stake` as a percentage of `total_stake`; `null` when
+    /// `locked_stake` is.
+    pub locked_stake_pct: Option<f64>,
     /// Locked stake reached 60% of `total_stake`: `true` once the known
     /// locked stake does, `false` once it could not even with every unknown
     /// key locked, else `null`.
@@ -194,9 +216,48 @@ pub struct CheckpointDetail {
     pub locked_stake: Option<u64>,
     pub unknown_stake: Option<u64>,
     pub total_stake: u64,
+    pub signed_stake_pct: Option<f64>,
+    pub locked_stake_pct: Option<f64>,
     pub pq_final: Option<bool>,
     pub txs: Vec<String>,
     pub signers: Vec<Signer>,
+}
+
+/// One checkpoint validators are still signing, offchain: from the
+/// coordinator's live stream. `pending` below the 60% threshold,
+/// `final_offchain` at or above it but not yet finalized onchain.
+#[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
+#[schema(examples(json!({
+    "slot": 352064, "message_hash": "7c1e0f9a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6",
+    "bank_hash": "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90", "state": "pending",
+    "signers": 18, "signed_stake": 3100000, "signed_stake_pct": 31.0, "locked_stake": 1200000,
+    "locked_stake_pct": 12.0, "total_stake": 10000000, "threshold_pct": 60.0
+})))]
+pub struct PendingCheckpoint {
+    pub slot: u64,
+    /// The signed message's hash (hex): competing bank hashes at one slot
+    /// are separate rows.
+    pub message_hash: String,
+    /// The attested bank hash (from the slot's `SlotHashes` entry), hex.
+    pub bank_hash: String,
+    /// `pending` or `final_offchain`.
+    pub state: CheckpointState,
+    /// Verified signatures held.
+    pub signers: u32,
+    pub signed_stake: u64,
+    pub signed_stake_pct: Option<f64>,
+    /// Signed stake whose keys are locked now.
+    pub locked_stake: u64,
+    pub locked_stake_pct: Option<f64>,
+    pub total_stake: u64,
+    /// The share of `total_stake` that finalizes it: 60.
+    pub threshold_pct: f64,
+}
+
+/// `part` as a percentage of `total`, rounded to four decimals; `None` for
+/// a zero total.
+pub fn pct(part: u64, total: u64) -> Option<f64> {
+    (total > 0).then(|| (part as f64 * 1_000_000.0 / total as f64).round() / 10_000.0)
 }
 
 #[derive(Serialize)]
@@ -265,6 +326,8 @@ fn checkpoint_view(cp: &CheckpointRow, d: Derived) -> Checkpoint {
         locked_stake: d.locked_stake,
         unknown_stake: d.unknown_stake,
         total_stake: cp.total_stake,
+        signed_stake_pct: pct(cp.signed_stake, cp.total_stake),
+        locked_stake_pct: d.locked_stake.and_then(|l| pct(l, cp.total_stake)),
         pq_final: d.pq_final,
         signers: cp.signer_count,
         txs: cp.txs.iter().map(|t| t.to_string()).collect(),
@@ -282,6 +345,10 @@ async fn summary(State(app): State<Arc<App>>) -> ApiResult<Summary> {
     let set = current_set(&*app.store).await?;
     let keys = app.keys.read().unwrap().clone();
     let (mut registered, mut locked) = (0, 0);
+    let registered_validators = keys.as_ref().map_or(0, |k| k.keys.len() as u64);
+    let locked_validators = keys.as_ref().map_or(0, |k| {
+        k.keys.values().filter(|k| k.state.locked()).count() as u64
+    });
     if let (Some(set), Some(keys)) = (&set, &keys) {
         for (v, stake) in &set.entries {
             if let Some(k) = keys.keys.get(v) {
@@ -293,10 +360,16 @@ async fn summary(State(app): State<Arc<App>>) -> ApiResult<Summary> {
         }
     }
     let latest = app.store.checkpoints(None, 1).await?;
+    let total = set.as_ref().map(StakeSetRow::total).unwrap_or(0);
     Ok(Json(Summary {
         registered_stake: registered,
         locked_stake: locked,
-        total_stake: set.as_ref().map(StakeSetRow::total).unwrap_or(0),
+        total_stake: total,
+        registered_stake_pct: pct(registered, total),
+        locked_stake_pct: pct(locked, total),
+        registered_validators,
+        locked_validators,
+        total_validators: set.as_ref().map_or(0, |s| s.entries.len() as u64),
         epoch: set.as_ref().map(|s| s.epoch),
         latest_finalized_slot: latest.first().map(|c| c.slot),
         latest_final_offchain_slot: app.hub.latest_final_offchain(),
@@ -306,6 +379,7 @@ async fn summary(State(app): State<Arc<App>>) -> ApiResult<Summary> {
 
 async fn validator_rows(app: &App) -> anyhow::Result<Vec<Validator>> {
     let set = current_set(&*app.store).await?;
+    let total = set.as_ref().map(StakeSetRow::total);
     let stakes: HashMap<Pubkey, u64> = set
         .map(|s| s.entries.into_iter().collect())
         .unwrap_or_default();
@@ -322,6 +396,7 @@ async fn validator_rows(app: &App) -> anyhow::Result<Vec<Validator>> {
             pending_reregister_epoch: k.state.pending_ready_epoch(),
             counter: k.state.counter,
             stake: stakes.get(vote).copied().unwrap_or(0),
+            stake_pct: total.and_then(|t| pct(stakes.get(vote).copied().unwrap_or(0), t)),
             last_signed_slot: last.get(vote).copied(),
             locked: k.state.locked(),
         })
@@ -386,6 +461,40 @@ async fn checkpoints(
     ))
 }
 
+async fn pending(State(app): State<Arc<App>>) -> ApiResult<Vec<PendingCheckpoint>> {
+    let threshold_pct = afterglow::THRESHOLD_BPS as f64 / 100.0;
+    let mut rows: Vec<PendingCheckpoint> = app
+        .hub
+        .live()
+        .into_iter()
+        .filter(|e| {
+            matches!(
+                e.state,
+                CheckpointState::Pending | CheckpointState::FinalOffchain
+            )
+        })
+        .map(|e| PendingCheckpoint {
+            signed_stake_pct: pct(e.signed_stake, e.total_stake),
+            locked_stake_pct: pct(e.locked_stake, e.total_stake),
+            slot: e.slot,
+            message_hash: e.message_hash,
+            bank_hash: e.bank_hash,
+            state: e.state,
+            signers: e.signers,
+            signed_stake: e.signed_stake,
+            locked_stake: e.locked_stake,
+            total_stake: e.total_stake,
+            threshold_pct,
+        })
+        .collect();
+    rows.sort_by(|a, b| {
+        b.slot
+            .cmp(&a.slot)
+            .then_with(|| b.signed_stake.cmp(&a.signed_stake))
+    });
+    Ok(Json(rows))
+}
+
 async fn checkpoint(
     State(app): State<Arc<App>>,
     slot: Result<Path<u64>, PathRejection>,
@@ -418,6 +527,8 @@ async fn checkpoint(
         locked_stake: v.locked_stake,
         unknown_stake: v.unknown_stake,
         total_stake: v.total_stake,
+        signed_stake_pct: v.signed_stake_pct,
+        locked_stake_pct: v.locked_stake_pct,
         pq_final: v.pq_final,
         txs: v.txs,
         signers: list
@@ -505,7 +616,7 @@ pub async fn serve_until(
 
 /// Every route of [`router`] as `(method, path)`: the one list the router
 /// is built from and the OpenAPI document is checked against.
-pub const ROUTES: [(&str, &str); 8] = [
+pub const ROUTES: [(&str, &str); 9] = [
     ("get", "/health"),
     ("get", "/metrics"),
     ("get", "/v1/summary"),
@@ -513,6 +624,7 @@ pub const ROUTES: [(&str, &str); 8] = [
     ("get", "/v1/validators/{vote}"),
     ("get", "/v1/checkpoints"),
     ("get", "/v1/checkpoints/{slot}"),
+    ("get", "/v1/pending"),
     ("get", "/v1/stream"),
 ];
 
@@ -525,6 +637,7 @@ fn handler(method: &str, path: &str) -> axum::routing::MethodRouter<Arc<App>> {
         ("get", "/v1/validators/{vote}") => get(validator),
         ("get", "/v1/checkpoints") => get(checkpoints),
         ("get", "/v1/checkpoints/{slot}") => get(checkpoint),
+        ("get", "/v1/pending") => get(pending),
         ("get", "/v1/stream") => get(crate::stream::stream),
         _ => unreachable!("ROUTES lists {method} {path} without a handler"),
     }
@@ -719,6 +832,96 @@ mod tests {
             ),
             (128.into(), 256.into())
         );
+    }
+
+    #[tokio::test]
+    async fn summary_counts_validators_and_shows_percentages() {
+        let (_app, r) = fixture().await;
+        let (_, j) = get_json(&r, "/v1/summary").await;
+        // a (65, locked) and b (25) registered; c (10) not.
+        assert_eq!(
+            (
+                j["registered_validators"].clone(),
+                j["locked_validators"].clone(),
+                j["total_validators"].clone()
+            ),
+            (2.into(), 1.into(), 3.into())
+        );
+        assert_eq!(
+            (
+                j["registered_stake_pct"].as_f64(),
+                j["locked_stake_pct"].as_f64()
+            ),
+            (Some(90.0), Some(65.0))
+        );
+        let (_, list) = get_json(&r, "/v1/validators").await;
+        let pcts: Vec<f64> = list
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["stake_pct"].as_f64().unwrap())
+            .collect();
+        assert_eq!(pcts, [65.0, 25.0]);
+        let (_, cps) = get_json(&r, "/v1/checkpoints").await;
+        assert_eq!(cps[0]["signed_stake_pct"].as_f64(), Some(90.0));
+    }
+
+    #[test]
+    fn percentages_round_to_four_places_and_need_a_total() {
+        assert_eq!(pct(1, 3), Some(33.3333));
+        assert_eq!(pct(2, 3), Some(66.6667));
+        assert_eq!(pct(5, 0), None);
+        assert_eq!(pct(u64::MAX, u64::MAX), Some(100.0));
+    }
+
+    #[tokio::test]
+    async fn pending_lists_checkpoints_still_collecting_signatures() {
+        let (app, r) = fixture().await;
+        let ev = |slot, state, signed_stake, locked_stake, signers| {
+            afterglow_core::api::CheckpointEvent {
+                slot,
+                message_hash: format!("{slot:064x}"),
+                bank_hash: "bb".repeat(32),
+                state,
+                signed_stake,
+                locked_stake,
+                total_stake: 100,
+                signers,
+                tx: None,
+            }
+        };
+        app.hub
+            .publish(ev(299, CheckpointState::Finalized, 80, 40, 5));
+        app.hub
+            .publish(ev(300, CheckpointState::Pending, 30, 10, 2));
+        app.hub
+            .publish(ev(301, CheckpointState::FinalOffchain, 70, 20, 4));
+        let (s, j) = get_json(&r, "/v1/pending").await;
+        assert_eq!(s, StatusCode::OK, "{j}");
+        let rows = j.as_array().unwrap();
+        let slots: Vec<u64> = rows.iter().map(|c| c["slot"].as_u64().unwrap()).collect();
+        assert_eq!(slots, [301, 300]);
+        let p = &rows[1];
+        assert_eq!(p["state"], "pending");
+        assert_eq!(p["message_hash"], format!("{:064x}", 300));
+        assert_eq!(p["bank_hash"], "bb".repeat(32));
+        assert_eq!(
+            (
+                p["signers"].clone(),
+                p["signed_stake"].clone(),
+                p["total_stake"].clone()
+            ),
+            (2.into(), 30.into(), 100.into())
+        );
+        assert_eq!(
+            (
+                p["signed_stake_pct"].as_f64(),
+                p["locked_stake_pct"].as_f64()
+            ),
+            (Some(30.0), Some(10.0))
+        );
+        assert_eq!(p["threshold_pct"].as_f64(), Some(60.0));
+        assert_eq!(rows[0]["state"], "final_offchain");
     }
 
     #[tokio::test]
