@@ -16,7 +16,7 @@ shift
 fd=$(cd "$fd" && pwd)
 [ -f "$fd/src/app/firedancer/main.c" ] || { echo "$fd is not a Firedancer checkout" >&2; exit 1; }
 mkdir -p "$fd/src/app/afterglow-fd-tap"
-cp "$here/tap.c" "$here/Local.mk" "$fd/src/app/afterglow-fd-tap/"
+cp "$here/tap.c" "$here/tap_mcache_head.h" "$here/Local.mk" "$fd/src/app/afterglow-fd-tap/"
 cd "$fd"
 make -j"$(nproc)" afterglow-fd-tap "$@" >&2
 bin=$(ls -t build/*/*/*/bin/afterglow-fd-tap | head -1)

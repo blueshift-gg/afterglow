@@ -173,17 +173,22 @@ jobs:
           git fetch -q --depth 1 --filter=blob:none origin "$FIREDANCER_COMMIT"
           git checkout -q FETCH_HEAD
           test "$(git rev-parse HEAD)" = "$FIREDANCER_COMMIT"
-      - name: Compile tap.c (no link)
+      - name: Compile tap.c (no link) and run test_tap
         run: |
           fd="$RUNNER_TEMP/fd"
           mkdir "$fd/src/app/afterglow-fd-tap"
-          cp firedancer-tap/tap.c "$fd/src/app/afterglow-fd-tap/"
+          cp firedancer-tap/tap.c firedancer-tap/tap_mcache_head.h firedancer-tap/test_tap.c "$fd/src/app/afterglow-fd-tap/"
           cd "$fd"
-          gcc -fsyntax-only -std=c17 -Isrc -march=haswell \
-            -DFD_HAS_HOSTED=1 -DFD_HAS_THREADS=1 -DFD_HAS_ATOMIC=1 \
-            -DFD_HAS_ALLOCA=1 -DFD_HAS_DOUBLE=1 -DFD_HAS_INT128=1 -DFD_HAS_X86=1 \
-            -D_XOPEN_SOURCE=700 -D_GNU_SOURCE -Wall -Wextra -Werror \
-            src/app/afterglow-fd-tap/tap.c
+          cflags=(-std=c17 -Isrc -march=haswell
+            -DFD_HAS_HOSTED=1 -DFD_HAS_THREADS=1 -DFD_HAS_ATOMIC=1
+            -DFD_HAS_ALLOCA=1 -DFD_HAS_DOUBLE=1 -DFD_HAS_INT128=1 -DFD_HAS_X86=1
+            -D_XOPEN_SOURCE=700 -D_GNU_SOURCE -Wall -Wextra -Werror)
+          gcc -fsyntax-only "${cflags[@]}" src/app/afterglow-fd-tap/tap.c
+          gcc -O2 "${cflags[@]}" \
+            src/app/afterglow-fd-tap/test_tap.c \
+            src/tango/mcache/fd_mcache.c \
+            -o "$RUNNER_TEMP/test_tap"
+          "$RUNNER_TEMP/test_tap"
 
   scripts:
     runs-on: ubuntu-latest

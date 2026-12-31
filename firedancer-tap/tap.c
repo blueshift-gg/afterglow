@@ -41,6 +41,7 @@
 #include "../../discof/genesis/genesis_hash.h"
 #include "../../util/fd_version.h"
 #include "../../util/sandbox/fd_sandbox.h"
+#include "tap_mcache_head.h"
 
 #include <errno.h>
 #include <signal.h>
@@ -197,8 +198,7 @@ tap_cmd_fn( args_t *   args,
   emit_hello( has_genesis, genesis, version );
   FD_LOG_NOTICE(( "attached to %s replay_out (depth %lu), read-only", config->name, depth ));
 
-  ulong seq    = fd_mcache_seq_query( fd_mcache_seq_laddr_const( mcache ) );
-  int   synced = 0; /* until the first frag is read, falling behind is not a gap */
+  ulong seq = tap_mcache_head_seq( mcache, depth );
   ulong frags = 0UL, emitted = 0UL, gaps = 0UL, idle = 0UL;
   static uchar buf[ sizeof(fd_replay_message_t) ];
 
@@ -222,12 +222,10 @@ tap_cmd_fn( args_t *   args,
     }
     if( diff>0L ) {
       /* Overrun: the producer lapped us. */
-      if( synced ) {
-        gaps++;
-        emit_gap( seq, seq_found );
-        FD_LOG_WARNING(( "overrun at seq %lu (found %lu)", seq, seq_found ));
-      }
-      seq = seq_found;
+      gaps++;
+      emit_gap( seq, seq_found );
+      FD_LOG_WARNING(( "overrun at seq %lu (found %lu)", seq, seq_found ));
+      seq = tap_mcache_head_seq( mcache, depth );
       continue;
     }
     ulong sig   = __atomic_load_n( &mline->sig,   __ATOMIC_RELAXED );
@@ -247,16 +245,13 @@ tap_cmd_fn( args_t *   args,
     if( FD_UNLIKELY( seq_test!=seq || bad ) ) {
       /* Overwritten while reading, or a frag outside the data region:
          either way what was copied cannot be trusted. */
-      if( synced ) {
-        gaps++;
-        emit_gap( seq, seq_test );
-        FD_LOG_WARNING(( "%s at seq %lu (chunk %lu, sz %lu)", bad ? "frag outside the dcache" : "overrun while reading",
-                         seq, chunk, sz ));
-      }
-      seq = fd_mcache_seq_query( fd_mcache_seq_laddr_const( mcache ) );
+      gaps++;
+      emit_gap( seq, seq_test );
+      FD_LOG_WARNING(( "%s at seq %lu (chunk %lu, sz %lu)", bad ? "frag outside the dcache" : "overrun while reading",
+                       seq, chunk, sz ));
+      seq = tap_mcache_head_seq( mcache, depth );
       continue;
     }
-    synced = 1;
     frags++;
     if( sig==REPLAY_SIG_SLOT_COMPLETED ) {
       if( FD_UNLIKELY( sz<sizeof(fd_replay_slot_completed_t) ) )
