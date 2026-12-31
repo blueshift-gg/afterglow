@@ -73,20 +73,49 @@ pub fn read(path: &Path) -> Result<KeyFile> {
     })
 }
 
-/// The public key of the key file at `path`, any form. For a raw key whose
-/// `<file>.pub` exists, only that file is read: the secret is not opened.
+/// The public key of the key file at `path`, any form. The form is found by
+/// peeking at the first non-whitespace byte only. A JSON key is parsed (its
+/// public key is derived or exported; a sibling `.pub` is ignored). For a raw
+/// key whose `<file>.pub` exists, only that file is read: the secret is not
+/// parsed, and its first byte is the public header 0x59.
 pub fn read_public(path: &Path) -> Result<Vec<u8>> {
-    let pp = public_path(path);
-    match std::fs::read(&pp) {
-        Ok(public) => {
-            crate::signer::prepared_key(&public).with_context(|| format!("{}", pp.display()))?;
-            return Ok(public);
+    if !first_byte_is_bracket(path)? {
+        let pp = public_path(path);
+        match std::fs::read(&pp) {
+            Ok(public) => {
+                crate::signer::prepared_key(&public)
+                    .with_context(|| format!("{}", pp.display()))?;
+                return Ok(public);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).with_context(|| format!("reading {}", pp.display())),
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e).with_context(|| format!("reading {}", pp.display())),
     }
     match read(path)? {
         KeyFile::Secret { public, .. } | KeyFile::Public(public) => Ok(public),
+    }
+}
+
+/// Whether the file's first non-whitespace byte is `[`, reading no further.
+fn first_byte_is_bracket(path: &Path) -> Result<bool> {
+    use std::io::Read;
+    let mut f = match std::fs::File::open(path) {
+        Ok(f) => f,
+        // A raw key's `.pub` can stand alone; `read` reports a truly missing key.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+    };
+    let mut byte = [0u8; 1];
+    loop {
+        if f.read(&mut byte)
+            .with_context(|| format!("reading {}", path.display()))?
+            == 0
+        {
+            return Ok(false);
+        }
+        if !byte[0].is_ascii_whitespace() {
+            return Ok(byte[0] == b'[');
+        }
     }
 }
 
@@ -309,5 +338,37 @@ mod tests {
         let body = std::fs::read(&path).unwrap();
         assert!(!body.contains(&b' '));
         assert!(write_json_secret(&path, &secret_of(&kp)).is_err());
+    }
+
+    #[test]
+    fn json_key_ignores_a_stray_pub_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("k.json");
+        let kp = FalconKeypair::generate();
+        write_json_secret(&path, &secret_of(&kp)).unwrap();
+        std::fs::write(public_path(&path), FalconKeypair::generate().public).unwrap();
+        assert_eq!(read_public(&path).unwrap(), kp.public);
+    }
+
+    #[test]
+    fn json_export_ignores_a_stray_pub_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("k.pub.json");
+        let kp = FalconKeypair::generate();
+        write_json_public(&path, &kp.public).unwrap();
+        std::fs::write(public_path(&path), FalconKeypair::generate().public).unwrap();
+        assert_eq!(read_public(&path).unwrap(), kp.public);
+    }
+
+    #[test]
+    fn raw_read_public_does_not_parse_the_secret() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("falcon.key");
+        let kp = FalconKeypair::generate();
+        kp.save(&path).unwrap();
+        let mut sk = secret_of(&kp);
+        sk[1..].fill(0xFF);
+        std::fs::write(&path, sk).unwrap();
+        assert_eq!(read_public(&path).unwrap(), kp.public);
     }
 }
