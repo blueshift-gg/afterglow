@@ -128,11 +128,6 @@ pub struct FakeState {
     /// hash): `open` fails `UnknownSlotHash`. Slots 512 or more behind
     /// `slot` always do.
     pub unknown_slot_hashes: HashSet<u64>,
-    /// Slots with a block: `slot_hashes` serves those at or below `slot`.
-    pub blocks: Vec<u64>,
-    /// `slot_hashes` fails (an RPC error).
-    pub slot_hashes_fail: bool,
-    pub slot_hashes_fetches: u64,
     /// `confirm` answers pending until this many transactions were processed.
     pub confirm_after_sent: usize,
     /// The next this many `quorum_account` reads find nothing.
@@ -182,9 +177,6 @@ impl FakeChain {
                 statuses: HashMap::new(),
                 fail_tags: HashSet::new(),
                 unknown_slot_hashes: HashSet::new(),
-                blocks: Vec::new(),
-                slot_hashes_fail: false,
-                slot_hashes_fetches: 0,
                 balance: 0,
                 balance_reads: 0,
                 balance_down: false,
@@ -606,20 +598,6 @@ impl FakeState {
 }
 
 impl Chain for FakeChain {
-    async fn slot_hashes(&self) -> Result<Vec<(u64, [u8; 32])>> {
-        self.with(|s| {
-            s.slot_hashes_fetches += 1;
-            anyhow::ensure!(!s.slot_hashes_fail, "fake: SlotHashes unavailable");
-            let mut b: Vec<u64> = s.blocks.iter().copied().filter(|&b| b <= s.slot).collect();
-            b.sort_unstable_by(|x, y| y.cmp(x));
-            b.dedup();
-            Ok(b.into_iter()
-                .take(SLOT_HASHES_LEN as usize)
-                .map(|b| (b, [b as u8; 32]))
-                .collect())
-        })
-    }
-
     async fn slot(&self) -> Result<u64> {
         Ok(self.with(|s| {
             s.slot_fetches += 1;

@@ -35,15 +35,15 @@ impl CheckpointSource for Agave {
     }
 }
 
-/// The newest slot in the finalized `SlotHashes`, and the checkpoint of every
-/// window of `cadence` closed by a block after `cursor` (when given) whose checkpoint
-/// block is after `baseline`, oldest first.
+/// The newest slot in the finalized `SlotHashes`, and every checkpoint of
+/// `cadence` (a multiple of its modulo) followed by a block after `cursor`
+/// (when given) and itself after `baseline`, oldest first.
 ///
 /// `baseline` keeps a session from signing anything it did not watch the
 /// node replay: a node booted from a snapshot holds up to 512 `SlotHashes`
 /// entries it never computed, and nothing over RPC says where they end
-/// (spec 2.4). So windows that closed before the session began are never
-/// signed, nor is there any catch-up of windows closed while the sidecar was
+/// (spec 2.4). So checkpoints final before the session began are never
+/// signed, nor is there any catch-up of checkpoints final while the sidecar was
 /// down: a restart costs a few checkpoints, never a signature over a hash the
 /// node did not compute.
 ///
@@ -91,7 +91,7 @@ pub async fn finalized(
         {
             break;
         }
-        if cadence.closes_window(parent.slot, child.slot) {
+        if cadence.is_checkpoint(parent.slot) {
             checkpoints.push(Checkpoint {
                 attestation: Attestation {
                     slot: parent.slot,
@@ -129,8 +129,7 @@ mod tests {
     use crate::testutil::{Node, CADENCE_128, CHECKPOINTS_128};
     use std::sync::atomic::Ordering::Relaxed;
 
-    /// Under a switch from 64 to 128 at 5120, over a chain with a gap
-    /// (5180..=5190): the last block of each window on either side.
+    /// Every 128th slot, over a chain with a gap (5180..=5190).
     #[tokio::test]
     async fn finalized_follows_the_cadence() {
         let node = Node::new([1; 32], 5400, |s| [s as u8; 32]);
@@ -153,16 +152,19 @@ mod tests {
         };
         let (newest, c) = finalized(&rpc, None, 0, &Cadence::DEFAULT).await.unwrap();
         assert_eq!(newest, 300);
-        assert_eq!(slots(&c), [(62, 65), (127, 128), (191, 192), (255, 256)]);
-        // The checkpoint block must be after the baseline...
+        // Multiples of 64 only: 64 has no block, so its window has no
+        // checkpoint (and 0 is not after the baseline).
+        assert_eq!(slots(&c), [(128, 129), (192, 193), (256, 257)]);
+        // The checkpoint block must be after the baseline, and not the
+        // oldest block above it (the session's first bank)...
         let (_, c) = finalized(&rpc, None, 127, &Cadence::DEFAULT).await.unwrap();
-        assert_eq!(slots(&c), [(191, 192), (255, 256)]);
-        // ...and the closing block after the cursor.
-        let (_, c) = finalized(&rpc, Some(192), 0, &Cadence::DEFAULT)
+        assert_eq!(slots(&c), [(192, 193), (256, 257)]);
+        // ...and the block after it after the cursor.
+        let (_, c) = finalized(&rpc, Some(193), 0, &Cadence::DEFAULT)
             .await
             .unwrap();
-        assert_eq!(slots(&c), [(255, 256)]);
-        assert_eq!(c[0].attestation.bank_hash, [255; 32]);
+        assert_eq!(slots(&c), [(256, 257)]);
+        assert_eq!(c[0].attestation.bank_hash, [256u64 as u8; 32]);
         let (_, c) = finalized(&rpc, Some(300), 0, &Cadence::DEFAULT)
             .await
             .unwrap();
@@ -205,7 +207,7 @@ mod tests {
         let (newest, c) = finalized(&rpc, None, 0, &Cadence::DEFAULT).await.unwrap();
         assert_eq!(newest, 281);
         let got: Vec<_> = c.iter().map(|c| (c.attestation.slot, c.child)).collect();
-        assert_eq!(got, [(63, 64), (127, 128), (191, 192), (255, 256)]);
+        assert_eq!(got, [(64, 65), (128, 129), (192, 193), (256, 257)]);
         for c in &c {
             let (slot, hash) = entry((281 - c.attestation.slot) as usize);
             assert_eq!(

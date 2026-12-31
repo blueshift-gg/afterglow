@@ -6,7 +6,7 @@ pub mod api;
 pub mod checkpoint;
 pub mod message;
 
-pub use checkpoint::{Cadence, CadenceError, MAX_WINDOW, MIN_WINDOW};
+pub use checkpoint::{Cadence, CadenceError, MAX_MODULO, MIN_MODULO};
 
 /// Slots a checkpoint candidate stays usable behind the tip: the coordinator
 /// stops accepting and opening it once `slot + CANDIDATE_LIFETIME < tip`,

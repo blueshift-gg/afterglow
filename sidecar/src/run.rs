@@ -232,10 +232,10 @@ struct Session {
 /// It signs only what it watched the node replay and root (spec 2.4, 6.1). A
 /// session's first successful poll sets its baseline and signs nothing; any
 /// failed poll ends the session, and the next one starts over. So windows
-/// that closed while the sidecar was down, or before a snapshot-booted node
+/// that were final while the sidecar was down, or before a snapshot-booted node
 /// replayed past them, are never signed: their `SlotHashes` entries may come
 /// from the snapshot's producer. Then each batch of checkpoints is signed
-/// only once the source confirms every checkpoint block and closing block is
+/// only once the source confirms every checkpoint block and the block after it is
 /// rooted (`agave`: `getBlocks`; `firedancer`: rooted by construction); until
 /// then nothing is signed and the cursor stays put.
 ///
@@ -765,14 +765,14 @@ mod tests {
     async fn run_loop_signs_each_window_once() {
         let mut r = rig().await;
         let m = r.metrics.clone();
-        // Started inside window 0: signs 62 (63 and 64 have no block), 127
-        // and 191.
+        // Started inside window 0: signs 128 and 192 (64 has no block, so
+        // its window has no checkpoint).
         let node = Node::new(GENESIS, 10, same);
         let rpc = node.serve().await;
         r.drive(&rpc, async {
             node.polls_after(1).await;
             node.tip.store(200, Relaxed);
-            reaches(&m, 3).await;
+            reaches(&m, 2).await;
         })
         .await;
         // A second sidecar on the same key, or on a rotated one, is turned away.
@@ -801,34 +801,34 @@ mod tests {
         )
         .await;
         ended.expect("kept running").unwrap_err();
-        assert_eq!(r.mark.slot(), Some(191));
+        assert_eq!(r.mark.slot(), Some(192));
 
-        // On a fork, with 255 closed while the sidecar was down: a new
-        // session never signs what closed before it began, so only 319 is
-        // new.
+        // On a fork, with 256 final while the sidecar was down: a new
+        // session never signs what was final before it began, so only 320
+        // is new.
         let node = Node::new(GENESIS, 256, |s| [!(s as u8); 32]);
         let rpc = node.serve().await;
         r.drive(&rpc, async {
             node.polls_after(1).await;
             node.tip.store(330, Relaxed);
-            reaches(&m, 4).await;
+            reaches(&m, 3).await;
         })
         .await;
 
         assert_eq!(
             r.posted().await,
-            [(62, 62), (127, 127), (191, 191), (319, !(319u64 as u8))],
-            "exactly one POST per window"
+            [(128, 128), (192, 192), (320, !(320u64 as u8))],
+            "exactly one POST per checkpoint"
         );
-        assert_eq!(r.signed(), 4);
+        assert_eq!(r.signed(), 3);
     }
 
-    /// Windows of the coordinator's cadence, not of 64: under 128 only 127
-    /// and 255 close a window (not 62 or 191).
+    /// The coordinator's modulo, not 64: under 128 only 128 and 256 are
+    /// checkpoints (not 192).
     #[tokio::test]
     async fn signs_on_a_non_64_cadence() {
         let mut r = rig().await;
-        r.cadence = CadenceHandle::fixed(afterglow_core::Cadence { window: 128 });
+        r.cadence = CadenceHandle::fixed(afterglow_core::Cadence { modulo: 128 });
         let m = r.metrics.clone();
         let node = Node::new(GENESIS, 10, same);
         let rpc = node.serve().await;
@@ -838,11 +838,11 @@ mod tests {
             reaches(&m, 2).await;
         })
         .await;
-        assert_eq!(r.posted().await, [(127, 127), (255, 255)]);
+        assert_eq!(r.posted().await, [(128, 128), (256, 256u64 as u8)]);
     }
 
     /// Until the coordinator's cadence is known nothing is read or signed;
-    /// once it is, a session starts and signs what closes after it.
+    /// once it is, a session starts and signs what is final after it.
     #[tokio::test]
     async fn signs_nothing_until_a_cadence_is_known() {
         let mut r = rig().await;
@@ -864,7 +864,7 @@ mod tests {
             reaches(&m, 2).await;
         })
         .await;
-        assert_eq!(r.posted().await, [(255, 255), (319, 319u64 as u8)]);
+        assert_eq!(r.posted().await, [(256, 256u64 as u8), (320, 320u64 as u8)]);
     }
 
     #[tokio::test]
@@ -877,24 +877,24 @@ mod tests {
         r.drive(&rpc, async {
             node.polls_after(1).await;
             node.tip.store(200, Relaxed);
-            reaches(&m, 3).await;
-            wait_until("posts", || async { posts.lock().unwrap().len() == 3 }).await;
-            // The coordinator restarts; no window closes from here on, so
-            // no post of the sidecar's own would carry the new boot id.
+            reaches(&m, 2).await;
+            wait_until("posts", || async { posts.lock().unwrap().len() == 2 }).await;
+            // The coordinator restarts; no checkpoint is final from here on,
+            // so no post of the sidecar's own would carry the new boot id.
             *boot.lock().unwrap() = "b".into();
-            wait_until("re-posts", || async { posts.lock().unwrap().len() >= 6 }).await;
+            wait_until("re-posts", || async { posts.lock().unwrap().len() >= 4 }).await;
             node.polls_after(5).await;
         })
         .await;
         let posts = r.posts.lock().unwrap().clone();
-        assert_eq!(posts.len(), 6, "each kept post re-sent once");
-        let mut first = posts[..3].to_vec();
-        let mut again = posts[3..].to_vec();
+        assert_eq!(posts.len(), 4, "each kept post re-sent once");
+        let mut first = posts[..2].to_vec();
+        let mut again = posts[2..].to_vec();
         first.sort_by_key(|p| p.slot);
         again.sort_by_key(|p| p.slot);
         assert_eq!(first, again, "byte-identical re-posts");
-        assert_eq!(r.signed(), 3, "nothing signed again");
-        assert_eq!(m.reposts.load(Relaxed), 3);
+        assert_eq!(r.signed(), 2, "nothing signed again");
+        assert_eq!(m.reposts.load(Relaxed), 2);
     }
 
     #[tokio::test]
@@ -916,25 +916,25 @@ mod tests {
         let rpc = node.serve().await;
         r.drive(&rpc, async {
             node.polls_after(1).await;
-            // The finalized chain now runs 127 -> 131 and 191 -> 193: 127 is
-            // at or below the baseline (130), so its window is not signed.
-            *node.missing.lock().unwrap() = vec![63, 64, 128, 129, 130, 192];
+            // The finalized chain now runs 128 -> 131: 128 is at or below
+            // the baseline (130), so it is not signed though 131 is after it.
+            *node.missing.lock().unwrap() = vec![129, 130];
             node.tip.store(200, Relaxed);
             reaches(&m, 1).await;
             node.polls_after(3).await;
         })
         .await;
-        assert_eq!(r.posted().await, [(191, 191)]);
+        assert_eq!(r.posted().await, [(192, 192)]);
     }
 
     /// A bank's `SlotHashes` ends at its parent: on the first poll of a node
-    /// booted from a snapshot at 319, the newest entry is 318. 319's hash is
-    /// the snapshot producer's, so it is never signed.
+    /// booted from a snapshot at 320 (a checkpoint), the newest entry is 319.
+    /// 320's hash is the snapshot producer's, so it is never signed.
     #[tokio::test]
     async fn snapshot_block_is_never_signed() {
         let mut r = rig().await;
         let m = r.metrics.clone();
-        let node = Node::new(GENESIS, 318, same);
+        let node = Node::new(GENESIS, 319, same);
         let rpc = node.serve().await;
         r.drive(&rpc, async {
             node.polls_after(1).await;
@@ -944,7 +944,7 @@ mod tests {
             reaches(&m, 1).await;
         })
         .await;
-        assert_eq!(r.posted().await, [(383, 383u64 as u8)]);
+        assert_eq!(r.posted().await, [(384, 384u64 as u8)]);
     }
 
     /// Roots keep coming but nothing is ever signed: `/health` goes red.
@@ -1011,8 +1011,8 @@ mod tests {
         let rpc = node.serve().await;
         r.drive(&rpc, async {
             node.polls_after(1).await;
-            // 192 closes 191's window but is not rooted yet.
-            node.rooted.store(191, Relaxed);
+            // 193 follows the checkpoint 192 but is not rooted yet.
+            node.rooted.store(192, Relaxed);
             node.tip.store(200, Relaxed);
             node.polls_after(3).await;
             assert_eq!(m.windows_signed.load(Relaxed), 0);
@@ -1022,7 +1022,7 @@ mod tests {
             node.polls_after(3).await;
         })
         .await;
-        assert_eq!(r.posted().await, [(127, 127), (191, 191)]);
+        assert_eq!(r.posted().await, [(128, 128), (192, 192)]);
     }
 
     #[tokio::test]
@@ -1040,17 +1040,17 @@ mod tests {
             node.blocks.store(2, Relaxed);
             node.polls_after(3).await;
             assert_eq!(m.windows_signed.load(Relaxed), 0, "getBlocks empty");
-            // The cursor stayed put, so both windows are still signed.
+            // The cursor stayed put, so both checkpoints are still signed.
             node.blocks.store(0, Relaxed);
             reaches(&m, 2).await;
             node.polls_after(3).await;
         })
         .await;
-        assert_eq!(r.posted().await, [(127, 127), (191, 191)]);
+        assert_eq!(r.posted().await, [(128, 128), (192, 192)]);
     }
 
     /// A Firedancer node, replayed from two recorded `SlotHashes` reads
-    /// 136 slots apart (windows 319 and 383 close between them): the
+    /// 136 slots apart (two checkpoints fall between them): the
     /// first poll sets the baseline, the second finds both checkpoints,
     /// and `getBlocks` answers 501 every time. Nothing is signed, the
     /// cursor stays put, and the waits count towards a red `/health`.
@@ -1112,9 +1112,9 @@ mod tests {
         })
         .await;
         // Restarted on a fork whose finalized tip is behind the mark: the new
-        // session's baseline (150) is below 191, but the mark still refuses it.
+        // session's baseline (150) is below 192, but the mark still refuses it.
         r.restart("falcon.key");
-        assert_eq!(r.mark.slot(), Some(191));
+        assert_eq!(r.mark.slot(), Some(192));
         let node = Node::new(GENESIS, 150, |s| [!(s as u8); 32]);
         let rpc = node.serve().await;
         r.drive(&rpc, async {
@@ -1124,7 +1124,7 @@ mod tests {
         })
         .await;
         assert_eq!(r.signed(), 2);
-        assert_eq!(r.posted().await, [(127, 127), (191, 191)]);
+        assert_eq!(r.posted().await, [(128, 128), (192, 192)]);
     }
 
     #[tokio::test]
@@ -1242,7 +1242,8 @@ mod tests {
             let mut fd = taps.source(m.clone());
             r.drive_source(&mut fd, async {
                 wait_until("tap", || async { taps.count() == 1 }).await;
-                // Windows 63, 127 and 191 closed before the first root seen.
+                // Checkpoints 64, 128 and 192 were final before the first
+                // root seen.
                 taps.send([hello()]);
                 taps.send(run_of(1, 200));
                 taps.send([root(200)]);
@@ -1256,7 +1257,7 @@ mod tests {
                 tokio::time::sleep(POLL_EVERY * 4).await;
             })
             .await;
-            assert_eq!(r.posted().await, [(255, 255)]);
+            assert_eq!(r.posted().await, [(256, 0)]);
         }
 
         #[tokio::test]
@@ -1282,7 +1283,7 @@ mod tests {
                 }]);
                 waits_for_reset(&m, 1).await;
                 wait_until("new tap", || async { taps.count() == 2 }).await;
-                // 319 closed before the new tap's first root: not signed.
+                // 320 was final before the new tap's first root: not signed.
                 taps.send([hello()]);
                 taps.send(run_of(300, 330));
                 taps.send([root(330)]);
@@ -1293,7 +1294,7 @@ mod tests {
                 tokio::time::sleep(POLL_EVERY * 4).await;
             })
             .await;
-            assert_eq!(r.posted().await, [(255, 255), (383, (383 % 256) as u8)]);
+            assert_eq!(r.posted().await, [(256, 0), (384, (384 % 256) as u8)]);
         }
 
         #[tokio::test]

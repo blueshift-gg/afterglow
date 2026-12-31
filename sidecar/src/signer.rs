@@ -223,7 +223,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut m = mark_in(&dir, &Pubkey::new_unique());
         assert!(m.advance(5119, &Cadence::DEFAULT).unwrap());
-        let c = Cadence { window: 128 };
+        let c = Cadence { modulo: 128 };
         assert!(m.advance(5180, &c).unwrap()); // window 5120..5248
                                                // The same 128-slot window: 5183, and 5200 (another 64-slot one).
         assert!(!m.advance(5183, &c).unwrap());
@@ -240,7 +240,7 @@ mod tests {
         assert!(m.advance(5119, &Cadence::DEFAULT).unwrap());
         drop(m);
         let mut m = mark_in(&dir, &vote);
-        let c = Cadence { window: 128 };
+        let c = Cadence { modulo: 128 };
         // 5100 shares 5119's 128-slot window (4992..5120).
         assert!(!m.advance(5100, &c).unwrap());
         assert!(!m.advance(5119, &c).unwrap());

@@ -1,6 +1,6 @@
 //! Where checkpoints come from. Each validator client has an adapter that
-//! yields the windows its node replayed and rooted; every safety rule
-//! (session baseline, cursor, window closure, expiry, the genesis check and
+//! yields the checkpoints its node replayed and rooted; every safety rule
+//! (session baseline, cursor, expiry, the genesis check and
 //! the slot mark) stays in `run.rs`, shared by both.
 //!
 //! - `agave`: the node's JSON-RPC (`SlotHashes` at `finalized`, `getBlocks`
@@ -46,7 +46,7 @@ pub fn is_waiting(e: &anyhow::Error) -> bool {
     e.downcast_ref::<Waiting>().is_some()
 }
 
-/// A window's checkpoint, and the slot of the block that closed the window.
+/// A checkpoint, and the slot of the block after it on the rooted chain.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Checkpoint {
     pub attestation: Attestation,
@@ -55,9 +55,9 @@ pub struct Checkpoint {
 
 /// A source of rooted checkpoints for one node.
 pub trait CheckpointSource {
-    /// The newest rooted slot, and the checkpoint of every window of
-    /// `cadence` closed by a block after `cursor` (when given) whose
-    /// checkpoint block is after `baseline`, oldest first. An error ends the
+    /// The newest rooted slot, and every checkpoint of `cadence` (a multiple
+    /// of its modulo) followed by a block after `cursor` (when given) and
+    /// itself after `baseline`, oldest first. An error ends the
     /// session: the next success sets a new baseline.
     fn finalized(
         &mut self,
