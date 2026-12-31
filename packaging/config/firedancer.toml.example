@@ -22,11 +22,11 @@ coordinator = "https://coordinator.example.com"
 # Your vote account (base58).
 vote = "REPLACE_WITH_YOUR_VOTE_ACCOUNT"
 
-# Falcon-512 secret key; the public key is beside it at falcon.key.pub. The
+# Falcon-512 key: one JSON file, named by `keygen`, which prints the path. The
 # directory must be writable by the service (it runs as the validator's
 # user): the slot record (<vote>.slot), kept posts and the lock live there.
-#   sudo -u <validator user> afterglow-firedancer keygen --out /var/lib/afterglow/falcon.key
-falcon_key = "/var/lib/afterglow/falcon.key"
+#   sudo -u <validator user> afterglow-firedancer keygen --out /var/lib/afterglow
+falcon_key = "/var/lib/afterglow/<name>.json"
 
 # Your cluster's genesis hash (table above). The tap hashes the validator's
 # own genesis.bin; a mismatch stops the sidecar.

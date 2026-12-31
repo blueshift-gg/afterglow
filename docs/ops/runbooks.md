@@ -20,18 +20,21 @@ It works when `afterglow_sidecar_posts_ok` rises about once per window.
 
 ### Back up the key and its slot record
 
-Four files in `/var/lib/afterglow`. `falcon.key` below means **the file
+Run `check`, `status` and `pubkey` as the service user (`sudo -u afterglow ...`): a JSON key
+keeps its public key inside the secret file, which only that user can read.
+
+Three files in `/var/lib/afterglow`. `<name>.json` below means **the file
 `falcon_key` names in your config**: after a [rotation](#rotate-the-key) it has
-another name.
+another name. (An older install may hold the raw pair `falcon.key` and
+`falcon.key.pub` instead; both files are then the key, and both need backing up.)
 
 | File | What it is | If you lose it |
 |---|---|---|
-| `falcon.key` | the secret key | [lost key](#lost-key-bls-recovery-on) |
-| `falcon.key.pub` | the public key, needed to load the secret | keep it with the key |
+| `<name>.json` | the Falcon key (one file, mode 0600) | [lost key](#lost-key-bls-recovery-on) |
 | `<vote>.slot` | newest slot signed: the double-sign guard | see below before starting again |
 | `<vote>.posts.json` | recent signatures, for re-posting | at most a few checkpoints |
 
-Back up `falcon.key` and `falcon.key.pub` offline: once at install, and again
+Back up `<name>.json` offline: once at install, and again
 for each new key you rotate to. A backup of
 `<vote>.slot` goes stale within seconds, so **never restore an old one**. Copy
 it from the stopped sidecar when you move, or rebuild it as below.
@@ -45,7 +48,7 @@ for good first.
 1. Old host: `sudo systemctl disable --now afterglow-agave`, then check that
    `pgrep -af afterglow-` prints nothing.
 2. New host: run `scripts/install.sh` and edit the config. Do not start it.
-3. Copy all four files (the key files are the ones `falcon_key` names) into
+3. Copy all three files (the key file is the one `falcon_key` names) into
    `/var/lib/afterglow`, owned by the service user, the secret key mode 0600.
 4. New host: run `check`. `slot record directory` must say
    `newest slot signed <N>`, with the same N as the old host's file.
@@ -65,11 +68,11 @@ The sidecar then signs only windows after that slot.
 ### Rotate the key
 
 ```sh
-sudo -u afterglow afterglow-agave keygen --out /var/lib/afterglow/falcon-new.key
-# Now back up falcon-new.key and falcon-new.key.pub, offline.
-sudo -u afterglow afterglow-agave rotate --falcon /var/lib/afterglow/falcon.key \
-  --new-falcon /var/lib/afterglow/falcon-new.key --vote <VOTE> --coordinator <URL> --rpc <RPC>
-sudoedit /etc/afterglow/agave.toml      # falcon_key = ".../falcon-new.key"
+sudo -u afterglow afterglow-agave keygen --out /var/lib/afterglow     # prints <new>.json
+# Now back up <new>.json, offline.
+sudo -u afterglow afterglow-agave rotate --falcon /var/lib/afterglow/<name>.json \
+  --new-falcon /var/lib/afterglow/<new>.json --vote <VOTE> --coordinator <URL> --rpc <RPC>
+sudoedit /etc/afterglow/agave.toml      # falcon_key = ".../<new>.json"
 sudo systemctl restart afterglow-agave
 ```
 
@@ -92,7 +95,7 @@ tested backup of the key in use (the file `falcon_key` names; put its path in
 the command):
 
 ```sh
-sudo -u afterglow afterglow-agave disable-bls-recovery --falcon /var/lib/afterglow/falcon.key \
+sudo -u afterglow afterglow-agave disable-bls-recovery --falcon /var/lib/afterglow/<name>.json \
   --vote <VOTE> --coordinator <URL> --rpc <RPC>
 sudo -u afterglow afterglow-agave status      # bls recovery: off
 ```
@@ -105,12 +108,12 @@ locked key that is lost [cannot be replaced](#lost-key-after-locking).
 ### Lost key, BLS recovery on
 
 ```sh
-sudo -u afterglow afterglow-agave keygen --out /var/lib/afterglow/falcon-new.key
+sudo -u afterglow afterglow-agave keygen --out /var/lib/afterglow     # prints <new>.json
 sudo afterglow-agave request-reregister --voter <authorized-voter.json> --vote <VOTE> \
-  --new-falcon /var/lib/afterglow/falcon-new.key --coordinator <URL> --rpc <RPC>
+  --new-falcon /var/lib/afterglow/<new>.json --coordinator <URL> --rpc <RPC>
 # requested in epoch E: from epoch E + 3
 sudo afterglow-agave finish-reregister --vote <VOTE> \
-  --new-falcon /var/lib/afterglow/falcon-new.key --coordinator <URL>
+  --new-falcon /var/lib/afterglow/<new>.json --coordinator <URL>
 ```
 
 Then point `falcon_key` at the new file and restart. You sign nothing in

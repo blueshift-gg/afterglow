@@ -237,9 +237,10 @@ prints every action and file without changing anything.
 ```sh
 sudo scripts/install.sh agave
 sudoedit /etc/afterglow/agave.toml            # coordinator, vote, genesis_hash, rpc (your node)
-sudo -u afterglow afterglow-agave keygen --out /var/lib/afterglow/falcon.key
+sudo -u afterglow afterglow-agave keygen --out /var/lib/afterglow   # prints the key file, <name>.json
+sudoedit /etc/afterglow/agave.toml            # falcon_key = the printed path
 sudo afterglow-agave register --voter <authorized-voter.json> --vote <VOTE> \
-  --falcon /var/lib/afterglow/falcon.key --coordinator <COORDINATOR URL>
+  --falcon /var/lib/afterglow/<name>.json --coordinator <COORDINATOR URL>
 sudo systemctl edit --full afterglow-agave    # After=: your validator's unit
 sudo -u afterglow afterglow-agave check       # every line "ok"
 sudo systemctl enable --now afterglow-agave
@@ -255,9 +256,10 @@ built there and installed root-owned at
 ```sh
 sudo scripts/install.sh firedancer --fd-src ~/firedancer --user <validator user>
 sudoedit /etc/afterglow/firedancer.toml       # coordinator, vote, genesis_hash, fd_config_path
-sudo -u <validator user> afterglow-firedancer keygen --out /var/lib/afterglow/falcon.key
+sudo -u <validator user> afterglow-firedancer keygen --out /var/lib/afterglow   # prints the key file, <name>.json
+sudoedit /etc/afterglow/firedancer.toml       # falcon_key = the printed path
 sudo afterglow-firedancer register --voter <authorized-voter.json> --vote <VOTE> \
-  --falcon /var/lib/afterglow/falcon.key --coordinator <COORDINATOR URL>
+  --falcon /var/lib/afterglow/<name>.json --coordinator <COORDINATOR URL>
 sudo systemctl edit --full afterglow-firedancer   # After=: your validator's unit
 sudo -u <validator user> afterglow-firedancer check   # starts the tap once, then stops it
 sudo systemctl enable --now afterglow-firedancer
@@ -292,7 +294,8 @@ with a message naming the binary it belongs to: rename `server` to
 `coordinator`, drop `client` (and `fd_tap_path`: the tap's path is fixed),
 and move the file to `/etc/afterglow/agave.toml` or
 `/etc/afterglow/firedancer.toml`. The key, slot record and kept posts stay
-valid where they are; `falcon_key` points at them.
+valid where they are; `falcon_key` points at them (a key pair in the old `falcon.key` and
+`falcon.key.pub` form still loads; see [Falcon key files](#falcon-key-files)).
 
 The `agave` adapter calls only `getAccountInfo` (`SlotHashes`, at `finalized`),
 `getBlocks` (at `finalized`) and `getGenesisHash`, plus `getAccountInfo` on
@@ -391,6 +394,24 @@ mixed cluster with Agave 4.4.1: see
 
 ### Both clients
 
+#### Falcon key files
+
+A Falcon key is one JSON file: an array of the 1281 secret-key bytes, mode
+0600, which `keygen` never overwrites. `keygen --out <dir>` (or no `--out`)
+writes `<dir>/<name>.json`, where `<name>` is the base58 SHA-256 of the public
+key; `--out <other path>` writes exactly that path. Filenames are never
+checked: the hash name is only `keygen`'s default. `afterglow-agave pubkey
+<file>` prints `<name>`; `pubkey <file> --out <name>.pub.json` writes a public-key
+export (a 897-byte array) that `--new-falcon` accepts in place of a key.
+
+The old PQClean pair (`falcon.key` and `falcon.key.pub`, raw bytes) still
+works everywhere; a `.pub` beside it must match, and a missing one is derived.
+
+**Run `run`, `check`, `status` and `pubkey` as the service user** (`sudo -u
+afterglow ...`). A JSON key holds its public key inside the secret file, so
+these commands read the secret file; there is no separate public file to read
+as another user. A raw key with its `.pub` behaves as before.
+
 **Point `rpc` at your own node** (`agave`). The sidecar signs what that node calls
 finalized; anyone else's node could have you sign another chain. It reads the
 genesis hash before each signature and exits unless it equals `genesis_hash`,
@@ -429,15 +450,17 @@ and `afterglow-firedancer` takes the same arguments. By hand, without
 ```sh
 cargo build --release -p afterglow-agave        # or -p afterglow-firedancer
 
-# 1. A Falcon-512 key: secret at falcon.key, public at falcon.key.pub (raw PQClean bytes).
-afterglow-agave keygen --out /var/lib/afterglow/falcon.key
+# 1. A Falcon-512 key: one JSON file, <name>.json, where <name> is the base58 SHA-256 of the
+#    public key. keygen prints the path it wrote (a directory --out, or none for the current
+#    directory, gets <name>.json; any other path is used as given).
+afterglow-agave keygen --out /var/lib/afterglow
 
 # 2. Register it, authorized by the vote account's Alpenglow BLS key (derived from the
 #    authorized voter keypair). The coordinator submits and pays for the transaction.
 afterglow-agave register --voter voter.json --vote <VOTE> \
-  --falcon /var/lib/afterglow/falcon.key --coordinator <URL>
+  --falcon /var/lib/afterglow/<name>.json --coordinator <URL>
 #    Or sign offline and let anyone submit the JSON to POST /v1/registrations:
-afterglow-agave register --voter voter.json --vote <VOTE> --falcon falcon.key --out reg.json
+afterglow-agave register --voter voter.json --vote <VOTE> --falcon <name>.json --out reg.json
 
 # 3. Check, then run (the default command; default config /etc/afterglow/agave.toml).
 afterglow-agave check --config /etc/afterglow/agave.toml
@@ -458,10 +481,10 @@ coordinator (they read the `FalconKey` counter over `--rpc` and refuse to sign i
 `--falcon` is not the registered key):
 
 ```sh
-afterglow-agave rotate --falcon falcon.key --new-falcon new.key --vote <VOTE> --coordinator <URL> --rpc <RPC>
-afterglow-agave disable-bls-recovery --falcon falcon.key --vote <VOTE> --coordinator <URL> --rpc <RPC>
-afterglow-agave enable-bls-recovery  --falcon falcon.key --vote <VOTE> --coordinator <URL> --rpc <RPC>
-afterglow-agave cancel-reregister    --falcon falcon.key --vote <VOTE> --coordinator <URL> --rpc <RPC>
+afterglow-agave rotate --falcon <name>.json --new-falcon new.json --vote <VOTE> --coordinator <URL> --rpc <RPC>
+afterglow-agave disable-bls-recovery --falcon <name>.json --vote <VOTE> --coordinator <URL> --rpc <RPC>
+afterglow-agave enable-bls-recovery  --falcon <name>.json --vote <VOTE> --coordinator <URL> --rpc <RPC>
+afterglow-agave cancel-reregister    --falcon <name>.json --vote <VOTE> --coordinator <URL> --rpc <RPC>
 ```
 
 A lost Falcon key (only while BLS recovery is enabled) is replaced with the
@@ -469,12 +492,13 @@ voter's BLS key, in two steps two full epochs apart (a request in epoch `E`
 finishes from `E + 3`):
 
 ```sh
-afterglow-agave request-reregister --voter voter.json --vote <VOTE> --new-falcon new.key --coordinator <URL> --rpc <RPC>
-afterglow-agave finish-reregister  --vote <VOTE> --new-falcon new.key --coordinator <URL>
+afterglow-agave request-reregister --voter voter.json --vote <VOTE> --new-falcon new.json --coordinator <URL> --rpc <RPC>
+afterglow-agave finish-reregister  --vote <VOTE> --new-falcon new.json --coordinator <URL>
 ```
 
-`--new-falcon` reads only `new.key.pub`, so the new secret key need not be
-on the host that holds the voter key. For a voter key kept offline, give
+`--new-falcon` takes a key file or just its public-key export
+(`afterglow-agave pubkey <name>.json --out new.pub.json`), so the new secret
+key need not be on the host that holds the voter key. For a voter key kept offline, give
 `--counter <n> --out request.json` in place of `--rpc` and `--coordinator`, and
 POST the file to `/v1/key-actions`. While a request is pending the program
 takes no second one in the same epoch: every request bumps the counter the
@@ -496,7 +520,7 @@ two-epoch delay above). Disable it only after you have seen your Falcon key
 work: the sidecar's `afterglow_sidecar_posts_ok` rising, and your rank set in
 finalized quorums (`Quorum::has_signed`). Once disabled, only `rotate` (signed
 by the current Falcon key) changes the key, and a lost Falcon key is
-unrecoverable. Back up `falcon.key` before you disable it.
+unrecoverable. Back up the key file before you disable it.
 
 Config (TOML), `/etc/afterglow/agave.toml`; `firedancer.toml` has the same
 keys with `rpc` optional, plus `fd_config_path` (above). Unknown keys are
@@ -505,7 +529,7 @@ refused.
 ```toml
 coordinator = "https://afterglow.example.com"
 vote = "<vote account>"
-falcon_key = "/var/lib/afterglow/falcon.key"   # public key at falcon.key.pub
+falcon_key = "/var/lib/afterglow/<name>.json"   # the file keygen printed
 rpc = "http://127.0.0.1:8899"                  # your own node (required for agave)
 genesis_hash = "<base58>"                      # startup and signing fail if the node disagrees
 metrics_bind = "127.0.0.1:9464"                # /health and /metrics (this default)
@@ -542,7 +566,7 @@ quorum while its key still has BLS recovery on), the sidecar logs at warn
 level, once per run:
 
 ```
-Falcon key proven onchain; lock it against BLS takeover: afterglow-agave disable-bls-recovery --key /var/lib/afterglow/falcon.key --vote <VOTE> --coordinator <URL> --rpc <RPC URL>
+Falcon key proven onchain; lock it against BLS takeover: afterglow-agave disable-bls-recovery --key /var/lib/afterglow/<name>.json --vote <VOTE> --coordinator <URL> --rpc <RPC URL>
 ```
 
 (`afterglow-firedancer` names itself.) Locking stays a manual step: a locked key that is lost cannot be recovered
@@ -554,11 +578,11 @@ first).
 
 ```
 vote: <VOTE>
-falcon key: <sha256 of the loaded key, prepared form>
+falcon key: <name: base58 SHA-256 of the public key>
 registered slot: <slot>
 bls recovery: on | off
 pending re-registration: none | epoch <E>
-onchain key: matches the loaded key | DIFFERS from the loaded key (onchain <sha256>)
+onchain key: matches the loaded key | DIFFERS from the loaded key (onchain <name>)
 last signed checkpoint finalized: <slot> | none yet | unknown
 ```
 

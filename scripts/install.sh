@@ -274,10 +274,11 @@ cat <<EOF
 Next steps:
   1. Edit $CONFIG: coordinator, vote, genesis_hash, $([ "$CLIENT" = agave ] && echo "rpc (your own node)" || echo "fd_config_path (and rpc, optional)").
   2. Make the Falcon key (as $SVC_USER, so the service can lock it):
-       sudo -u $SVC_USER $BIN_DIR/$BIN keygen --out $STATE/falcon.key
+       sudo -u $SVC_USER $BIN_DIR/$BIN keygen --out $STATE
+       (prints the key file, <name>.json; set falcon_key in $CONFIG to it)
   3. Register it, authorized by the vote account's authorized voter (BLS):
        sudo $BIN_DIR/$BIN register --voter <authorized-voter.json> --vote <VOTE> \\
-         --falcon $STATE/falcon.key --coordinator <COORDINATOR URL>
+         --falcon $STATE/<name>.json --coordinator <COORDINATOR URL>
   4. Set After= in $UNIT to your validator's unit$([ -z "$PREFIX" ] && echo ", then: systemctl daemon-reload").
   5. sudo -u $SVC_USER ${CHECK[*]}
   6. systemctl enable --now $UNIT_NAME$([ -n "$PREFIX" ] && echo "   (a --prefix unit: systemctl link $UNIT first)")
