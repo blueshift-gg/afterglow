@@ -6,3 +6,4 @@ idl/node_modules
 *.falcon.pub
 *keypair*.json
 .env
+__pycache__/

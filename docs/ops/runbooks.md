@@ -23,7 +23,7 @@ It works when `afterglow_sidecar_posts_ok` rises about once per window.
 Run `check`, `status` and `pubkey` as the service user (`sudo -u afterglow ...`): a JSON key
 keeps its public key inside the secret file, which only that user can read.
 
-Three files in `/var/lib/afterglow`. `<name>.json` below means **the file
+Three files in `/var/lib/afterglow` (four for the raw pair). `<name>.json` below means **the file
 `falcon_key` names in your config**: after a [rotation](#rotate-the-key) it has
 another name. (An older install may hold the raw pair `falcon.key` and
 `falcon.key.pub` instead; both files are then the key, and both need backing up.)
@@ -48,7 +48,7 @@ for good first.
 1. Old host: `sudo systemctl disable --now afterglow-agave`, then check that
    `pgrep -af afterglow-` prints nothing.
 2. New host: run `scripts/install.sh` and edit the config. Do not start it.
-3. Copy all three files (the key file is the one `falcon_key` names) into
+3. Copy all three files (four for the raw pair; the key files are the ones `falcon_key` names) into
    `/var/lib/afterglow`, owned by the service user, the secret key mode 0600.
 4. New host: run `check`. `slot record directory` must say
    `newest slot signed <N>`, with the same N as the old host's file.

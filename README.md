@@ -394,24 +394,6 @@ mixed cluster with Agave 4.4.1: see
 
 ### Both clients
 
-#### Falcon key files
-
-A Falcon key is one JSON file: an array of the 1281 secret-key bytes, mode
-0600, which `keygen` never overwrites. `keygen --out <dir>` (or no `--out`)
-writes `<dir>/<name>.json`, where `<name>` is the base58 SHA-256 of the public
-key; `--out <other path>` writes exactly that path. Filenames are never
-checked: the hash name is only `keygen`'s default. `afterglow-agave pubkey
-<file>` prints `<name>`; `pubkey <file> --out <name>.pub.json` writes a public-key
-export (a 897-byte array) that `--new-falcon` accepts in place of a key.
-
-The old PQClean pair (`falcon.key` and `falcon.key.pub`, raw bytes) still
-works everywhere; a `.pub` beside it must match, and a missing one is derived.
-
-**Run `run`, `check`, `status` and `pubkey` as the service user** (`sudo -u
-afterglow ...`). A JSON key holds its public key inside the secret file, so
-these commands read the secret file; there is no separate public file to read
-as another user. A raw key with its `.pub` behaves as before.
-
 **Point `rpc` at your own node** (`agave`). The sidecar signs what that node calls
 finalized; anyone else's node could have you sign another chain. It reads the
 genesis hash before each signature and exits unless it equals `genesis_hash`,
@@ -442,6 +424,24 @@ finalized slot trails the processed one the coordinator counts). A 422
 `NotNewerThanLatest` or `TooOld` means the coordinator already has it or has
 moved past it: it is logged at info level and counted in `posts_stale`. Any
 other 4xx is a permanent rejection: it is logged at error level and not retried.
+
+#### Falcon key files
+
+A Falcon key is one JSON file: an array of the 1281 secret-key bytes, mode
+0600, which `keygen` never overwrites. `keygen --out <dir>` (or no `--out`)
+writes `<dir>/<name>.json`, where `<name>` is the base58 SHA-256 of the public
+key; `--out <other path>` writes exactly that path. Filenames are never
+checked: the hash name is only `keygen`'s default. `afterglow-agave pubkey
+<file>` prints `<name>`; `pubkey <file> --out <name>.pub.json` writes a public-key
+export (a 897-byte array) that `--new-falcon` accepts in place of a key.
+
+The old PQClean pair (`falcon.key` and `falcon.key.pub`, raw bytes) still
+works everywhere; a `.pub` beside it must match, and a missing one is derived.
+
+**Run `run`, `check`, `status` and `pubkey` as the service user** (`sudo -u
+afterglow ...`). A JSON key holds its public key inside the secret file, so
+these commands read the secret file; there is no separate public file to read
+as another user. A raw key with its `.pub` behaves as before.
 
 Both binaries have the same key commands; `afterglow-agave` is shown below,
 and `afterglow-firedancer` takes the same arguments. By hand, without
