@@ -408,9 +408,11 @@ impl State {
 
     /// Records a balance read elsewhere (the purger's snapshot).
     pub async fn record_balance(&self, n: Option<u64>) {
-        let mut b = self.balance.lock().await;
-        self.store_balance(&mut b, n);
-        b.0 = Some(Instant::now());
+        if n.is_some() {
+            let mut b = self.balance.lock().await;
+            self.store_balance(&mut b, n);
+            b.0 = Some(Instant::now());
+        }
     }
 
     fn store_balance(&self, b: &mut (Option<Instant>, Option<u64>), n: Option<u64>) {
@@ -550,10 +552,11 @@ impl State {
         let now = if same {
             Arc::new(cached.moved_to(table))
         } else {
-            // Not the set the cache holds: read it again.
+            // Not the set the cache holds: read it again. A node behind the
+            // one that answered the headers is not believed.
             match chain.stake_set(epoch).await? {
-                Some(s) => Arc::new(s),
-                None => return Ok(None),
+                Some(s) if s.table == table => Arc::new(s),
+                _ => return Ok(None),
             }
         };
         self.lock().stake_sets.insert(epoch, now.clone());

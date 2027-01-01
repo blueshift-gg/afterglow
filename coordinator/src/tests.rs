@@ -1660,8 +1660,44 @@ async fn concurrent_sends_share_polls() {
     let (blockhashes, statuses, heights) =
         e.chain.with(|c| (c.blockhashes, c.status_calls, c.height_calls));
     assert_eq!(blockhashes, 1);
-    assert!(statuses < 8, "{statuses} status calls");
-    assert!(heights < 8, "{heights} height calls");
+    // Three pending ticks and the one that answers; the first tick may take
+    // one more, for the sends that arrived while its poll was out.
+    assert!((4..=5).contains(&statuses), "{statuses} status calls");
+    assert!((2..=4).contains(&heights), "{heights} height calls");
+}
+
+/// A status poll that fails (or hangs until its timeout) fails every send
+/// that was waiting for it: they try again next tick instead of each
+/// running its own poll, one after another, behind the lock.
+#[tokio::test]
+async fn failed_status_poll_is_shared() {
+    use crate::tx::{send, Sent};
+    let e = Env::new(&[1]);
+    let p = Payer {
+        confirm_timeout: Duration::ZERO,
+        ..payer()
+    };
+    e.chain.with(|c| c.confirm_down = true);
+    let ixs: Vec<_> = (0..8)
+        .map(|_| afterglow_client::ix::close(&Pubkey::new_unique(), &p.pubkey()))
+        .collect();
+    let sends = ixs
+        .iter()
+        .map(|ix| send(&e.state, &e.chain, &p, std::slice::from_ref(ix), LIGHT_CU));
+    for r in futures_util::future::join_all(sends).await {
+        assert!(matches!(r.unwrap(), Sent::Unconfirmed(_)));
+    }
+    assert_eq!(e.chain.with(|c| c.status_calls), 1);
+    // So is a failed blockhash fetch.
+    e.chain.with(|c| c.blockhash_down = true);
+    e.state.txs.forget_blockhash();
+    let sends = ixs
+        .iter()
+        .map(|ix| send(&e.state, &e.chain, &p, std::slice::from_ref(ix), LIGHT_CU));
+    for r in futures_util::future::join_all(sends).await {
+        assert!(r.is_err());
+    }
+    assert_eq!(e.chain.with(|c| c.blockhash_fetches), 2);
 }
 
 /// A shared blockhash must not make a retry byte-identical to an earlier
@@ -1674,7 +1710,9 @@ async fn identical_rebuild_gets_a_fresh_blockhash() {
     let ix = afterglow_client::ix::init_latest(&p.pubkey());
     let first = send(&e.state, &e.chain, &p, std::slice::from_ref(&ix), LIGHT_CU);
     assert!(matches!(first.await.unwrap(), Sent::Ok(_)));
-    // Runs again: `Latest` exists now, so this one fails.
+    // Runs again: `Latest` exists now, so this one fails. The node hands
+    // out the same blockhash once more before a new one.
+    e.chain.with(|c| c.repeat_blockhash = 1);
     let again = send(&e.state, &e.chain, &p, &[ix], LIGHT_CU).await.unwrap();
     assert!(matches!(again, Sent::Failed(..)), "{again:?}");
     assert_eq!(e.chain.with(|c| (c.sent.len(), c.blockhashes)), (2, 2));
@@ -1707,10 +1745,13 @@ async fn purger_expires_and_closes_superseded() {
 
     // A superseded quorum stays readable for CLOSE_DELAY slots, then is closed.
     // A tick reads Latest, the payer's balance and the quorums in one call.
-    let reads = || e.chain.with(|c| (c.snapshot_calls, c.balance_reads));
+    let reads = || {
+        e.chain
+            .with(|c| (c.snapshot_calls, c.balance_reads, c.latest_fetches))
+    };
     let before = reads();
     assert_eq!(purger::tick(&e.state, &e.chain, Some(&p)).await.unwrap(), 0);
-    assert_eq!(reads(), (before.0 + 1, before.1 + 1));
+    assert_eq!(reads(), (before.0 + 1, before.1 + 1, before.2));
     e.chain
         .with(|c| c.latest.as_mut().unwrap().slot = TIP - 100 + CLOSE_DELAY + 1);
     assert_eq!(purger::tick(&e.state, &e.chain, Some(&p)).await.unwrap(), 1);

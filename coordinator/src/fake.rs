@@ -157,6 +157,15 @@ pub struct FakeState {
     pub stake_set_fetches: usize,
     /// The next this many `confirm` calls answer pending for every signature.
     pub pending_polls: usize,
+    /// `confirm` fails (RPC error) while set.
+    pub confirm_down: bool,
+    /// `latest_blockhash` fails (RPC error) while set.
+    pub blockhash_down: bool,
+    /// The next this many `latest_blockhash` calls return the previous hash
+    /// again (a node still at the same slot).
+    pub repeat_blockhash: usize,
+    /// Number of `latest_blockhash` calls, failed ones included.
+    pub blockhash_fetches: usize,
     /// Number of `confirm` calls.
     pub status_calls: usize,
     /// Number of `block_height` calls.
@@ -204,6 +213,10 @@ impl FakeChain {
                 falcon_key_fetches: 0,
                 stake_set_fetches: 0,
                 pending_polls: 0,
+                confirm_down: false,
+                blockhash_down: false,
+                blockhash_fetches: 0,
+                repeat_blockhash: 0,
                 status_calls: 0,
                 height_calls: 0,
                 snapshot_calls: 0,
@@ -723,29 +736,37 @@ impl Chain for FakeChain {
     async fn confirm(&self, sigs: &[Signature]) -> Result<Vec<TxStatus>> {
         // A network call: others run meanwhile.
         tokio::task::yield_now().await;
-        Ok(self.with(|s| {
+        self.with(|s| {
             s.status_calls += 1;
+            anyhow::ensure!(!s.confirm_down, "rpc down");
             if s.pending_polls > 0 {
                 s.pending_polls -= 1;
-                return vec![TxStatus::Pending; sigs.len()];
+                return Ok(vec![TxStatus::Pending; sigs.len()]);
             }
-            sigs.iter()
+            Ok(sigs
+                .iter()
                 .map(|sig| match s.statuses.get(sig) {
                     Some(st) if s.sent.len() >= s.confirm_after_sent => *st,
                     _ => TxStatus::Pending,
                 })
-                .collect()
-        }))
+                .collect())
+        })
     }
 
     async fn latest_blockhash(&self) -> Result<([u8; 32], u64)> {
         // A network call: others run meanwhile.
         tokio::task::yield_now().await;
-        Ok(self.with(|s| {
-            s.blockhashes += 1;
+        self.with(|s| {
+            s.blockhash_fetches += 1;
+            anyhow::ensure!(!s.blockhash_down, "rpc down");
+            if s.repeat_blockhash > 0 && s.blockhashes > 0 {
+                s.repeat_blockhash -= 1;
+            } else {
+                s.blockhashes += 1;
+            }
             let hash = sha256(&s.blockhashes.to_le_bytes());
-            (hash, s.block_height + s.blockhash_valid_for)
-        }))
+            Ok((hash, s.block_height + s.blockhash_valid_for))
+        })
     }
 
     async fn block_height(&self) -> Result<u64> {

@@ -67,6 +67,11 @@ pub enum Sent {
 /// started together (a wave of `verify`s) share one `getLatestBlockhash`.
 pub const BLOCKHASH_TTL: Duration = Duration::from_secs(2);
 
+/// How often, and how far apart, a blockhash other than the shared one is
+/// asked for (a slot is about 400 ms).
+const NEW_BLOCKHASH_TRIES: u32 = 4;
+const NEW_BLOCKHASH_PAUSE: Duration = Duration::from_millis(200);
+
 /// How long a sent signature is remembered, so a rebuilt transaction that
 /// came out byte-identical (same instructions, same shared blockhash) is
 /// noticed: longer than a blockhash lives (about 150 blocks).
@@ -89,8 +94,14 @@ struct TxInner {
     /// The last status poll's answers, and when that poll started.
     statuses: HashMap<Signature, TxStatus>,
     polled_at: Option<Instant>,
+    /// When the last failed status poll ended, and why it failed.
+    status_failed: Option<(Instant, String)>,
     /// The last block height, and when its poll started.
     height: Option<(u64, Instant)>,
+    /// When the last failed height poll ended, and why it failed.
+    height_failed: Option<(Instant, String)>,
+    /// When the last failed blockhash fetch ended, and why it failed.
+    blockhash_failed: Option<(Instant, String)>,
     /// The shared blockhash, its last valid block height, when fetched.
     blockhash: Option<([u8; 32], u64, Instant)>,
     /// Signatures sent lately, and when.
@@ -123,8 +134,10 @@ impl TxCache {
     }
 
     /// Where `sig` (watched) stands: from a poll that started after this
-    /// call did, or from a new poll of every watched signature. A failed
-    /// poll is this caller's error only; the others poll again themselves.
+    /// call did, or from a new poll of every watched signature. A poll that
+    /// fails fails every call that was waiting for it (asked before it
+    /// ended): each tries again on its next tick, instead of each running
+    /// its own poll behind the lock while the node is down or hangs.
     async fn status(&self, chain: &impl Chain, sig: &Signature) -> Result<TxStatus> {
         let asked = Instant::now();
         let _one = self.polls.lock().await;
@@ -133,35 +146,55 @@ impl TxCache {
             if g.polled_at.is_some_and(|at| at >= asked) {
                 return Ok(g.statuses.get(sig).copied().unwrap_or(TxStatus::Pending));
             }
+            shared_failure(&g.status_failed, asked)?;
         }
         let started = Instant::now();
         let sigs: Vec<Signature> = self.inner.lock().unwrap().watching.keys().copied().collect();
-        let answers = chain.confirm(&sigs).await?;
+        let answers = match chain.confirm(&sigs).await {
+            Ok(a) => a,
+            Err(e) => {
+                self.inner.lock().unwrap().status_failed = Some((Instant::now(), format!("{e:#}")));
+                return Err(e);
+            }
+        };
         let mut g = self.inner.lock().unwrap();
         g.statuses = sigs.into_iter().zip(answers).collect();
         g.polled_at = Some(started);
         Ok(g.statuses.get(sig).copied().unwrap_or(TxStatus::Pending))
     }
 
-    /// The block height, from a poll that started after this call did.
+    /// The block height, from a poll that started after this call did; a
+    /// failed poll is shared as in [`Self::status`].
     async fn height(&self, chain: &impl Chain) -> Result<u64> {
         let asked = Instant::now();
         let _one = self.polls.lock().await;
-        if let Some((h, _)) = self.inner.lock().unwrap().height.filter(|(_, at)| *at >= asked) {
-            return Ok(h);
+        {
+            let g = self.inner.lock().unwrap();
+            if let Some((h, _)) = g.height.filter(|(_, at)| *at >= asked) {
+                return Ok(h);
+            }
+            shared_failure(&g.height_failed, asked)?;
         }
         let started = Instant::now();
-        let h = chain.block_height().await?;
-        self.inner.lock().unwrap().height = Some((h, started));
-        Ok(h)
+        match chain.block_height().await {
+            Ok(h) => {
+                self.inner.lock().unwrap().height = Some((h, started));
+                Ok(h)
+            }
+            Err(e) => {
+                self.inner.lock().unwrap().height_failed = Some((Instant::now(), format!("{e:#}")));
+                Err(e)
+            }
+        }
     }
 
     /// A blockhash and its last valid block height: the shared one while
-    /// younger than [`BLOCKHASH_TTL`], unless `fresh`.
-    async fn blockhash(&self, chain: &impl Chain, fresh: bool) -> Result<([u8; 32], u64)> {
+    /// younger than [`BLOCKHASH_TTL`]; a failed fetch is shared as in
+    /// [`Self::status`].
+    async fn blockhash(&self, chain: &impl Chain) -> Result<([u8; 32], u64)> {
         let usable = |g: &TxInner| {
             g.blockhash
-                .filter(|(_, _, at)| !fresh && at.elapsed() < BLOCKHASH_TTL)
+                .filter(|(_, _, at)| at.elapsed() < BLOCKHASH_TTL)
                 .map(|(h, v, _)| (h, v))
         };
         if let Some(b) = usable(&self.inner.lock().unwrap()) {
@@ -170,17 +203,50 @@ impl TxCache {
         let asked = Instant::now();
         let _one = self.polls.lock().await;
         {
-            // Fetched while this call waited: good enough even if `fresh`.
             let g = self.inner.lock().unwrap();
-            if let Some((h, v, at)) = g.blockhash {
-                if at >= asked || usable(&g).is_some() {
-                    return Ok((h, v));
-                }
+            if let Some(b) = usable(&g) {
+                return Ok(b); // fetched while this call waited
+            }
+            shared_failure(&g.blockhash_failed, asked)?;
+        }
+        match chain.latest_blockhash().await {
+            Ok((h, v)) => {
+                self.inner.lock().unwrap().blockhash = Some((h, v, Instant::now()));
+                Ok((h, v))
+            }
+            Err(e) => {
+                let failed = Some((Instant::now(), format!("{e:#}")));
+                self.inner.lock().unwrap().blockhash_failed = failed;
+                Err(e)
             }
         }
-        let (h, v) = chain.latest_blockhash().await?;
-        self.inner.lock().unwrap().blockhash = Some((h, v, Instant::now()));
-        Ok((h, v))
+    }
+
+    /// A blockhash other than `old`, which becomes the shared one. A node
+    /// answers with the same hash until its next block: asked a few times,
+    /// [`NEW_BLOCKHASH_PAUSE`] apart.
+    async fn new_blockhash(&self, chain: &impl Chain, old: [u8; 32]) -> Result<([u8; 32], u64)> {
+        let _one = self.polls.lock().await;
+        for attempt in 0..NEW_BLOCKHASH_TRIES {
+            if attempt > 0 {
+                tokio::time::sleep(NEW_BLOCKHASH_PAUSE).await;
+            }
+            if let Some((h, v, _)) = self.inner.lock().unwrap().blockhash.filter(|b| b.0 != old) {
+                return Ok((h, v)); // another send got one meanwhile
+            }
+            let (h, v) = chain.latest_blockhash().await?;
+            if h != old {
+                self.inner.lock().unwrap().blockhash = Some((h, v, Instant::now()));
+                return Ok((h, v));
+            }
+        }
+        anyhow::bail!("the RPC node keeps returning the same blockhash")
+    }
+
+    /// Drops the shared blockhash (tests).
+    #[cfg(test)]
+    pub fn forget_blockhash(&self) {
+        self.inner.lock().unwrap().blockhash = None;
     }
 
     /// Records `sig` as sent; false if it was sent lately.
@@ -212,15 +278,18 @@ pub async fn send(
             payer.priority_fee,
         )
     };
-    let (blockhash, mut last_valid) = txs.blockhash(chain, false).await?;
+    let (blockhash, mut last_valid) = txs.blockhash(chain).await?;
     let mut tx = build(blockhash)?;
     if !txs.first_send(signature_of(&tx)) {
         // The same bytes went out lately: the cluster would answer with
         // their status. A new blockhash makes a new transaction.
-        let (blockhash, valid) = txs.blockhash(chain, true).await?;
+        let (new, valid) = txs.new_blockhash(chain, blockhash).await?;
         last_valid = valid;
-        tx = build(blockhash)?;
-        txs.first_send(signature_of(&tx));
+        tx = build(new)?;
+        anyhow::ensure!(
+            txs.first_send(signature_of(&tx)),
+            "rebuilt transaction was sent lately"
+        );
     }
     let sig = chain.send_v1(tx.clone()).await?;
     let _watch = txs.watch(sig);
@@ -261,6 +330,15 @@ pub async fn send(
             }
             last_send = Instant::now();
         }
+    }
+}
+
+/// The failure of a poll that ended after `asked` (the caller was waiting
+/// for it), as this caller's error.
+fn shared_failure(failed: &Option<(Instant, String)>, asked: Instant) -> Result<()> {
+    match failed {
+        Some((at, why)) if *at >= asked => anyhow::bail!("{why}"),
+        _ => Ok(()),
     }
 }
 
