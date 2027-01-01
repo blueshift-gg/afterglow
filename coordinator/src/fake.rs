@@ -15,7 +15,9 @@ use sha2::{Digest, Sha256};
 use solana_pubkey::Pubkey;
 use solana_signature::Signature;
 
-use crate::chain::{Chain, FalconKeyInfo, LatestInfo, OwnedStakeSet, TxStatus};
+use crate::chain::{
+    Chain, FalconKeyInfo, LatestInfo, OwnedStakeSet, Snapshot, StakeHeader, TxStatus,
+};
 use crate::verify::{bls_valid, falcon_valid, prepare_falcon};
 
 /// In-memory [`Chain`] for tests. Epochs are `slot / slots_per_epoch`.
@@ -130,11 +132,13 @@ pub struct FakeState {
     pub unknown_slot_hashes: HashSet<u64>,
     /// `confirm` answers pending until this many transactions were processed.
     pub confirm_after_sent: usize,
-    /// The next this many `quorum_account` reads find nothing.
+    /// The next this many quorum reads (in `snapshot`) find nothing.
     pub miss_quorum_reads: usize,
+    /// The payer's lamports (any payer).
     pub balance: u64,
+    /// Number of `snapshot` calls that asked for a payer's balance.
     pub balance_reads: u64,
-    /// `balance` fails.
+    /// `snapshot` fails when asked for a payer's balance.
     pub balance_down: bool,
     /// `verify` transactions land, but their status stays pending.
     pub hide_verifies: bool,
@@ -157,6 +161,10 @@ pub struct FakeState {
     pub status_calls: usize,
     /// Number of `block_height` calls.
     pub height_calls: usize,
+    /// Number of `snapshot` calls.
+    pub snapshot_calls: usize,
+    /// Number of `stake_headers` calls.
+    pub stake_header_calls: usize,
     /// Number of `latest` calls (each is also a tip read).
     pub latest_fetches: usize,
 }
@@ -198,6 +206,8 @@ impl FakeChain {
                 pending_polls: 0,
                 status_calls: 0,
                 height_calls: 0,
+                snapshot_calls: 0,
+                stake_header_calls: 0,
                 latest_fetches: 0,
             }),
         }
@@ -723,16 +733,6 @@ impl Chain for FakeChain {
         }))
     }
 
-    async fn quorum_account(&self, addr: &Pubkey) -> Result<Option<Vec<u8>>> {
-        Ok(self.with(|s| {
-            if s.miss_quorum_reads > 0 {
-                s.miss_quorum_reads -= 1;
-                return None;
-            }
-            s.accounts.get(addr).cloned()
-        }))
-    }
-
     async fn latest_blockhash(&self) -> Result<([u8; 32], u64)> {
         // A network call: others run meanwhile.
         tokio::task::yield_now().await;
@@ -765,12 +765,49 @@ impl Chain for FakeChain {
         }))
     }
 
-    async fn balance(&self, _addr: &Pubkey) -> Result<u64> {
+    async fn snapshot(&self, payer: Option<&Pubkey>, quorums: &[Pubkey]) -> Result<Snapshot> {
         self.with(|s| {
-            s.balance_reads += 1;
-            anyhow::ensure!(!s.balance_down, "rpc down");
-            Ok(s.balance)
+            s.snapshot_calls += 1;
+            let balance = match payer {
+                Some(_) => {
+                    s.balance_reads += 1;
+                    anyhow::ensure!(!s.balance_down, "rpc down");
+                    Some(s.balance)
+                }
+                None => None,
+            };
+            let quorums = quorums
+                .iter()
+                .map(|q| {
+                    if s.miss_quorum_reads > 0 {
+                        s.miss_quorum_reads -= 1;
+                        return None;
+                    }
+                    s.accounts.get(q).cloned()
+                })
+                .collect();
+            Ok(Snapshot {
+                slot: s.slot,
+                latest: s.latest,
+                balance,
+                quorums,
+            })
         })
+    }
+
+    async fn stake_headers(&self) -> Result<[Option<StakeHeader>; 2]> {
+        Ok(self.with(|s| {
+            s.stake_header_calls += 1;
+            [STAKES_CURRENT, STAKES_PREVIOUS].map(|t| {
+                let (_, data) = s.table(&Pubkey::new_from_array(t))?;
+                let set = StakeSet::parse_data(data).ok()?;
+                Some(StakeHeader {
+                    epoch: set.epoch(),
+                    total_stake: set.total_stake(),
+                    count: set.len() as u16,
+                })
+            })
+        }))
     }
 }
 

@@ -15,6 +15,7 @@ use anyhow::Result;
 use solana_pubkey::Pubkey;
 
 use crate::chain::{Chain, LatestInfo, OwnedStakeSet};
+use afterglow::stakes::{STAKES_CURRENT, STAKES_PREVIOUS};
 use crate::metrics::Metrics;
 use crate::proxy::TrustedProxies;
 use crate::ratelimit::RateLimiter;
@@ -275,7 +276,9 @@ impl Default for StateConfig {
             finalize_max_failures: 5,
             trusted_proxies: TrustedProxies::default(),
             slot_stale_after: Duration::from_secs(60),
-            balance_ttl: Duration::from_secs(5),
+            // Longer than the purger's period: with a payer, the purger's
+            // reads keep it fresh and `/health` costs no call.
+            balance_ttl: Duration::from_secs(15),
             low_balance_lamports: 1_000_000_000,
             cadence: Cadence::DEFAULT,
             check_checkpoints: true,
@@ -387,21 +390,33 @@ impl State {
     }
 
     /// The payer's balance, asked for at most once per `balance_ttl` whether
-    /// or not RPC answers; `None` before the first answer.
+    /// or not RPC answers (the purger's reads count); `None` before the
+    /// first answer.
     pub async fn payer_balance(&self, chain: &impl Chain, payer: &Pubkey) -> Option<u64> {
         let mut b = self.balance.lock().await;
         if b.0.is_none_or(|at| at.elapsed() >= self.cfg.balance_ttl) {
-            match chain.balance(payer).await {
-                Ok(n) => {
-                    b.1 = Some(n);
-                    self.metrics.payer_balance.store(n, Relaxed);
-                    self.metrics.payer_balance_read.store(true, Relaxed);
-                }
+            match chain.snapshot(Some(payer), &[]).await {
+                Ok(snap) => self.store_balance(&mut b, snap.balance),
                 Err(e) => tracing::warn!("payer balance: {e:#}"),
             }
             b.0 = Some(Instant::now());
         }
         b.1
+    }
+
+    /// Records a balance read elsewhere (the purger's snapshot).
+    pub async fn record_balance(&self, n: Option<u64>) {
+        let mut b = self.balance.lock().await;
+        self.store_balance(&mut b, n);
+        b.0 = Some(Instant::now());
+    }
+
+    fn store_balance(&self, b: &mut (Option<Instant>, Option<u64>), n: Option<u64>) {
+        if let Some(n) = n {
+            b.1 = Some(n);
+            self.metrics.payer_balance.store(n, Relaxed);
+            self.metrics.payer_balance_read.store(true, Relaxed);
+        }
     }
 
     /// Counts a checkpoint this coordinator's quorum made final.
@@ -499,6 +514,48 @@ impl State {
             }
         }
         Ok(fetched)
+    }
+
+    /// The stake set for `epoch` as the epoch-stakes accounts hold it now:
+    /// its contents from the cache (read in full only the first time), its
+    /// table from a read of the two accounts' headers, so `open` / `verify`
+    /// name the account that holds the epoch after a rotation. `None` if
+    /// neither holds it.
+    pub async fn stake_set_now(
+        &self,
+        chain: &impl Chain,
+        epoch: u64,
+    ) -> Result<Option<Arc<OwnedStakeSet>>> {
+        let headers = chain.stake_headers().await?;
+        let holder = [STAKES_CURRENT, STAKES_PREVIOUS]
+            .into_iter()
+            .zip(headers)
+            .find_map(|(t, h)| {
+                h.filter(|h| h.epoch == epoch && h.count > 0)
+                    .map(|h| (Pubkey::new_from_array(t), h))
+            });
+        let Some((table, header)) = holder else {
+            return Ok(None);
+        };
+        let Some(cached) = self.stake_set(chain, epoch).await? else {
+            return Ok(None);
+        };
+        if cached.table == table {
+            return Ok(Some(cached));
+        }
+        let same = cached.total_stake() == header.total_stake
+            && cached.view().len() == header.count as usize;
+        let now = if same {
+            Arc::new(cached.moved_to(table))
+        } else {
+            // Not the set the cache holds: read it again.
+            match chain.stake_set(epoch).await? {
+                Some(s) => Arc::new(s),
+                None => return Ok(None),
+            }
+        };
+        self.lock().stake_sets.insert(epoch, now.clone());
+        Ok(Some(now))
     }
 
     /// The cached FalconKey of `vote`, if any.

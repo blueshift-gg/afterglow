@@ -1636,7 +1636,11 @@ async fn purger_expires_and_closes_superseded() {
     assert_eq!(state_of(TIP), CheckpointState::Finalized);
 
     // A superseded quorum stays readable for CLOSE_DELAY slots, then is closed.
+    // A tick reads Latest, the payer's balance and the quorums in one call.
+    let reads = || e.chain.with(|c| (c.snapshot_calls, c.balance_reads));
+    let before = reads();
     assert_eq!(purger::tick(&e.state, &e.chain, Some(&p)).await.unwrap(), 0);
+    assert_eq!(reads(), (before.0 + 1, before.1 + 1));
     e.chain
         .with(|c| c.latest.as_mut().unwrap().slot = TIP - 100 + CLOSE_DELAY + 1);
     assert_eq!(purger::tick(&e.state, &e.chain, Some(&p)).await.unwrap(), 1);
@@ -1663,6 +1667,48 @@ async fn purger_expires_and_closes_superseded() {
     purger::tick(&e.state, &e.chain, Some(&p)).await.unwrap();
     let slots: Vec<u64> = e.state.lock().candidates.keys().map(|k| k.0).collect();
     assert_eq!(slots, vec![TIP]);
+}
+
+/// Without a payer there is nothing to close: a tick reads no accounts.
+#[tokio::test]
+async fn purger_without_payer_reads_no_accounts() {
+    let e = Env::new(&[10; 10]);
+    init_latest(&e);
+    purger::tick(&e.state, &e.chain, None).await.unwrap();
+    assert_eq!(e.chain.with(|c| (c.snapshot_calls, c.balance_reads)), (0, 0));
+}
+
+/// The finalizer takes the stake set from the cache: no full read of it per
+/// attempt, only its header.
+#[tokio::test]
+async fn finalize_reads_the_stake_set_from_the_cache() {
+    let e = Env::new(&[10; 10]);
+    init_latest(&e);
+    let p = payer();
+    e.sign(0..10, TIP - 64, 1).await;
+    assert!(finalizer::tick(&e.state, &e.chain, &p).await.is_some());
+    e.sign(0..10, TIP, 1).await;
+    assert!(finalizer::tick(&e.state, &e.chain, &p).await.is_some());
+    // The one read is ingest's first.
+    assert_eq!(e.chain.with(|c| c.stake_set_fetches), 1);
+}
+
+/// After `current` rotated into `previous`, the finalizer opens and
+/// verifies against `previous`, with the cached contents.
+#[tokio::test]
+async fn finalize_follows_a_rotated_stake_set() {
+    let e = Env::new(&[10; 10]);
+    init_latest(&e);
+    let p = payer();
+    e.sign(0..10, TIP, 1).await;
+    let entries: Vec<_> = e.vals.iter().map(|v| (v.vote, 10)).collect();
+    e.chain
+        .with(|c| c.stake_sets.insert(1, stake_set_data(1, &entries)));
+    let f = finalizer::tick(&e.state, &e.chain, &p).await.unwrap();
+    assert_eq!(f.slot, TIP);
+    let previous = Pubkey::new_from_array(afterglow::stakes::STAKES_PREVIOUS);
+    assert!(e.sent().iter().all(|t| t.ixs[0].accounts.contains(&previous)));
+    assert_eq!(e.chain.with(|c| c.stake_set_fetches), 1);
 }
 
 #[tokio::test]
