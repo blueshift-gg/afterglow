@@ -39,7 +39,7 @@ pub async fn recover_opened(state: &State, chain: &impl Chain, payer: &Payer) ->
 
 /// One purge pass; returns how many quorum accounts were closed.
 pub async fn tick(state: &State, chain: &impl Chain, payer: Option<&Payer>) -> Result<usize> {
-    let slot = chain.slot().await?;
+    let slot = state.tip(chain).await?.slot;
     {
         let mut g = state.lock();
         g.purge(slot);
@@ -48,7 +48,7 @@ pub async fn tick(state: &State, chain: &impl Chain, payer: Option<&Payer>) -> R
     }
     let Some(payer) = payer else { return Ok(0) };
     state.payer_balance(chain, &payer.pubkey()).await;
-    let Some(latest) = chain.latest().await? else {
+    let Some(latest) = chain.latest().await?.1 else {
         return Ok(0);
     };
     let now = Instant::now();

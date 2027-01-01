@@ -1102,14 +1102,14 @@ async fn idle_finalizer_leaves_the_rpc_alone() {
         tip.at = tip.at.checked_sub(by).unwrap();
     };
     let p = payer();
-    let before = e.chain.with(|c| c.slot_fetches);
+    let before = e.chain.with(|c| c.latest_fetches);
     age(Duration::from_secs(1));
     assert_eq!(finalizer::tick(&e.state, &e.chain, &p).await, None);
-    assert_eq!(e.chain.with(|c| c.slot_fetches), before);
+    assert_eq!(e.chain.with(|c| c.latest_fetches), before);
     // It still looks now and then.
     age(Duration::from_secs(5));
     assert_eq!(finalizer::tick(&e.state, &e.chain, &p).await, None);
-    assert_eq!(e.chain.with(|c| c.slot_fetches), before + 1);
+    assert_eq!(e.chain.with(|c| c.latest_fetches), before + 1);
     // And finalizes at once when there is something to finalize.
     e.sign(1..6, TIP, 1).await;
     assert!(finalizer::tick(&e.state, &e.chain, &p).await.is_some());

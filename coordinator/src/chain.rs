@@ -112,8 +112,6 @@ pub enum TxStatus {
 /// Cluster access. Errors are transport or decoding failures; "absent" is
 /// `Ok(None)`.
 pub trait Chain: Send + Sync + 'static {
-    /// The node's current (processed) slot.
-    fn slot(&self) -> impl Future<Output = Result<u64>> + Send;
     /// The epoch containing `slot`.
     fn epoch_of(&self, slot: u64) -> impl Future<Output = Result<u64>> + Send;
     /// The epoch-stakes set for `epoch`, from `current` or `previous`;
@@ -127,8 +125,9 @@ pub trait Chain: Send + Sync + 'static {
     /// The compressed BLS key of vote account `vote`; `None` if it is not a
     /// vote account with a BLS key.
     fn vote_bls_key(&self, vote: &Pubkey) -> impl Future<Output = Result<Option<[u8; 48]>>> + Send;
-    /// The program's `Latest` account; `None` before `init_latest`.
-    fn latest(&self) -> impl Future<Output = Result<Option<LatestInfo>>> + Send;
+    /// The (confirmed) slot it was read at, and the program's `Latest`
+    /// account (`None` before `init_latest`): one call serves as the tip.
+    fn latest(&self) -> impl Future<Output = Result<(u64, Option<LatestInfo>)>> + Send;
     /// The cluster's genesis hash.
     fn genesis(&self) -> impl Future<Output = Result<[u8; 32]>> + Send;
     /// Submits a serialized (TXv1) transaction.
@@ -184,7 +183,13 @@ struct ScheduleWire {
 
 #[derive(Deserialize)]
 struct WithContext<T> {
+    context: RpcContext,
     value: T,
+}
+
+#[derive(Deserialize)]
+struct RpcContext {
+    slot: u64,
 }
 
 #[derive(Deserialize)]
@@ -251,20 +256,27 @@ impl RpcChain {
 
     /// `(owner, data)` of `addr`, or `None` if it does not exist.
     async fn account(&self, addr: &Pubkey) -> Result<Option<([u8; 32], Vec<u8>)>> {
+        Ok(self.account_at(addr).await?.1)
+    }
+
+    /// [`Self::account`] and the slot it was read at.
+    async fn account_at(&self, addr: &Pubkey) -> Result<(u64, Option<([u8; 32], Vec<u8>)>)> {
         let r: WithContext<Option<AccountWire>> = self
             .call(
                 "getAccountInfo",
                 json!([addr.to_string(), {"encoding": "base64", "commitment": "confirmed"}]),
             )
             .await?;
-        let Some(a) = r.value else { return Ok(None) };
+        let Some(a) = r.value else {
+            return Ok((r.context.slot, None));
+        };
         if a.data.1 != "base64" {
             bail!("getAccountInfo: unexpected encoding {}", a.data.1);
         }
         let data = base64::engine::general_purpose::STANDARD
             .decode(&a.data.0)
             .context("getAccountInfo: bad base64")?;
-        Ok(Some((decode32(&a.owner).context("owner")?, data)))
+        Ok((r.context.slot, Some((decode32(&a.owner).context("owner")?, data))))
     }
 
     async fn schedule(&self) -> Result<&EpochSchedule> {
@@ -284,11 +296,6 @@ impl RpcChain {
 }
 
 impl Chain for RpcChain {
-    async fn slot(&self) -> Result<u64> {
-        self.call("getSlot", json!([{"commitment": "processed"}]))
-            .await
-    }
-
     async fn epoch_of(&self, slot: u64) -> Result<u64> {
         Ok(self.schedule().await?.get_epoch(slot))
     }
@@ -336,14 +343,15 @@ impl Chain for RpcChain {
         })
     }
 
-    async fn latest(&self) -> Result<Option<LatestInfo>> {
-        let Some((owner, data)) = self
-            .account(&afterglow_client::ix::latest_address())
-            .await?
-        else {
-            return Ok(None);
+    async fn latest(&self) -> Result<(u64, Option<LatestInfo>)> {
+        let (slot, account) = self
+            .account_at(&afterglow_client::ix::latest_address())
+            .await?;
+        let latest = match account {
+            Some((owner, data)) => parse_latest(&owner, &data)?,
+            None => None,
         };
-        parse_latest(&owner, &data)
+        Ok((slot, latest))
     }
 
     async fn genesis(&self) -> Result<[u8; 32]> {
@@ -736,7 +744,7 @@ mod tests {
                                 "data": [base64::engine::general_purpose::STANDARD.encode(d), "base64"],
                                 "lamports": 1, "executable": false, "rentEpoch": 0, "space": d.len(),
                             }));
-                            json!({"context": {"slot": 1}, "value": value})
+                            json!({"context": {"slot": 1234}, "value": value})
                         }
                         m => panic!("unexpected {m}"),
                     };
@@ -798,7 +806,6 @@ mod tests {
         ])
         .await;
         let c = RpcChain::new(url);
-        assert_eq!(c.slot().await.unwrap(), 1234);
         assert_eq!(c.genesis().await.unwrap(), [9; 32]);
         assert_eq!(c.epoch_of(432_000 * 5 + 1).await.unwrap(), 5);
         assert_eq!(c.stake_set(5).await.unwrap().unwrap().total_stake(), 10);
@@ -820,7 +827,10 @@ mod tests {
             (info.pending, info.bls_recovery),
             (Some(([8; 32], 4)), true)
         );
-        let l = c.latest().await.unwrap().unwrap();
+        let (slot, l) = c.latest().await.unwrap();
+        // The tip slot is the read's context slot.
+        assert_eq!(slot, 1234);
+        let l = l.unwrap();
         assert_eq!((l.slot, l.message_hash), (99, [4; 32]));
         // A Latest from before the message was added: missing, not an error.
         let old = vec![0u8; afterglow::L_MESSAGE];
@@ -877,7 +887,7 @@ mod tests {
             l.local_addr().unwrap()
         };
         let c = RpcChain::new(format!("http://{closed}/?api-key=SECRET"));
-        let err = c.slot().await.unwrap_err();
+        let err = c.latest().await.unwrap_err();
         assert!(!format!("{err:#}").contains("SECRET"));
         assert!(!format!("{err:?}").contains("SECRET"));
     }

@@ -418,7 +418,7 @@ impl State {
             return Ok(t);
         }
         // One fetch at a time: the rest use the tip they have, or wait for
-        // the first one, so a burst of posts costs one pair of RPC calls.
+        // the first one, so a burst of posts costs one RPC call.
         let _one = match (self.fetching.try_lock(), cached) {
             (Ok(g), _) => g,
             (Err(_), Some(t)) => return Ok(t),
@@ -427,8 +427,7 @@ impl State {
         if let Some(t) = self.lock().tip.filter(fresh) {
             return Ok(t);
         }
-        let slot = chain.slot().await?;
-        let latest = chain.latest().await?;
+        let (slot, latest) = chain.latest().await?;
         let mut g = self.lock();
         if g.tip.is_none_or(|t| slot > t.slot) {
             g.slot_advanced_at = Some(Instant::now());

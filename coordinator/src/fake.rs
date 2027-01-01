@@ -151,7 +151,8 @@ pub struct FakeState {
     pub falcon_key_fetches: usize,
     /// Number of `stake_set` calls.
     pub stake_set_fetches: usize,
-    pub slot_fetches: usize,
+    /// Number of `latest` calls (each is also a tip read).
+    pub latest_fetches: usize,
 }
 
 impl FakeChain {
@@ -188,7 +189,7 @@ impl FakeChain {
                 fail_falcon_key: false,
                 falcon_key_fetches: 0,
                 stake_set_fetches: 0,
-                slot_fetches: 0,
+                latest_fetches: 0,
             }),
         }
     }
@@ -598,13 +599,6 @@ impl FakeState {
 }
 
 impl Chain for FakeChain {
-    async fn slot(&self) -> Result<u64> {
-        Ok(self.with(|s| {
-            s.slot_fetches += 1;
-            s.slot
-        }))
-    }
-
     async fn epoch_of(&self, slot: u64) -> Result<u64> {
         Ok(self.with(|s| slot / s.slots_per_epoch))
     }
@@ -646,8 +640,11 @@ impl Chain for FakeChain {
         Ok(self.with(|s| s.bls_keys.get(vote).copied()))
     }
 
-    async fn latest(&self) -> Result<Option<LatestInfo>> {
-        Ok(self.with(|s| s.latest))
+    async fn latest(&self) -> Result<(u64, Option<LatestInfo>)> {
+        Ok(self.with(|s| {
+            s.latest_fetches += 1;
+            (s.slot, s.latest)
+        }))
     }
 
     async fn genesis(&self) -> Result<[u8; 32]> {

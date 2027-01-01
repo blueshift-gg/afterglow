@@ -65,7 +65,7 @@ type Item = (u16, Pubkey, [u8; FALCON_SIG_LEN]);
 /// Creates `Latest` if it is missing (at startup, and from `tick` while
 /// it is still missing).
 pub async fn ensure_latest(state: &State, chain: &impl Chain, payer: &Payer) -> Result<()> {
-    if chain.latest().await?.is_some() {
+    if chain.latest().await?.1.is_some() {
         return Ok(());
     }
     tracing::info!("Latest is missing; sending init_latest");
@@ -154,7 +154,7 @@ pub async fn tick(state: &State, chain: &impl Chain, payer: &Payer) -> Option<Fi
                 counted
             };
             if !counted {
-                let now = chain.slot().await.unwrap_or(tip.slot);
+                let now = state.tip(chain).await.map_or(tip.slot, |t| t.slot);
                 state.count_finalized(f.slot, now);
             }
             tracing::info!(slot = f.slot, quorum = %f.quorum, verify_txs = f.verify_txs, "finalized");
@@ -318,6 +318,7 @@ async fn superseded(chain: &impl Chain, slot: u64, quorum: &Pubkey) -> Result<bo
     Ok(chain
         .latest()
         .await?
+        .1
         .is_some_and(|l| l.slot >= slot && l.quorum != *quorum))
 }
 
