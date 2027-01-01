@@ -150,11 +150,22 @@ pub trait Chain: Send + Sync + 'static {
     /// The epoch-stakes set for `epoch`, from `current` or `previous`;
     /// `None` if neither holds it (not published yet, or rotated out).
     fn stake_set(&self, epoch: u64) -> impl Future<Output = Result<Option<OwnedStakeSet>>> + Send;
+    /// Each of `votes`' whole `FalconKey` state, in order (one call per 100
+    /// votes).
+    fn falcon_keys(
+        &self,
+        votes: &[Pubkey],
+    ) -> impl Future<Output = Result<Vec<Option<FalconKeyInfo>>>> + Send;
     /// `vote`'s whole `FalconKey` state.
     fn falcon_key_info(
         &self,
         vote: &Pubkey,
-    ) -> impl Future<Output = Result<Option<FalconKeyInfo>>> + Send;
+    ) -> impl Future<Output = Result<Option<FalconKeyInfo>>> + Send {
+        async move {
+            let mut keys = self.falcon_keys(std::slice::from_ref(vote)).await?;
+            Ok(keys.pop().flatten())
+        }
+    }
     /// The compressed BLS key of vote account `vote`; `None` if it is not a
     /// vote account with a BLS key.
     fn vote_bls_key(&self, vote: &Pubkey) -> impl Future<Output = Result<Option<[u8; 48]>>> + Send;
@@ -416,19 +427,28 @@ impl Chain for RpcChain {
         Ok(None)
     }
 
-    async fn falcon_key_info(&self, vote: &Pubkey) -> Result<Option<FalconKeyInfo>> {
-        let addr = afterglow_client::ix::falcon_key_address(vote);
-        let Some((owner, data)) = self.account(&addr).await? else {
-            return Ok(None);
-        };
-        let fk = FalconKey::parse(&owner, &data).map_err(|e| anyhow!("bad FalconKey: {e:?}"))?;
-        Ok(Some(FalconKeyInfo {
-            registered_slot: fk.registered_slot(),
-            prepared: *fk.prepared_key(),
-            counter: fk.counter(),
-            pending: fk.pending_key_hash().map(|h| (*h, fk.pending_epoch())),
-            bls_recovery: fk.bls_recovery(),
-        }))
+    async fn falcon_keys(&self, votes: &[Pubkey]) -> Result<Vec<Option<FalconKeyInfo>>> {
+        let addrs: Vec<Pubkey> = votes
+            .iter()
+            .map(afterglow_client::ix::falcon_key_address)
+            .collect();
+        let (_, accounts) = self.multiple_accounts(&addrs, None).await?.into_parts();
+        accounts
+            .into_iter()
+            .map(|a| {
+                let Some(a) = a else { return Ok(None) };
+                let (owner, data) = a.decode()?;
+                let fk = FalconKey::parse(&owner, &data)
+                    .map_err(|e| anyhow!("bad FalconKey: {e:?}"))?;
+                Ok(Some(FalconKeyInfo {
+                    registered_slot: fk.registered_slot(),
+                    prepared: *fk.prepared_key(),
+                    counter: fk.counter(),
+                    pending: fk.pending_key_hash().map(|h| (*h, fk.pending_epoch())),
+                    bls_recovery: fk.bls_recovery(),
+                }))
+            })
+            .collect()
     }
 
     async fn vote_bls_key(&self, vote: &Pubkey) -> Result<Option<[u8; 48]>> {
@@ -974,9 +994,15 @@ mod tests {
         assert_eq!(c.stake_set(5).await.unwrap().unwrap().total_stake(), 10);
         assert_eq!(c.stake_set(4).await.unwrap().unwrap().total_stake(), 8);
         assert!(c.stake_set(6).await.unwrap().is_none());
-        let missing = c.falcon_key_info(&Pubkey::new_unique()).await;
-        assert_eq!(missing.unwrap(), None);
-        let info = c.falcon_key_info(&vote).await.unwrap().unwrap();
+        // In order, one call per 100 (the mock refuses more).
+        let mut votes = vec![Pubkey::new_unique(); 130];
+        votes[0] = vote;
+        votes[129] = pending_vote;
+        let infos = c.falcon_keys(&votes).await.unwrap();
+        assert_eq!(infos.len(), 130);
+        assert_eq!(infos.iter().flatten().count(), 2);
+        assert_eq!(infos[1], None);
+        let info = infos[0].unwrap();
         assert_eq!(
             (info.prepared, info.registered_slot),
             ([7; PREPARED_LEN], 42)
@@ -985,7 +1011,7 @@ mod tests {
             (info.counter, info.pending, info.bls_recovery),
             (3, None, false)
         );
-        let info = c.falcon_key_info(&pending_vote).await.unwrap().unwrap();
+        let info = infos[129].unwrap();
         assert_eq!(
             (info.pending, info.bls_recovery),
             (Some(([8; 32], 4)), true)

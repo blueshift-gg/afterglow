@@ -149,9 +149,9 @@ pub struct FakeState {
     pub blocks_per_call: u64,
     /// A blockhash is usable for this many blocks after it is fetched.
     pub blockhash_valid_for: u64,
-    /// `falcon_key_info` fails (RPC error) while set.
+    /// `falcon_keys` fails (RPC error) while set.
     pub fail_falcon_key: bool,
-    /// Number of `falcon_key_info` calls (to observe caching).
+    /// Number of `falcon_keys` calls (to observe caching).
     pub falcon_key_fetches: usize,
     /// Number of `stake_set` calls.
     pub stake_set_fetches: usize,
@@ -636,22 +636,27 @@ impl Chain for FakeChain {
         found.map(|(t, d)| OwnedStakeSet::new(t, d)).transpose()
     }
 
-    async fn falcon_key_info(&self, vote: &Pubkey) -> Result<Option<FalconKeyInfo>> {
+    async fn falcon_keys(&self, votes: &[Pubkey]) -> Result<Vec<Option<FalconKeyInfo>>> {
         self.with(|s| {
             s.falcon_key_fetches += 1;
             if s.fail_falcon_key {
                 bail!("injected RPC failure");
             }
-            let meta = s.key_meta.get(vote).copied().unwrap_or_default();
-            Ok(s.falcon_keys
-                .get(vote)
-                .map(|(prepared, counter)| FalconKeyInfo {
-                    registered_slot: meta.registered_slot,
-                    prepared: *prepared,
-                    counter: *counter,
-                    pending: meta.pending,
-                    bls_recovery: meta.bls_recovery,
-                }))
+            Ok(votes
+                .iter()
+                .map(|vote| {
+                    let meta = s.key_meta.get(vote).copied().unwrap_or_default();
+                    s.falcon_keys
+                        .get(vote)
+                        .map(|(prepared, counter)| FalconKeyInfo {
+                            registered_slot: meta.registered_slot,
+                            prepared: *prepared,
+                            counter: *counter,
+                            pending: meta.pending,
+                            bls_recovery: meta.bls_recovery,
+                        })
+                })
+                .collect())
         })
     }
 

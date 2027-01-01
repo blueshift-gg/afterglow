@@ -542,15 +542,19 @@ async fn drop_offenders(
     message: &[u8; MESSAGE_LEN],
     batch: &[Item],
 ) -> usize {
+    let votes: Vec<Pubkey> = batch.iter().map(|(_, vote, _)| *vote).collect();
+    let keys = match state.fetch_falcon_keys(chain, &votes).await {
+        Ok(k) => k,
+        Err(e) => {
+            tracing::warn!("rpc: {e:#}");
+            return 0;
+        }
+    };
     let mut dropped = 0;
-    for (rank, vote, sig) in batch {
-        let valid = match state.fetch_falcon_key(chain, vote).await {
-            Ok(Some(k)) => k.registered_slot <= key.0 && signature_valid(&k.prepared, message, sig),
-            Ok(None) => false,
-            Err(e) => {
-                tracing::warn!("rpc: {e:#}");
-                continue;
-            }
+    for ((rank, vote, sig), k) in batch.iter().zip(keys) {
+        let valid = match k {
+            Some(k) => k.registered_slot <= key.0 && signature_valid(&k.prepared, message, sig),
+            None => false,
         };
         let mut g = state.lock();
         if !valid {

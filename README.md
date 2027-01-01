@@ -439,7 +439,7 @@ key for the same vote in the same directory, is refused. A 2xx or 409
 (already stored) counts as accepted. Transport errors, 5xx, 408, 425
 (`TooNew`) and 429 are retried with backoff until the checkpoint is 416 slots behind the
 finalized tip (448, `CANDIDATE_LIFETIME`, less the 32 slots by which the
-finalized slot trails the processed one the coordinator counts). A 422
+finalized slot trails the confirmed one the coordinator counts). A 422
 `NotNewerThanLatest` or `TooOld` means the coordinator already has it or has
 moved past it: it is logged at info level and counted in `posts_stale`. Any
 other 4xx is a permanent rejection: it is logged at error level and not

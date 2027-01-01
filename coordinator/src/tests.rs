@@ -239,6 +239,76 @@ async fn rejects_epoch_without_stake_set() {
     e.accept(post(v, SLOTS_PER_EPOCH + 50, 1)).await.unwrap();
 }
 
+/// Keys due for a refresh soon are read in one call; a key the node says
+/// is gone (a lagging node: keys are never closed) stays cached.
+#[tokio::test]
+async fn refresh_keys_reads_due_keys_together() {
+    use std::time::Instant;
+    let e = Env::new(&[1, 1, 1]);
+    let soon = Instant::now() + Duration::from_secs(30);
+    let later = Instant::now() + Duration::from_secs(3600);
+    let lagging = Pubkey::new_unique();
+    {
+        let mut g = e.state.lock();
+        for v in &e.vals[..2] {
+            g.set_cached_key_raw(v.vote, KeyEntry { refresh_at: soon, ..key_entry(v.prepared, 0) });
+        }
+        let v = &e.vals[2];
+        g.set_cached_key_raw(v.vote, KeyEntry { refresh_at: later, ..key_entry(v.prepared, 0) });
+        g.set_cached_key_raw(lagging, KeyEntry { refresh_at: soon, ..key_entry([1; PREPARED_LEN], 0) });
+    }
+    let before = e.chain.with(|c| c.falcon_key_fetches);
+    assert_eq!(e.state.refresh_keys(&e.chain).await.unwrap(), 3);
+    assert_eq!(e.chain.with(|c| c.falcon_key_fetches), before + 1);
+    let refresh_at = |v: &Pubkey| e.state.cached_falcon_key(v).unwrap().refresh_at;
+    assert!(refresh_at(&e.vals[0].vote) > soon);
+    assert!(refresh_at(&e.vals[1].vote) > soon);
+    assert_eq!(refresh_at(&e.vals[2].vote), later);
+    assert!(e.state.cached_falcon_key(&lagging).is_some());
+    // Nothing due: no call.
+    assert_eq!(e.state.refresh_keys(&e.chain).await.unwrap(), 0);
+    assert_eq!(e.chain.with(|c| c.falcon_key_fetches), before + 1);
+}
+
+/// Warming reads the given votes' keys in one call and caches the
+/// registered ones.
+#[tokio::test]
+async fn warm_keys_caches_registered_votes() {
+    let e = Env::new(&[1, 1]);
+    let unregistered = Pubkey::new_unique();
+    let votes = [e.vals[0].vote, unregistered, e.vals[1].vote];
+    assert_eq!(e.state.warm_keys(&e.chain, &votes).await.unwrap(), 2);
+    assert_eq!(e.chain.with(|c| c.falcon_key_fetches), 1);
+    assert!(e.state.cached_falcon_key(&e.vals[0].vote).is_some());
+    assert!(e.state.cached_falcon_key(&e.vals[1].vote).is_some());
+    assert!(e.state.cached_falcon_key(&unregistered).is_none());
+    // A first post needs no fetch now.
+    e.accept(post(&e.vals[0], TIP, 1)).await.unwrap();
+    assert_eq!(e.chain.with(|c| c.falcon_key_fetches), 1);
+    // At startup: every vote of the tip's epoch's stake set.
+    let e = Env::new(&[1, 1, 1]);
+    assert_eq!(e.state.warm_epoch_keys(&e.chain, TIP).await.unwrap(), 3);
+    assert_eq!(e.chain.with(|c| c.falcon_key_fetches), 1);
+    assert_eq!(e.state.warm_epoch_keys(&e.chain, SLOTS_PER_EPOCH).await.unwrap(), 0);
+}
+
+/// After a failed `verify`, its signers' keys are read in one call per
+/// batch, not one each.
+#[tokio::test]
+async fn failed_verify_reads_its_signers_keys_together() {
+    let e = Env::new(&[10; 10]);
+    init_latest(&e);
+    let p = payer();
+    e.sign(0..10, TIP, 1).await;
+    e.chain.with(|c| {
+        c.fail_tags.insert(VERIFY);
+    });
+    let before = e.chain.with(|c| c.falcon_key_fetches);
+    finalizer::tick(&e.state, &e.chain, &p).await;
+    // Two batches of five failed.
+    assert_eq!(e.chain.with(|c| c.falcon_key_fetches), before + 2);
+}
+
 #[tokio::test]
 async fn stake_sets_are_cached() {
     let e = Env::new(&[1, 1]);

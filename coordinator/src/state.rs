@@ -14,7 +14,7 @@ use afterglow_core::{Cadence, CANDIDATE_LIFETIME};
 use anyhow::Result;
 use solana_pubkey::Pubkey;
 
-use crate::chain::{Chain, LatestInfo, OwnedStakeSet};
+use crate::chain::{Chain, FalconKeyInfo, LatestInfo, OwnedStakeSet};
 use afterglow::stakes::{STAKES_CURRENT, STAKES_PREVIOUS};
 use crate::metrics::Metrics;
 use crate::proxy::TrustedProxies;
@@ -28,6 +28,8 @@ pub const CLOSE_DELAY: u64 = 640;
 /// At most this many distinct `(slot, message)` candidates per vote per
 /// window of the coordinator's cadence.
 pub const MAX_CANDIDATES_PER_VOTE_WINDOW: usize = 2;
+/// [`State::refresh_keys`] refreshes the cached keys due within this.
+pub const KEY_REFRESH_AHEAD: Duration = Duration::from_secs(120);
 /// Stake sets kept (highest epochs).
 const STAKE_SETS_KEPT: usize = 4;
 
@@ -572,7 +574,64 @@ impl State {
         chain: &impl Chain,
         vote: &Pubkey,
     ) -> Result<Option<KeyEntry>> {
-        let fetched = chain.falcon_key_info(vote).await?.map(|k| KeyEntry {
+        Ok(self.fetch_falcon_keys(chain, &[*vote]).await?.swap_remove(0))
+    }
+
+    /// [`Self::fetch_falcon_key`] for each of `votes`, in one read.
+    pub async fn fetch_falcon_keys(
+        &self,
+        chain: &impl Chain,
+        votes: &[Pubkey],
+    ) -> Result<Vec<Option<KeyEntry>>> {
+        let fetched = chain.falcon_keys(votes).await?;
+        Ok(votes
+            .iter()
+            .zip(fetched)
+            .map(|(vote, k)| self.apply_fetched(vote, k.map(|k| self.key_entry(k))))
+            .collect())
+    }
+
+    /// Refreshes, in one read per 100, every cached key due for a refetch
+    /// within [`KEY_REFRESH_AHEAD`], so posts seldom refetch one alone.
+    /// Returns how many it asked for.
+    pub async fn refresh_keys(&self, chain: &impl Chain) -> Result<usize> {
+        let soon = Instant::now() + KEY_REFRESH_AHEAD;
+        let due: Vec<Pubkey> = self
+            .lock()
+            .falcon_keys
+            .iter()
+            .filter(|(_, k)| k.refresh_at <= soon)
+            .map(|(v, _)| *v)
+            .collect();
+        if !due.is_empty() {
+            self.fetch_falcon_keys(chain, &due).await?;
+        }
+        Ok(due.len())
+    }
+
+    /// Caches the registered keys of `votes` (at startup, so first posts
+    /// need no fetch of their own). Returns how many are registered.
+    pub async fn warm_keys(&self, chain: &impl Chain, votes: &[Pubkey]) -> Result<usize> {
+        let keys = self.fetch_falcon_keys(chain, votes).await?;
+        Ok(keys.iter().flatten().count())
+    }
+
+    /// [`Self::warm_keys`] for every vote in the stake set of the epoch of
+    /// `slot` (none if it is not published).
+    pub async fn warm_epoch_keys(&self, chain: &impl Chain, slot: u64) -> Result<usize> {
+        let epoch = chain.epoch_of(slot).await?;
+        let Some(set) = self.stake_set(chain, epoch).await? else {
+            return Ok(0);
+        };
+        let view = set.view();
+        let votes: Vec<Pubkey> = (0..view.len())
+            .filter_map(|r| view.address(r).map(|a| Pubkey::new_from_array(*a)))
+            .collect();
+        self.warm_keys(chain, &votes).await
+    }
+
+    fn key_entry(&self, k: FalconKeyInfo) -> KeyEntry {
+        KeyEntry {
             prepared: k.prepared,
             counter: k.counter,
             registered_slot: k.registered_slot,
@@ -580,8 +639,7 @@ impl State {
             generation: 0,
             bls_recovery: k.bls_recovery,
             pending: k.pending.is_some(),
-        });
-        Ok(self.apply_fetched(vote, fetched))
+        }
     }
 
     /// Records a fetched FalconKey and returns the effective cached one. A
