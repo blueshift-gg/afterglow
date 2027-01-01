@@ -24,8 +24,9 @@ to what the coordinator accepts, finalizes, closes or reports.
    (`dataSlice` of the header only). The stake set's contents come from
    `State`'s cache; the header says which account holds the epoch now.
 4. **Purger**. A tick with a payer makes one `getMultipleAccounts` for
-   `[Latest, payer, …quorums due]`: `Latest`, the payer's lamports (its
-   balance) and the quorums, with the slot from `context.slot`. Without a
+   `[Latest, payer, …opened quorums not backing off]`: `Latest`, the payer's
+   lamports (its balance) and the quorums, with the slot from `context.slot`;
+   one failed read skips the tick (the next is 10 s later). Without a
    payer it uses the cached tip.
 5. **FalconKeys**. Cached keys are refreshed in the background with
    `getMultipleAccounts` (100 per call) before their TTL runs out, so posts
