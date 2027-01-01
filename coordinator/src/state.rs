@@ -299,6 +299,8 @@ pub struct State {
     pub finalizing: tokio::sync::Mutex<()>,
     /// Held by the tip or stake-set fetch in flight.
     fetching: tokio::sync::Mutex<()>,
+    /// What concurrent transaction sends share (see [`crate::tx::send`]).
+    pub txs: crate::tx::TxCache,
     /// The payer's balance: when it was last asked for, and the last answer.
     balance: tokio::sync::Mutex<(Option<Instant>, Option<u64>)>,
     pub metrics: Metrics,
@@ -344,6 +346,7 @@ impl State {
             paid_limiter: RateLimiter::new(cfg.paid_rate.0, cfg.paid_rate.1),
             finalizing: tokio::sync::Mutex::new(()),
             fetching: tokio::sync::Mutex::new(()),
+            txs: crate::tx::TxCache::default(),
             balance: tokio::sync::Mutex::new((None, None)),
             cfg,
             metrics: Metrics::default(),

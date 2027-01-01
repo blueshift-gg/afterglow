@@ -151,6 +151,12 @@ pub struct FakeState {
     pub falcon_key_fetches: usize,
     /// Number of `stake_set` calls.
     pub stake_set_fetches: usize,
+    /// The next this many `confirm` calls answer pending for every signature.
+    pub pending_polls: usize,
+    /// Number of `confirm` calls.
+    pub status_calls: usize,
+    /// Number of `block_height` calls.
+    pub height_calls: usize,
     /// Number of `latest` calls (each is also a tip read).
     pub latest_fetches: usize,
 }
@@ -189,6 +195,9 @@ impl FakeChain {
                 fail_falcon_key: false,
                 falcon_key_fetches: 0,
                 stake_set_fetches: 0,
+                pending_polls: 0,
+                status_calls: 0,
+                height_calls: 0,
                 latest_fetches: 0,
             }),
         }
@@ -696,10 +705,21 @@ impl Chain for FakeChain {
         Ok(sig)
     }
 
-    async fn confirm(&self, sig: &Signature) -> Result<TxStatus> {
-        Ok(self.with(|s| match s.statuses.get(sig) {
-            Some(st) if s.sent.len() >= s.confirm_after_sent => *st,
-            _ => TxStatus::Pending,
+    async fn confirm(&self, sigs: &[Signature]) -> Result<Vec<TxStatus>> {
+        // A network call: others run meanwhile.
+        tokio::task::yield_now().await;
+        Ok(self.with(|s| {
+            s.status_calls += 1;
+            if s.pending_polls > 0 {
+                s.pending_polls -= 1;
+                return vec![TxStatus::Pending; sigs.len()];
+            }
+            sigs.iter()
+                .map(|sig| match s.statuses.get(sig) {
+                    Some(st) if s.sent.len() >= s.confirm_after_sent => *st,
+                    _ => TxStatus::Pending,
+                })
+                .collect()
         }))
     }
 
@@ -714,6 +734,8 @@ impl Chain for FakeChain {
     }
 
     async fn latest_blockhash(&self) -> Result<([u8; 32], u64)> {
+        // A network call: others run meanwhile.
+        tokio::task::yield_now().await;
         Ok(self.with(|s| {
             s.blockhashes += 1;
             let hash = sha256(&s.blockhashes.to_le_bytes());
@@ -722,7 +744,10 @@ impl Chain for FakeChain {
     }
 
     async fn block_height(&self) -> Result<u64> {
+        // A network call: others run meanwhile.
+        tokio::task::yield_now().await;
         Ok(self.with(|s| {
+            s.height_calls += 1;
             s.block_height += s.blocks_per_call;
             s.block_height
         }))

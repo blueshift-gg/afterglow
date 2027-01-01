@@ -132,8 +132,8 @@ pub trait Chain: Send + Sync + 'static {
     fn genesis(&self) -> impl Future<Output = Result<[u8; 32]>> + Send;
     /// Submits a serialized (TXv1) transaction.
     fn send_v1(&self, tx: Vec<u8>) -> impl Future<Output = Result<Signature>> + Send;
-    /// Where `sig` stands.
-    fn confirm(&self, sig: &Signature) -> impl Future<Output = Result<TxStatus>> + Send;
+    /// Where each of `sigs` stands, in order.
+    fn confirm(&self, sigs: &[Signature]) -> impl Future<Output = Result<Vec<TxStatus>>> + Send;
     /// A quorum account's data (any account owned by the program).
     fn quorum_account(&self, addr: &Pubkey)
         -> impl Future<Output = Result<Option<Vec<u8>>>> + Send;
@@ -213,6 +213,8 @@ const RECOVER_CONCURRENCY: usize = 16;
 const SIGNATURE_PAGE: usize = 1000;
 /// Addresses per `getMultipleAccounts`: the RPC limit.
 const MULTIPLE_ACCOUNTS: usize = 100;
+/// Signatures per `getSignatureStatuses`: the RPC limit.
+const SIGNATURE_STATUSES: usize = 256;
 
 impl RpcChain {
     pub fn new(url: String) -> Self {
@@ -376,31 +378,19 @@ impl Chain for RpcChain {
             .map_err(|e| anyhow!("sendTransaction: bad signature {s}: {e}"))
     }
 
-    async fn confirm(&self, sig: &Signature) -> Result<TxStatus> {
-        let r: WithContext<Vec<Option<Value>>> = self
-            .call("getSignatureStatuses", json!([[sig.to_string()]]))
-            .await?;
-        Ok(match r.value.first() {
-            // Only a confirmed status counts, failed or not: a processed one
-            // may be on a fork that is dropped.
-            Some(Some(st))
-                if matches!(
-                    st["confirmationStatus"].as_str(),
-                    Some("confirmed" | "finalized")
-                ) =>
-            {
-                if st["err"].is_null() {
-                    TxStatus::Ok
-                } else {
-                    TxStatus::Failed(
-                        st["err"]["InstructionError"][1]["Custom"]
-                            .as_u64()
-                            .map(|c| c as u32),
-                    )
-                }
+    async fn confirm(&self, sigs: &[Signature]) -> Result<Vec<TxStatus>> {
+        let mut out = Vec::with_capacity(sigs.len());
+        for batch in sigs.chunks(SIGNATURE_STATUSES) {
+            let batch: Vec<String> = batch.iter().map(Signature::to_string).collect();
+            let r: WithContext<Vec<Option<Value>>> = self
+                .call("getSignatureStatuses", json!([batch]))
+                .await?;
+            if r.value.len() != batch.len() {
+                bail!("getSignatureStatuses: {} answers for {}", r.value.len(), batch.len());
             }
-            _ => TxStatus::Pending,
-        })
+            out.extend(r.value.iter().map(|st| tx_status(st.as_ref())));
+        }
+        Ok(out)
     }
 
     async fn quorum_account(&self, addr: &Pubkey) -> Result<Option<Vec<u8>>> {
@@ -549,6 +539,30 @@ impl Chain for RpcChain {
             )
             .await?;
         Ok(r.value)
+    }
+}
+
+/// One `getSignatureStatuses` answer. Only a confirmed status counts,
+/// failed or not: a processed one may be on a fork that is dropped.
+fn tx_status(st: Option<&Value>) -> TxStatus {
+    match st {
+        Some(st)
+            if matches!(
+                st["confirmationStatus"].as_str(),
+                Some("confirmed" | "finalized")
+            ) =>
+        {
+            if st["err"].is_null() {
+                TxStatus::Ok
+            } else {
+                TxStatus::Failed(
+                    st["err"]["InstructionError"][1]["Custom"]
+                        .as_u64()
+                        .map(|c| c as u32),
+                )
+            }
+        }
+        _ => TxStatus::Pending,
     }
 }
 
@@ -715,9 +729,9 @@ mod tests {
                         }
                         "getBalance" => json!({"context": {"slot": 1}, "value": 777}),
                         "getSignatureStatuses" => {
-                            let statuses: Vec<Value> = req["params"][0]
-                                .as_array()
-                                .unwrap()
+                            let sigs = req["params"][0].as_array().unwrap();
+                            assert!(sigs.len() <= 256, "over the RPC limit");
+                            let statuses: Vec<Value> = sigs
                                 .iter()
                                 .map(|s| match s.as_str().unwrap().as_bytes()[0] {
                                     b'2' => json!({"err": null, "confirmationStatus": "confirmed"}),
@@ -862,7 +876,7 @@ mod tests {
                 return s;
             }
         };
-        for (ch, want) in [
+        let cases = [
             (b'2', TxStatus::Ok),
             (b'3', TxStatus::Failed(None)),
             (b'7', TxStatus::Failed(Some(25))),
@@ -870,9 +884,18 @@ mod tests {
             (b'5', TxStatus::Pending),
             // Failed on a fork that may be dropped: not failed yet.
             (b'6', TxStatus::Pending),
-        ] {
-            assert_eq!(c.confirm(&sig_starting(ch)).await.unwrap(), want);
-        }
+        ];
+        // One call for all of them, answers in order; more than one call's
+        // worth (256) is split.
+        let sigs: Vec<Signature> = cases
+            .iter()
+            .cycle()
+            .take(300)
+            .map(|(ch, _)| sig_starting(*ch))
+            .collect();
+        let want: Vec<TxStatus> = cases.iter().cycle().take(300).map(|c| c.1).collect();
+        assert_eq!(c.confirm(&sigs).await.unwrap(), want);
+        assert_eq!(c.confirm(&[]).await.unwrap(), vec![]);
     }
 
     fn rand_bytes() -> [u8; 64] {

@@ -1569,6 +1569,47 @@ async fn send_resends_until_confirmed_and_gives_up_at_expiry() {
     assert!((2..=4).contains(&sends), "{sends}");
 }
 
+/// Sends waiting at once share one blockhash and one status and height poll
+/// per tick, instead of each asking for its own.
+#[tokio::test]
+async fn concurrent_sends_share_polls() {
+    use crate::tx::{send, Sent};
+    let e = Env::new(&[1]);
+    let p = payer();
+    e.chain.with(|c| c.pending_polls = 3);
+    // Eight different transactions (each `close` fails: nothing to close).
+    let ixs: Vec<_> = (0..8)
+        .map(|_| afterglow_client::ix::close(&Pubkey::new_unique(), &p.pubkey()))
+        .collect();
+    let sends = ixs
+        .iter()
+        .map(|ix| send(&e.state, &e.chain, &p, std::slice::from_ref(ix), LIGHT_CU));
+    for r in futures_util::future::join_all(sends).await {
+        assert!(matches!(r.unwrap(), Sent::Failed(..)));
+    }
+    let (blockhashes, statuses, heights) =
+        e.chain.with(|c| (c.blockhashes, c.status_calls, c.height_calls));
+    assert_eq!(blockhashes, 1);
+    assert!(statuses < 8, "{statuses} status calls");
+    assert!(heights < 8, "{heights} height calls");
+}
+
+/// A shared blockhash must not make a retry byte-identical to an earlier
+/// transaction: the cluster would answer with that one's status.
+#[tokio::test]
+async fn identical_rebuild_gets_a_fresh_blockhash() {
+    use crate::tx::{send, Sent};
+    let e = Env::new(&[1]);
+    let p = payer();
+    let ix = afterglow_client::ix::init_latest(&p.pubkey());
+    let first = send(&e.state, &e.chain, &p, std::slice::from_ref(&ix), LIGHT_CU);
+    assert!(matches!(first.await.unwrap(), Sent::Ok(_)));
+    // Runs again: `Latest` exists now, so this one fails.
+    let again = send(&e.state, &e.chain, &p, &[ix], LIGHT_CU).await.unwrap();
+    assert!(matches!(again, Sent::Failed(..)), "{again:?}");
+    assert_eq!(e.chain.with(|c| (c.sent.len(), c.blockhashes)), (2, 2));
+}
+
 #[tokio::test]
 async fn purger_expires_and_closes_superseded() {
     let e = Env::new(&[10; 10]);
