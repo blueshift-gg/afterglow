@@ -1,5 +1,11 @@
 //! Falcon key registry: one `FalconKey` PDA per vote account.
 
+use afterglow::{
+    cancel_message, recovery_message, register_message, reregister_message, reregister_ready,
+    rotate_message, BLS_SIG_LEN, FALCON_KEY_DISC, FALCON_KEY_LEN, FALCON_PK_LEN, FALCON_SEED,
+    FALCON_SIG_LEN, FK_BLS_RECOVERY, FK_BUMP, FK_COUNTER, FK_PENDING_EPOCH, FK_PENDING_HASH,
+    FK_PREPARED, FK_REGISTERED_SLOT, FK_VOTE, HINTS_LEN, PREPARED_LEN,
+};
 use pinocchio::{
     cpi::{Seed, Signer},
     error::ProgramError,
@@ -7,12 +13,6 @@ use pinocchio::{
     AccountView, Address, ProgramResult,
 };
 use pinocchio_system::instructions::{Allocate, Assign, CreateAccount, Transfer};
-use afterglow::{
-    cancel_message, recovery_message, register_message, reregister_message, reregister_ready,
-    rotate_message, BLS_SIG_LEN, FALCON_KEY_DISC, FALCON_KEY_LEN, FALCON_PK_LEN, FALCON_SEED,
-    FALCON_SIG_LEN, FK_BLS_RECOVERY, FK_BUMP, FK_COUNTER, FK_PENDING_EPOCH, FK_PENDING_HASH,
-    FK_PREPARED, FK_REGISTERED_SLOT, FK_VOTE, HINTS_LEN, PREPARED_LEN,
-};
 use solana_falcon512::{Falcon512PreparedPubkey, Falcon512Pubkey, Falcon512Signature};
 
 use crate::{bls, Error, VOTE_PROGRAM_ID};

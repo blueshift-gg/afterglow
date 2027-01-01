@@ -149,7 +149,14 @@ impl TxCache {
             shared_failure(&g.status_failed, asked)?;
         }
         let started = Instant::now();
-        let sigs: Vec<Signature> = self.inner.lock().unwrap().watching.keys().copied().collect();
+        let sigs: Vec<Signature> = self
+            .inner
+            .lock()
+            .unwrap()
+            .watching
+            .keys()
+            .copied()
+            .collect();
         let answers = match chain.confirm(&sigs).await {
             Ok(a) => a,
             Err(e) => {
@@ -344,6 +351,8 @@ fn shared_failure(failed: &Option<(Instant, String)>, asked: Instant) -> Result<
 
 /// The signature of a `build_v1` transaction (its last 64 bytes).
 fn signature_of(tx: &[u8]) -> Signature {
-    let sig: [u8; 64] = tx[tx.len() - 64..].try_into().expect("a signed transaction");
+    let sig: [u8; 64] = tx[tx.len() - 64..]
+        .try_into()
+        .expect("a signed transaction");
     Signature::from(sig)
 }

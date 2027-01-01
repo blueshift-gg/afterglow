@@ -251,11 +251,29 @@ async fn refresh_keys_reads_due_keys_together() {
     {
         let mut g = e.state.lock();
         for v in &e.vals[..2] {
-            g.set_cached_key_raw(v.vote, KeyEntry { refresh_at: soon, ..key_entry(v.prepared, 0) });
+            g.set_cached_key_raw(
+                v.vote,
+                KeyEntry {
+                    refresh_at: soon,
+                    ..key_entry(v.prepared, 0)
+                },
+            );
         }
         let v = &e.vals[2];
-        g.set_cached_key_raw(v.vote, KeyEntry { refresh_at: later, ..key_entry(v.prepared, 0) });
-        g.set_cached_key_raw(lagging, KeyEntry { refresh_at: soon, ..key_entry([1; PREPARED_LEN], 0) });
+        g.set_cached_key_raw(
+            v.vote,
+            KeyEntry {
+                refresh_at: later,
+                ..key_entry(v.prepared, 0)
+            },
+        );
+        g.set_cached_key_raw(
+            lagging,
+            KeyEntry {
+                refresh_at: soon,
+                ..key_entry([1; PREPARED_LEN], 0)
+            },
+        );
     }
     let before = e.chain.with(|c| c.falcon_key_fetches);
     assert_eq!(e.state.refresh_keys(&e.chain).await.unwrap(), 3);
@@ -289,7 +307,13 @@ async fn warm_keys_caches_registered_votes() {
     let e = Env::new(&[1, 1, 1]);
     assert_eq!(e.state.warm_epoch_keys(&e.chain, TIP).await.unwrap(), 3);
     assert_eq!(e.chain.with(|c| c.falcon_key_fetches), 1);
-    assert_eq!(e.state.warm_epoch_keys(&e.chain, SLOTS_PER_EPOCH).await.unwrap(), 0);
+    assert_eq!(
+        e.state
+            .warm_epoch_keys(&e.chain, SLOTS_PER_EPOCH)
+            .await
+            .unwrap(),
+        0
+    );
 }
 
 /// After a failed `verify`, its signers' keys are read in one call per
@@ -1657,8 +1681,9 @@ async fn concurrent_sends_share_polls() {
     for r in futures_util::future::join_all(sends).await {
         assert!(matches!(r.unwrap(), Sent::Failed(..)));
     }
-    let (blockhashes, statuses, heights) =
-        e.chain.with(|c| (c.blockhashes, c.status_calls, c.height_calls));
+    let (blockhashes, statuses, heights) = e
+        .chain
+        .with(|c| (c.blockhashes, c.status_calls, c.height_calls));
     assert_eq!(blockhashes, 1);
     // Three pending ticks and the one that answers; the first tick may take
     // one more, for the sends that arrived while its poll was out.
@@ -1786,7 +1811,10 @@ async fn purger_without_payer_reads_no_accounts() {
     let e = Env::new(&[10; 10]);
     init_latest(&e);
     purger::tick(&e.state, &e.chain, None).await.unwrap();
-    assert_eq!(e.chain.with(|c| (c.snapshot_calls, c.balance_reads)), (0, 0));
+    assert_eq!(
+        e.chain.with(|c| (c.snapshot_calls, c.balance_reads)),
+        (0, 0)
+    );
 }
 
 /// The finalizer takes the stake set from the cache: no full read of it per
@@ -1818,7 +1846,10 @@ async fn finalize_follows_a_rotated_stake_set() {
     let f = finalizer::tick(&e.state, &e.chain, &p).await.unwrap();
     assert_eq!(f.slot, TIP);
     let previous = Pubkey::new_from_array(afterglow::stakes::STAKES_PREVIOUS);
-    assert!(e.sent().iter().all(|t| t.ixs[0].accounts.contains(&previous)));
+    assert!(e
+        .sent()
+        .iter()
+        .all(|t| t.ixs[0].accounts.contains(&previous)));
     assert_eq!(e.chain.with(|c| c.stake_set_fetches), 1);
 }
 

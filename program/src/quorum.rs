@@ -8,13 +8,6 @@
 //! this cluster's SlotHashes (the newest 512 slots). Otherwise staleness is
 //! handled offchain.
 
-use pinocchio::{
-    cpi::Seed,
-    error::ProgramError,
-    sysvars::{get_sysvar, rent::Rent, slot_hashes::SLOTHASHES_ID, Sysvar},
-    AccountView, Address, ProgramResult, Resize,
-};
-use pinocchio_system::instructions::Transfer;
 use afterglow::stakes::{StakeSet, StakesError};
 use afterglow::{
     quorum_len, FalconKey, Quorum, FALCON_SIG_LEN, LATEST_DISC, LATEST_LEN, LATEST_SEED, L_BUMP,
@@ -23,6 +16,13 @@ use afterglow::{
     Q_BUMP, Q_EPOCH, Q_MESSAGE, Q_OPENER, Q_SIGNED, Q_SIGNERS, Q_SLOT, Q_STATUS, Q_TABLE, Q_TOTAL,
     THRESHOLD_BPS,
 };
+use pinocchio::{
+    cpi::Seed,
+    error::ProgramError,
+    sysvars::{get_sysvar, rent::Rent, slot_hashes::SLOTHASHES_ID, Sysvar},
+    AccountView, Address, ProgramResult, Resize,
+};
+use pinocchio_system::instructions::Transfer;
 use solana_falcon512::{Falcon512PreparedPubkey, Falcon512Signature};
 
 use crate::{bls, event, registry::create_pda, Error};

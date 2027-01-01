@@ -15,11 +15,11 @@ use anyhow::Result;
 use solana_pubkey::Pubkey;
 
 use crate::chain::{Chain, FalconKeyInfo, LatestInfo, OwnedStakeSet};
-use afterglow::stakes::{STAKES_CURRENT, STAKES_PREVIOUS};
 use crate::metrics::Metrics;
 use crate::proxy::TrustedProxies;
 use crate::ratelimit::RateLimiter;
 use crate::stream::Events;
+use afterglow::stakes::{STAKES_CURRENT, STAKES_PREVIOUS};
 
 /// Slots a quorum this coordinator opened stays after `Latest` passes it
 /// (a final one stays readable for anyone who read `Latest` just before it
@@ -577,7 +577,10 @@ impl State {
         chain: &impl Chain,
         vote: &Pubkey,
     ) -> Result<Option<KeyEntry>> {
-        Ok(self.fetch_falcon_keys(chain, &[*vote]).await?.swap_remove(0))
+        Ok(self
+            .fetch_falcon_keys(chain, &[*vote])
+            .await?
+            .swap_remove(0))
     }
 
     /// [`Self::fetch_falcon_key`] for each of `votes`, in one read.

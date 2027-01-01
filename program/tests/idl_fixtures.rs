@@ -129,7 +129,10 @@ fn write_idl_fixtures() {
                 AccountMeta::new(quorum, false),
                 AccountMeta::new_readonly(table, false),
                 AccountMeta::new(latest, false),
-                AccountMeta::new_readonly(Pubkey::new_from_array(afterglow::EVENT_AUTHORITY), false),
+                AccountMeta::new_readonly(
+                    Pubkey::new_from_array(afterglow::EVENT_AUTHORITY),
+                    false,
+                ),
                 AccountMeta::new_readonly(PROGRAM, false),
                 AccountMeta::new_readonly(falcon, false),
             ],

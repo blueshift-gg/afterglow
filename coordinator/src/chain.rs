@@ -348,7 +348,10 @@ impl RpcChain {
         let data = base64::engine::general_purpose::STANDARD
             .decode(&a.data.0)
             .context("getAccountInfo: bad base64")?;
-        Ok((r.context.slot, Some((decode32(&a.owner).context("owner")?, data))))
+        Ok((
+            r.context.slot,
+            Some((decode32(&a.owner).context("owner")?, data)),
+        ))
     }
 
     /// `getMultipleAccounts` of `addrs` at confirmed, one call per
@@ -374,7 +377,11 @@ impl RpcChain {
                 .call("getMultipleAccounts", json!([batch, config]))
                 .await?;
             if r.value.len() != batch.len() {
-                bail!("getMultipleAccounts: {} answers for {}", r.value.len(), batch.len());
+                bail!(
+                    "getMultipleAccounts: {} answers for {}",
+                    r.value.len(),
+                    batch.len()
+                );
             }
             slot.get_or_insert(r.context.slot);
             value.extend(r.value);
@@ -438,8 +445,8 @@ impl Chain for RpcChain {
             .map(|a| {
                 let Some(a) = a else { return Ok(None) };
                 let (owner, data) = a.decode()?;
-                let fk = FalconKey::parse(&owner, &data)
-                    .map_err(|e| anyhow!("bad FalconKey: {e:?}"))?;
+                let fk =
+                    FalconKey::parse(&owner, &data).map_err(|e| anyhow!("bad FalconKey: {e:?}"))?;
                 Ok(Some(FalconKeyInfo {
                     registered_slot: fk.registered_slot(),
                     prepared: *fk.prepared_key(),
@@ -497,11 +504,14 @@ impl Chain for RpcChain {
         let mut out = Vec::with_capacity(sigs.len());
         for batch in sigs.chunks(SIGNATURE_STATUSES) {
             let batch: Vec<String> = batch.iter().map(Signature::to_string).collect();
-            let r: WithContext<Vec<Option<Value>>> = self
-                .call("getSignatureStatuses", json!([batch]))
-                .await?;
+            let r: WithContext<Vec<Option<Value>>> =
+                self.call("getSignatureStatuses", json!([batch])).await?;
             if r.value.len() != batch.len() {
-                bail!("getSignatureStatuses: {} answers for {}", r.value.len(), batch.len());
+                bail!(
+                    "getSignatureStatuses: {} answers for {}",
+                    r.value.len(),
+                    batch.len()
+                );
             }
             out.extend(r.value.iter().map(|st| tx_status(st.as_ref())));
         }
@@ -1063,7 +1073,11 @@ mod tests {
         let [cur, prev] = c.stake_headers().await.unwrap();
         assert_eq!(
             cur,
-            Some(StakeHeader { epoch: 5, total_stake: 10, count: 1 })
+            Some(StakeHeader {
+                epoch: 5,
+                total_stake: 10,
+                count: 1
+            })
         );
         assert_eq!(prev.map(|h| (h.epoch, h.total_stake)), Some((4, 8)));
         // The mock keys statuses by the signature's first base58 character.

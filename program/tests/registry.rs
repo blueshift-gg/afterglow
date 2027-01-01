@@ -5,11 +5,11 @@ mod common;
 use std::collections::HashMap;
 use std::str::FromStr;
 
+use afterglow::FalconKey;
 use common::*;
 use mollusk_svm::program::keyed_account_for_system_program;
 use mollusk_svm::result::InstructionResult;
 use mollusk_svm::Mollusk;
-use afterglow::FalconKey;
 use solana_account::Account;
 use solana_bls_signatures::Keypair as BlsKeypair;
 use solana_falcon512::Falcon512Pubkey;
