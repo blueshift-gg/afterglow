@@ -24,6 +24,8 @@ const DEFAULT_CONFIG: &str = "/etc/afterglow/coordinator.toml";
 const FINALIZE_EVERY: Duration = Duration::from_millis(400);
 /// How often the purger runs.
 const PURGE_EVERY: Duration = Duration::from_secs(10);
+/// How often cached FalconKeys due soon are refreshed together.
+const KEY_REFRESH_EVERY: Duration = Duration::from_secs(60);
 /// How long to wait for the RPC between attempts at startup.
 const RPC_RETRY: Duration = Duration::from_secs(5);
 /// How long requests in flight get after SIGTERM or Ctrl-C (see
@@ -115,6 +117,27 @@ async fn main() -> Result<()> {
             }
         });
     }
+    let a = app.clone();
+    tokio::spawn(async move {
+        // Warm the key cache from this epoch's stake set, once, so first
+        // posts need no fetch of their own; then refresh keys in batches.
+        loop {
+            match a.state.warm_epoch_keys(&a.chain, tip.slot).await {
+                Ok(n) => {
+                    tracing::info!(keys = n, "cached the registered FalconKeys");
+                    break;
+                }
+                Err(e) => tracing::warn!("warming the FalconKey cache: {e:#}"),
+            }
+            tokio::time::sleep(RPC_RETRY).await;
+        }
+        loop {
+            tokio::time::sleep(KEY_REFRESH_EVERY).await;
+            if let Err(e) = a.state.refresh_keys(&a.chain).await {
+                tracing::warn!("refreshing FalconKeys: {e:#}");
+            }
+        }
+    });
     let a = app.clone();
     tokio::spawn(async move {
         // Quorums opened before a restart, asked for until the RPC answers.

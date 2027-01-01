@@ -41,7 +41,7 @@ use futures_util::future::join_all;
 use solana_pubkey::Pubkey;
 use solana_signature::Signature;
 
-use crate::chain::{Chain, OwnedStakeSet};
+use crate::chain::{Chain, LatestInfo, OwnedStakeSet};
 use crate::state::{meets, Candidate, CandidateKey, Inner, Opened, State};
 use crate::tx::{send, Payer, Sent};
 
@@ -65,7 +65,7 @@ type Item = (u16, Pubkey, [u8; FALCON_SIG_LEN]);
 /// Creates `Latest` if it is missing (at startup, and from `tick` while
 /// it is still missing).
 pub async fn ensure_latest(state: &State, chain: &impl Chain, payer: &Payer) -> Result<()> {
-    if chain.latest().await?.is_some() {
+    if chain.latest().await?.1.is_some() {
         return Ok(());
     }
     tracing::info!("Latest is missing; sending init_latest");
@@ -154,7 +154,7 @@ pub async fn tick(state: &State, chain: &impl Chain, payer: &Payer) -> Option<Fi
                 counted
             };
             if !counted {
-                let now = chain.slot().await.unwrap_or(tip.slot);
+                let now = state.tip(chain).await.map_or(tip.slot, |t| t.slot);
                 state.count_finalized(f.slot, now);
             }
             tracing::info!(slot = f.slot, quorum = %f.quorum, verify_txs = f.verify_txs, "finalized");
@@ -315,10 +315,12 @@ impl Inner {
 
 /// Whether `Latest` has reached `slot` with another quorum than `quorum`.
 async fn superseded(chain: &impl Chain, slot: u64, quorum: &Pubkey) -> Result<bool> {
-    Ok(chain
-        .latest()
-        .await?
-        .is_some_and(|l| l.slot >= slot && l.quorum != *quorum))
+    Ok(superseded_by(chain.latest().await?.1, slot, quorum))
+}
+
+/// `Latest` reached `slot` with another quorum than `quorum`.
+fn superseded_by(latest: Option<LatestInfo>, slot: u64, quorum: &Pubkey) -> bool {
+    latest.is_some_and(|l| l.slot >= slot && l.quorum != *quorum)
 }
 
 async fn finalize(
@@ -332,12 +334,14 @@ async fn finalize(
 ) -> Result<Outcome> {
     let slot = key.0;
     let quorum = ix::quorum_address(slot, message);
-    if superseded(chain, slot, &quorum).await? {
+    // `Latest` and the quorum in one read.
+    let snap = chain.snapshot(None, &[quorum]).await?;
+    if superseded_by(snap.latest, slot, &quorum) {
         return Ok(Outcome::Superseded);
     }
-    // Fresh, for the account that holds the epoch now (`current` may have
-    // rotated into `previous`).
-    let Some(mut set) = chain.stake_set(epoch).await? else {
+    // For the account that holds the epoch now (`current` may have rotated
+    // into `previous`).
+    let Some(mut set) = state.stake_set_now(chain, epoch).await? else {
         return Ok(Outcome::Retry);
     };
     let done = |signers, verify_txs, tx| {
@@ -353,7 +357,7 @@ async fn finalize(
 
     // Ranks already onchain.
     let mut onchain = HashSet::new();
-    match chain.quorum_account(&quorum).await? {
+    match snap.quorums.into_iter().next().flatten() {
         Some(data) => {
             let q = parse_quorum(&data)?;
             if q.is_final() {
@@ -377,17 +381,23 @@ async fn finalize(
             match send(state, chain, payer, &[open], LIGHT_CU).await? {
                 Sent::Ok(_) => {}
                 Sent::Unconfirmed(_) => return Ok(Outcome::Retry),
-                // Someone else may have opened it first: then it is there.
-                Sent::Failed(..) if chain.quorum_account(&quorum).await?.is_some() => {}
-                // Latest reached the slot meanwhile: the program refuses
-                // to open at or below it.
-                Sent::Failed(..) if superseded(chain, slot, &quorum).await? => {
-                    return Ok(Outcome::Superseded)
+                Sent::Failed(_, code) => {
+                    let snap = chain.snapshot(None, &[quorum]).await?;
+                    // Someone else may have opened it first: then it is there.
+                    if snap.quorums[0].is_none() {
+                        // Latest reached the slot meanwhile: the program
+                        // refuses to open at or below it.
+                        if superseded_by(snap.latest, slot, &quorum) {
+                            return Ok(Outcome::Superseded);
+                        }
+                        // Not this cluster's bank hash at the slot, or aged
+                        // out: retrying cannot help.
+                        if code == Some(ERR_UNKNOWN_SLOT_HASH) {
+                            return Ok(Outcome::Expired);
+                        }
+                        return Ok(Outcome::Failed);
+                    }
                 }
-                // Not this cluster's bank hash at the slot, or aged out:
-                // retrying cannot help.
-                Sent::Failed(_, Some(ERR_UNKNOWN_SLOT_HASH)) => return Ok(Outcome::Expired),
-                Sent::Failed(..) => return Ok(Outcome::Failed),
             }
         }
     }
@@ -450,7 +460,7 @@ async fn finalize(
             if superseded(chain, slot, &quorum).await? {
                 return Ok(Outcome::Superseded);
             }
-            let Some(fresh) = chain.stake_set(epoch).await? else {
+            let Some(fresh) = state.stake_set_now(chain, epoch).await? else {
                 return Ok(Outcome::Retry);
             };
             if fresh.table != set.table {
@@ -470,8 +480,10 @@ async fn finalize(
     }
 
     let data = chain
-        .quorum_account(&quorum)
+        .snapshot(None, &[quorum])
         .await?
+        .quorums
+        .swap_remove(0)
         .ok_or_else(|| anyhow!("quorum {quorum} vanished"))?;
     let q = parse_quorum(&data)?;
     Ok(if q.is_final() {
@@ -530,15 +542,19 @@ async fn drop_offenders(
     message: &[u8; MESSAGE_LEN],
     batch: &[Item],
 ) -> usize {
+    let votes: Vec<Pubkey> = batch.iter().map(|(_, vote, _)| *vote).collect();
+    let keys = match state.fetch_falcon_keys(chain, &votes).await {
+        Ok(k) => k,
+        Err(e) => {
+            tracing::warn!("rpc: {e:#}");
+            return 0;
+        }
+    };
     let mut dropped = 0;
-    for (rank, vote, sig) in batch {
-        let valid = match state.fetch_falcon_key(chain, vote).await {
-            Ok(Some(k)) => k.registered_slot <= key.0 && signature_valid(&k.prepared, message, sig),
-            Ok(None) => false,
-            Err(e) => {
-                tracing::warn!("rpc: {e:#}");
-                continue;
-            }
+    for ((rank, vote, sig), k) in batch.iter().zip(keys) {
+        let valid = match k {
+            Some(k) => k.registered_slot <= key.0 && signature_valid(&k.prepared, message, sig),
+            None => false,
         };
         let mut g = state.lock();
         if !valid {

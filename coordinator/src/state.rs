@@ -14,11 +14,12 @@ use afterglow_core::{Cadence, CANDIDATE_LIFETIME};
 use anyhow::Result;
 use solana_pubkey::Pubkey;
 
-use crate::chain::{Chain, LatestInfo, OwnedStakeSet};
+use crate::chain::{Chain, FalconKeyInfo, LatestInfo, OwnedStakeSet};
 use crate::metrics::Metrics;
 use crate::proxy::TrustedProxies;
 use crate::ratelimit::RateLimiter;
 use crate::stream::Events;
+use afterglow::stakes::{STAKES_CURRENT, STAKES_PREVIOUS};
 
 /// Slots a quorum this coordinator opened stays after `Latest` passes it
 /// (a final one stays readable for anyone who read `Latest` just before it
@@ -27,6 +28,8 @@ pub const CLOSE_DELAY: u64 = 640;
 /// At most this many distinct `(slot, message)` candidates per vote per
 /// window of the coordinator's cadence.
 pub const MAX_CANDIDATES_PER_VOTE_WINDOW: usize = 2;
+/// [`State::refresh_keys`] refreshes the cached keys due within this.
+pub const KEY_REFRESH_AHEAD: Duration = Duration::from_secs(120);
 /// Stake sets kept (highest epochs).
 const STAKE_SETS_KEPT: usize = 4;
 
@@ -275,7 +278,9 @@ impl Default for StateConfig {
             finalize_max_failures: 5,
             trusted_proxies: TrustedProxies::default(),
             slot_stale_after: Duration::from_secs(60),
-            balance_ttl: Duration::from_secs(5),
+            // Longer than the purger's period: with a payer, the purger's
+            // reads keep it fresh and `/health` costs no call.
+            balance_ttl: Duration::from_secs(15),
             low_balance_lamports: 1_000_000_000,
             cadence: Cadence::DEFAULT,
             check_checkpoints: true,
@@ -299,6 +304,8 @@ pub struct State {
     pub finalizing: tokio::sync::Mutex<()>,
     /// Held by the tip or stake-set fetch in flight.
     fetching: tokio::sync::Mutex<()>,
+    /// What concurrent transaction sends share (see [`crate::tx::send`]).
+    pub txs: crate::tx::TxCache,
     /// The payer's balance: when it was last asked for, and the last answer.
     balance: tokio::sync::Mutex<(Option<Instant>, Option<u64>)>,
     pub metrics: Metrics,
@@ -344,6 +351,7 @@ impl State {
             paid_limiter: RateLimiter::new(cfg.paid_rate.0, cfg.paid_rate.1),
             finalizing: tokio::sync::Mutex::new(()),
             fetching: tokio::sync::Mutex::new(()),
+            txs: crate::tx::TxCache::default(),
             balance: tokio::sync::Mutex::new((None, None)),
             cfg,
             metrics: Metrics::default(),
@@ -384,21 +392,35 @@ impl State {
     }
 
     /// The payer's balance, asked for at most once per `balance_ttl` whether
-    /// or not RPC answers; `None` before the first answer.
+    /// or not RPC answers (the purger's reads count); `None` before the
+    /// first answer.
     pub async fn payer_balance(&self, chain: &impl Chain, payer: &Pubkey) -> Option<u64> {
         let mut b = self.balance.lock().await;
         if b.0.is_none_or(|at| at.elapsed() >= self.cfg.balance_ttl) {
-            match chain.balance(payer).await {
-                Ok(n) => {
-                    b.1 = Some(n);
-                    self.metrics.payer_balance.store(n, Relaxed);
-                    self.metrics.payer_balance_read.store(true, Relaxed);
-                }
+            match chain.snapshot(Some(payer), &[]).await {
+                Ok(snap) => self.store_balance(&mut b, snap.balance),
                 Err(e) => tracing::warn!("payer balance: {e:#}"),
             }
             b.0 = Some(Instant::now());
         }
         b.1
+    }
+
+    /// Records a balance read elsewhere (the purger's snapshot).
+    pub async fn record_balance(&self, n: Option<u64>) {
+        if n.is_some() {
+            let mut b = self.balance.lock().await;
+            self.store_balance(&mut b, n);
+            b.0 = Some(Instant::now());
+        }
+    }
+
+    fn store_balance(&self, b: &mut (Option<Instant>, Option<u64>), n: Option<u64>) {
+        if let Some(n) = n {
+            b.1 = Some(n);
+            self.metrics.payer_balance.store(n, Relaxed);
+            self.metrics.payer_balance_read.store(true, Relaxed);
+        }
     }
 
     /// Counts a checkpoint this coordinator's quorum made final.
@@ -418,7 +440,7 @@ impl State {
             return Ok(t);
         }
         // One fetch at a time: the rest use the tip they have, or wait for
-        // the first one, so a burst of posts costs one pair of RPC calls.
+        // the first one, so a burst of posts costs one RPC call.
         let _one = match (self.fetching.try_lock(), cached) {
             (Ok(g), _) => g,
             (Err(_), Some(t)) => return Ok(t),
@@ -427,8 +449,7 @@ impl State {
         if let Some(t) = self.lock().tip.filter(fresh) {
             return Ok(t);
         }
-        let slot = chain.slot().await?;
-        let latest = chain.latest().await?;
+        let (slot, latest) = chain.latest().await?;
         let mut g = self.lock();
         if g.tip.is_none_or(|t| slot > t.slot) {
             g.slot_advanced_at = Some(Instant::now());
@@ -499,6 +520,49 @@ impl State {
         Ok(fetched)
     }
 
+    /// The stake set for `epoch` as the epoch-stakes accounts hold it now:
+    /// its contents from the cache (read in full only the first time), its
+    /// table from a read of the two accounts' headers, so `open` / `verify`
+    /// name the account that holds the epoch after a rotation. `None` if
+    /// neither holds it.
+    pub async fn stake_set_now(
+        &self,
+        chain: &impl Chain,
+        epoch: u64,
+    ) -> Result<Option<Arc<OwnedStakeSet>>> {
+        let headers = chain.stake_headers().await?;
+        let holder = [STAKES_CURRENT, STAKES_PREVIOUS]
+            .into_iter()
+            .zip(headers)
+            .find_map(|(t, h)| {
+                h.filter(|h| h.epoch == epoch && h.count > 0)
+                    .map(|h| (Pubkey::new_from_array(t), h))
+            });
+        let Some((table, header)) = holder else {
+            return Ok(None);
+        };
+        let Some(cached) = self.stake_set(chain, epoch).await? else {
+            return Ok(None);
+        };
+        if cached.table == table {
+            return Ok(Some(cached));
+        }
+        let same = cached.total_stake() == header.total_stake
+            && cached.view().len() == header.count as usize;
+        let now = if same {
+            Arc::new(cached.moved_to(table))
+        } else {
+            // Not the set the cache holds: read it again. A node behind the
+            // one that answered the headers is not believed.
+            match chain.stake_set(epoch).await? {
+                Some(s) if s.table == table => Arc::new(s),
+                _ => return Ok(None),
+            }
+        };
+        self.lock().stake_sets.insert(epoch, now.clone());
+        Ok(Some(now))
+    }
+
     /// The cached FalconKey of `vote`, if any.
     pub fn cached_falcon_key(&self, vote: &Pubkey) -> Option<KeyEntry> {
         self.lock().falcon_keys.get(vote).copied()
@@ -513,7 +577,67 @@ impl State {
         chain: &impl Chain,
         vote: &Pubkey,
     ) -> Result<Option<KeyEntry>> {
-        let fetched = chain.falcon_key_info(vote).await?.map(|k| KeyEntry {
+        Ok(self
+            .fetch_falcon_keys(chain, &[*vote])
+            .await?
+            .swap_remove(0))
+    }
+
+    /// [`Self::fetch_falcon_key`] for each of `votes`, in one read.
+    pub async fn fetch_falcon_keys(
+        &self,
+        chain: &impl Chain,
+        votes: &[Pubkey],
+    ) -> Result<Vec<Option<KeyEntry>>> {
+        let fetched = chain.falcon_keys(votes).await?;
+        Ok(votes
+            .iter()
+            .zip(fetched)
+            .map(|(vote, k)| self.apply_fetched(vote, k.map(|k| self.key_entry(k))))
+            .collect())
+    }
+
+    /// Refreshes, in one read per 100, every cached key due for a refetch
+    /// within [`KEY_REFRESH_AHEAD`], so posts seldom refetch one alone.
+    /// Returns how many it asked for.
+    pub async fn refresh_keys(&self, chain: &impl Chain) -> Result<usize> {
+        let soon = Instant::now() + KEY_REFRESH_AHEAD;
+        let due: Vec<Pubkey> = self
+            .lock()
+            .falcon_keys
+            .iter()
+            .filter(|(_, k)| k.refresh_at <= soon)
+            .map(|(v, _)| *v)
+            .collect();
+        if !due.is_empty() {
+            self.fetch_falcon_keys(chain, &due).await?;
+        }
+        Ok(due.len())
+    }
+
+    /// Caches the registered keys of `votes` (at startup, so first posts
+    /// need no fetch of their own). Returns how many are registered.
+    pub async fn warm_keys(&self, chain: &impl Chain, votes: &[Pubkey]) -> Result<usize> {
+        let keys = self.fetch_falcon_keys(chain, votes).await?;
+        Ok(keys.iter().flatten().count())
+    }
+
+    /// [`Self::warm_keys`] for every vote in the stake set of the epoch of
+    /// `slot` (none if it is not published).
+    pub async fn warm_epoch_keys(&self, chain: &impl Chain, slot: u64) -> Result<usize> {
+        let epoch = chain.epoch_of(slot).await?;
+        let Some(set) = self.stake_set(chain, epoch).await? else {
+            return Ok(0);
+        };
+        let view = set.view();
+        let votes: Vec<Pubkey> = (0..view.len())
+            .filter_map(|r| view.address(r).map(|a| Pubkey::new_from_array(*a)))
+            .collect();
+        self.warm_keys(chain, &votes).await
+    }
+
+    fn key_entry(&self, k: FalconKeyInfo) -> KeyEntry {
+        KeyEntry {
             prepared: k.prepared,
             counter: k.counter,
             registered_slot: k.registered_slot,
@@ -521,8 +645,7 @@ impl State {
             generation: 0,
             bls_recovery: k.bls_recovery,
             pending: k.pending.is_some(),
-        });
-        Ok(self.apply_fetched(vote, fetched))
+        }
     }
 
     /// Records a fetched FalconKey and returns the effective cached one. A

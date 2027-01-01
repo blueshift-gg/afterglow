@@ -14,6 +14,7 @@ use afterglow::{Quorum, ID};
 use afterglow_client::ix;
 use afterglow_client::tx::LIGHT_CU;
 use anyhow::Result;
+use solana_pubkey::Pubkey;
 
 use crate::chain::Chain;
 use crate::state::{Opened, State, CLOSE_DELAY};
@@ -39,41 +40,49 @@ pub async fn recover_opened(state: &State, chain: &impl Chain, payer: &Payer) ->
 
 /// One purge pass; returns how many quorum accounts were closed.
 pub async fn tick(state: &State, chain: &impl Chain, payer: Option<&Payer>) -> Result<usize> {
-    let slot = chain.slot().await?;
-    {
+    let purge = |slot| {
         let mut g = state.lock();
         g.purge(slot);
         let n = g.candidates.len() as u64;
         state.metrics.candidates.store(n, Relaxed);
-    }
-    let Some(payer) = payer else { return Ok(0) };
-    state.payer_balance(chain, &payer.pubkey()).await;
-    let Some(latest) = chain.latest().await? else {
+    };
+    let Some(payer) = payer else {
+        purge(state.tip(chain).await?.slot);
         return Ok(0);
     };
+    let me = payer.pubkey();
+    // The slot, `Latest`, the payer's balance and the quorums that may be
+    // due, in one read.
     let now = Instant::now();
-    let due: Vec<_> = state
+    let ready: Vec<(Pubkey, u64)> = state
         .lock()
         .opened
         .iter()
-        .filter(|(a, o)| {
-            let aged = o.slot.saturating_add(CLOSE_DELAY) < latest.slot;
-            let reached = o.slot <= latest.slot && **a != latest.quorum;
-            o.failures.ready(now) && (aged || (reached && !o.final_seen))
-        })
+        .filter(|(_, o)| o.failures.ready(now))
         .map(|(a, o)| (*a, o.slot))
         .collect();
-    let me = payer.pubkey();
+    let addrs: Vec<Pubkey> = ready.iter().map(|(a, _)| *a).collect();
+    let snap = chain.snapshot(Some(&me), &addrs).await?;
+    purge(snap.slot);
+    state.record_balance(snap.balance).await;
+    let Some(latest) = snap.latest else {
+        return Ok(0);
+    };
+    let due: Vec<_> = {
+        let g = state.lock();
+        ready
+            .into_iter()
+            .zip(snap.quorums)
+            .filter(|((a, qslot), _)| {
+                let final_seen = g.opened.get(a).is_some_and(|o| o.final_seen);
+                let aged = qslot.saturating_add(CLOSE_DELAY) < latest.slot;
+                let reached = *qslot <= latest.slot && *a != latest.quorum;
+                aged || (reached && !final_seen)
+            })
+            .collect()
+    };
     let mut closed = 0;
-    for (addr, qslot) in due {
-        // An RPC failure on one quorum must not keep the rest open.
-        let account = match chain.quorum_account(&addr).await {
-            Ok(a) => a,
-            Err(e) => {
-                tracing::warn!(quorum = %addr, "rpc: {e:#}");
-                continue;
-            }
-        };
+    for ((addr, qslot), account) in due {
         let ours = account.as_deref().and_then(|data| {
             Quorum::parse(&ID, data)
                 .ok()

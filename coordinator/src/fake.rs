@@ -15,7 +15,9 @@ use sha2::{Digest, Sha256};
 use solana_pubkey::Pubkey;
 use solana_signature::Signature;
 
-use crate::chain::{Chain, FalconKeyInfo, LatestInfo, OwnedStakeSet, TxStatus};
+use crate::chain::{
+    Chain, FalconKeyInfo, LatestInfo, OwnedStakeSet, Snapshot, StakeHeader, TxStatus,
+};
 use crate::verify::{bls_valid, falcon_valid, prepare_falcon};
 
 /// In-memory [`Chain`] for tests. Epochs are `slot / slots_per_epoch`.
@@ -130,11 +132,13 @@ pub struct FakeState {
     pub unknown_slot_hashes: HashSet<u64>,
     /// `confirm` answers pending until this many transactions were processed.
     pub confirm_after_sent: usize,
-    /// The next this many `quorum_account` reads find nothing.
+    /// The next this many quorum reads (in `snapshot`) find nothing.
     pub miss_quorum_reads: usize,
+    /// The payer's lamports (any payer).
     pub balance: u64,
+    /// Number of `snapshot` calls that asked for a payer's balance.
     pub balance_reads: u64,
-    /// `balance` fails.
+    /// `snapshot` fails when asked for a payer's balance.
     pub balance_down: bool,
     /// `verify` transactions land, but their status stays pending.
     pub hide_verifies: bool,
@@ -145,13 +149,33 @@ pub struct FakeState {
     pub blocks_per_call: u64,
     /// A blockhash is usable for this many blocks after it is fetched.
     pub blockhash_valid_for: u64,
-    /// `falcon_key_info` fails (RPC error) while set.
+    /// `falcon_keys` fails (RPC error) while set.
     pub fail_falcon_key: bool,
-    /// Number of `falcon_key_info` calls (to observe caching).
+    /// Number of `falcon_keys` calls (to observe caching).
     pub falcon_key_fetches: usize,
     /// Number of `stake_set` calls.
     pub stake_set_fetches: usize,
-    pub slot_fetches: usize,
+    /// The next this many `confirm` calls answer pending for every signature.
+    pub pending_polls: usize,
+    /// `confirm` fails (RPC error) while set.
+    pub confirm_down: bool,
+    /// `latest_blockhash` fails (RPC error) while set.
+    pub blockhash_down: bool,
+    /// The next this many `latest_blockhash` calls return the previous hash
+    /// again (a node still at the same slot).
+    pub repeat_blockhash: usize,
+    /// Number of `latest_blockhash` calls, failed ones included.
+    pub blockhash_fetches: usize,
+    /// Number of `confirm` calls.
+    pub status_calls: usize,
+    /// Number of `block_height` calls.
+    pub height_calls: usize,
+    /// Number of `snapshot` calls.
+    pub snapshot_calls: usize,
+    /// Number of `stake_headers` calls.
+    pub stake_header_calls: usize,
+    /// Number of `latest` calls (each is also a tip read).
+    pub latest_fetches: usize,
 }
 
 impl FakeChain {
@@ -188,7 +212,16 @@ impl FakeChain {
                 fail_falcon_key: false,
                 falcon_key_fetches: 0,
                 stake_set_fetches: 0,
-                slot_fetches: 0,
+                pending_polls: 0,
+                confirm_down: false,
+                blockhash_down: false,
+                blockhash_fetches: 0,
+                repeat_blockhash: 0,
+                status_calls: 0,
+                height_calls: 0,
+                snapshot_calls: 0,
+                stake_header_calls: 0,
+                latest_fetches: 0,
             }),
         }
     }
@@ -598,13 +631,6 @@ impl FakeState {
 }
 
 impl Chain for FakeChain {
-    async fn slot(&self) -> Result<u64> {
-        Ok(self.with(|s| {
-            s.slot_fetches += 1;
-            s.slot
-        }))
-    }
-
     async fn epoch_of(&self, slot: u64) -> Result<u64> {
         Ok(self.with(|s| slot / s.slots_per_epoch))
     }
@@ -623,22 +649,27 @@ impl Chain for FakeChain {
         found.map(|(t, d)| OwnedStakeSet::new(t, d)).transpose()
     }
 
-    async fn falcon_key_info(&self, vote: &Pubkey) -> Result<Option<FalconKeyInfo>> {
+    async fn falcon_keys(&self, votes: &[Pubkey]) -> Result<Vec<Option<FalconKeyInfo>>> {
         self.with(|s| {
             s.falcon_key_fetches += 1;
             if s.fail_falcon_key {
                 bail!("injected RPC failure");
             }
-            let meta = s.key_meta.get(vote).copied().unwrap_or_default();
-            Ok(s.falcon_keys
-                .get(vote)
-                .map(|(prepared, counter)| FalconKeyInfo {
-                    registered_slot: meta.registered_slot,
-                    prepared: *prepared,
-                    counter: *counter,
-                    pending: meta.pending,
-                    bls_recovery: meta.bls_recovery,
-                }))
+            Ok(votes
+                .iter()
+                .map(|vote| {
+                    let meta = s.key_meta.get(vote).copied().unwrap_or_default();
+                    s.falcon_keys
+                        .get(vote)
+                        .map(|(prepared, counter)| FalconKeyInfo {
+                            registered_slot: meta.registered_slot,
+                            prepared: *prepared,
+                            counter: *counter,
+                            pending: meta.pending,
+                            bls_recovery: meta.bls_recovery,
+                        })
+                })
+                .collect())
         })
     }
 
@@ -646,8 +677,11 @@ impl Chain for FakeChain {
         Ok(self.with(|s| s.bls_keys.get(vote).copied()))
     }
 
-    async fn latest(&self) -> Result<Option<LatestInfo>> {
-        Ok(self.with(|s| s.latest))
+    async fn latest(&self) -> Result<(u64, Option<LatestInfo>)> {
+        Ok(self.with(|s| {
+            s.latest_fetches += 1;
+            (s.slot, s.latest)
+        }))
     }
 
     async fn genesis(&self) -> Result<[u8; 32]> {
@@ -699,33 +733,47 @@ impl Chain for FakeChain {
         Ok(sig)
     }
 
-    async fn confirm(&self, sig: &Signature) -> Result<TxStatus> {
-        Ok(self.with(|s| match s.statuses.get(sig) {
-            Some(st) if s.sent.len() >= s.confirm_after_sent => *st,
-            _ => TxStatus::Pending,
-        }))
-    }
-
-    async fn quorum_account(&self, addr: &Pubkey) -> Result<Option<Vec<u8>>> {
-        Ok(self.with(|s| {
-            if s.miss_quorum_reads > 0 {
-                s.miss_quorum_reads -= 1;
-                return None;
+    async fn confirm(&self, sigs: &[Signature]) -> Result<Vec<TxStatus>> {
+        // A network call: others run meanwhile.
+        tokio::task::yield_now().await;
+        self.with(|s| {
+            s.status_calls += 1;
+            anyhow::ensure!(!s.confirm_down, "rpc down");
+            if s.pending_polls > 0 {
+                s.pending_polls -= 1;
+                return Ok(vec![TxStatus::Pending; sigs.len()]);
             }
-            s.accounts.get(addr).cloned()
-        }))
+            Ok(sigs
+                .iter()
+                .map(|sig| match s.statuses.get(sig) {
+                    Some(st) if s.sent.len() >= s.confirm_after_sent => *st,
+                    _ => TxStatus::Pending,
+                })
+                .collect())
+        })
     }
 
     async fn latest_blockhash(&self) -> Result<([u8; 32], u64)> {
-        Ok(self.with(|s| {
-            s.blockhashes += 1;
+        // A network call: others run meanwhile.
+        tokio::task::yield_now().await;
+        self.with(|s| {
+            s.blockhash_fetches += 1;
+            anyhow::ensure!(!s.blockhash_down, "rpc down");
+            if s.repeat_blockhash > 0 && s.blockhashes > 0 {
+                s.repeat_blockhash -= 1;
+            } else {
+                s.blockhashes += 1;
+            }
             let hash = sha256(&s.blockhashes.to_le_bytes());
-            (hash, s.block_height + s.blockhash_valid_for)
-        }))
+            Ok((hash, s.block_height + s.blockhash_valid_for))
+        })
     }
 
     async fn block_height(&self) -> Result<u64> {
+        // A network call: others run meanwhile.
+        tokio::task::yield_now().await;
         Ok(self.with(|s| {
+            s.height_calls += 1;
             s.block_height += s.blocks_per_call;
             s.block_height
         }))
@@ -743,12 +791,49 @@ impl Chain for FakeChain {
         }))
     }
 
-    async fn balance(&self, _addr: &Pubkey) -> Result<u64> {
+    async fn snapshot(&self, payer: Option<&Pubkey>, quorums: &[Pubkey]) -> Result<Snapshot> {
         self.with(|s| {
-            s.balance_reads += 1;
-            anyhow::ensure!(!s.balance_down, "rpc down");
-            Ok(s.balance)
+            s.snapshot_calls += 1;
+            let balance = match payer {
+                Some(_) => {
+                    s.balance_reads += 1;
+                    anyhow::ensure!(!s.balance_down, "rpc down");
+                    Some(s.balance)
+                }
+                None => None,
+            };
+            let quorums = quorums
+                .iter()
+                .map(|q| {
+                    if s.miss_quorum_reads > 0 {
+                        s.miss_quorum_reads -= 1;
+                        return None;
+                    }
+                    s.accounts.get(q).cloned()
+                })
+                .collect();
+            Ok(Snapshot {
+                slot: s.slot,
+                latest: s.latest,
+                balance,
+                quorums,
+            })
         })
+    }
+
+    async fn stake_headers(&self) -> Result<[Option<StakeHeader>; 2]> {
+        Ok(self.with(|s| {
+            s.stake_header_calls += 1;
+            [STAKES_CURRENT, STAKES_PREVIOUS].map(|t| {
+                let (_, data) = s.table(&Pubkey::new_from_array(t))?;
+                let set = StakeSet::parse_data(data).ok()?;
+                Some(StakeHeader {
+                    epoch: set.epoch(),
+                    total_stake: set.total_stake(),
+                    count: set.len() as u16,
+                })
+            })
+        }))
     }
 }
 

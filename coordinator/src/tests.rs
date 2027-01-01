@@ -239,6 +239,100 @@ async fn rejects_epoch_without_stake_set() {
     e.accept(post(v, SLOTS_PER_EPOCH + 50, 1)).await.unwrap();
 }
 
+/// Keys due for a refresh soon are read in one call; a key the node says
+/// is gone (a lagging node: keys are never closed) stays cached.
+#[tokio::test]
+async fn refresh_keys_reads_due_keys_together() {
+    use std::time::Instant;
+    let e = Env::new(&[1, 1, 1]);
+    let soon = Instant::now() + Duration::from_secs(30);
+    let later = Instant::now() + Duration::from_secs(3600);
+    let lagging = Pubkey::new_unique();
+    {
+        let mut g = e.state.lock();
+        for v in &e.vals[..2] {
+            g.set_cached_key_raw(
+                v.vote,
+                KeyEntry {
+                    refresh_at: soon,
+                    ..key_entry(v.prepared, 0)
+                },
+            );
+        }
+        let v = &e.vals[2];
+        g.set_cached_key_raw(
+            v.vote,
+            KeyEntry {
+                refresh_at: later,
+                ..key_entry(v.prepared, 0)
+            },
+        );
+        g.set_cached_key_raw(
+            lagging,
+            KeyEntry {
+                refresh_at: soon,
+                ..key_entry([1; PREPARED_LEN], 0)
+            },
+        );
+    }
+    let before = e.chain.with(|c| c.falcon_key_fetches);
+    assert_eq!(e.state.refresh_keys(&e.chain).await.unwrap(), 3);
+    assert_eq!(e.chain.with(|c| c.falcon_key_fetches), before + 1);
+    let refresh_at = |v: &Pubkey| e.state.cached_falcon_key(v).unwrap().refresh_at;
+    assert!(refresh_at(&e.vals[0].vote) > soon);
+    assert!(refresh_at(&e.vals[1].vote) > soon);
+    assert_eq!(refresh_at(&e.vals[2].vote), later);
+    assert!(e.state.cached_falcon_key(&lagging).is_some());
+    // Nothing due: no call.
+    assert_eq!(e.state.refresh_keys(&e.chain).await.unwrap(), 0);
+    assert_eq!(e.chain.with(|c| c.falcon_key_fetches), before + 1);
+}
+
+/// Warming reads the given votes' keys in one call and caches the
+/// registered ones.
+#[tokio::test]
+async fn warm_keys_caches_registered_votes() {
+    let e = Env::new(&[1, 1]);
+    let unregistered = Pubkey::new_unique();
+    let votes = [e.vals[0].vote, unregistered, e.vals[1].vote];
+    assert_eq!(e.state.warm_keys(&e.chain, &votes).await.unwrap(), 2);
+    assert_eq!(e.chain.with(|c| c.falcon_key_fetches), 1);
+    assert!(e.state.cached_falcon_key(&e.vals[0].vote).is_some());
+    assert!(e.state.cached_falcon_key(&e.vals[1].vote).is_some());
+    assert!(e.state.cached_falcon_key(&unregistered).is_none());
+    // A first post needs no fetch now.
+    e.accept(post(&e.vals[0], TIP, 1)).await.unwrap();
+    assert_eq!(e.chain.with(|c| c.falcon_key_fetches), 1);
+    // At startup: every vote of the tip's epoch's stake set.
+    let e = Env::new(&[1, 1, 1]);
+    assert_eq!(e.state.warm_epoch_keys(&e.chain, TIP).await.unwrap(), 3);
+    assert_eq!(e.chain.with(|c| c.falcon_key_fetches), 1);
+    assert_eq!(
+        e.state
+            .warm_epoch_keys(&e.chain, SLOTS_PER_EPOCH)
+            .await
+            .unwrap(),
+        0
+    );
+}
+
+/// After a failed `verify`, its signers' keys are read in one call per
+/// batch, not one each.
+#[tokio::test]
+async fn failed_verify_reads_its_signers_keys_together() {
+    let e = Env::new(&[10; 10]);
+    init_latest(&e);
+    let p = payer();
+    e.sign(0..10, TIP, 1).await;
+    e.chain.with(|c| {
+        c.fail_tags.insert(VERIFY);
+    });
+    let before = e.chain.with(|c| c.falcon_key_fetches);
+    finalizer::tick(&e.state, &e.chain, &p).await;
+    // Two batches of five failed.
+    assert_eq!(e.chain.with(|c| c.falcon_key_fetches), before + 2);
+}
+
 #[tokio::test]
 async fn stake_sets_are_cached() {
     let e = Env::new(&[1, 1]);
@@ -1102,14 +1196,14 @@ async fn idle_finalizer_leaves_the_rpc_alone() {
         tip.at = tip.at.checked_sub(by).unwrap();
     };
     let p = payer();
-    let before = e.chain.with(|c| c.slot_fetches);
+    let before = e.chain.with(|c| c.latest_fetches);
     age(Duration::from_secs(1));
     assert_eq!(finalizer::tick(&e.state, &e.chain, &p).await, None);
-    assert_eq!(e.chain.with(|c| c.slot_fetches), before);
+    assert_eq!(e.chain.with(|c| c.latest_fetches), before);
     // It still looks now and then.
     age(Duration::from_secs(5));
     assert_eq!(finalizer::tick(&e.state, &e.chain, &p).await, None);
-    assert_eq!(e.chain.with(|c| c.slot_fetches), before + 1);
+    assert_eq!(e.chain.with(|c| c.latest_fetches), before + 1);
     // And finalizes at once when there is something to finalize.
     e.sign(1..6, TIP, 1).await;
     assert!(finalizer::tick(&e.state, &e.chain, &p).await.is_some());
@@ -1569,6 +1663,86 @@ async fn send_resends_until_confirmed_and_gives_up_at_expiry() {
     assert!((2..=4).contains(&sends), "{sends}");
 }
 
+/// Sends waiting at once share one blockhash and one status and height poll
+/// per tick, instead of each asking for its own.
+#[tokio::test]
+async fn concurrent_sends_share_polls() {
+    use crate::tx::{send, Sent};
+    let e = Env::new(&[1]);
+    let p = payer();
+    e.chain.with(|c| c.pending_polls = 3);
+    // Eight different transactions (each `close` fails: nothing to close).
+    let ixs: Vec<_> = (0..8)
+        .map(|_| afterglow_client::ix::close(&Pubkey::new_unique(), &p.pubkey()))
+        .collect();
+    let sends = ixs
+        .iter()
+        .map(|ix| send(&e.state, &e.chain, &p, std::slice::from_ref(ix), LIGHT_CU));
+    for r in futures_util::future::join_all(sends).await {
+        assert!(matches!(r.unwrap(), Sent::Failed(..)));
+    }
+    let (blockhashes, statuses, heights) = e
+        .chain
+        .with(|c| (c.blockhashes, c.status_calls, c.height_calls));
+    assert_eq!(blockhashes, 1);
+    // Three pending ticks and the one that answers; the first tick may take
+    // one more, for the sends that arrived while its poll was out.
+    assert!((4..=5).contains(&statuses), "{statuses} status calls");
+    assert!((2..=4).contains(&heights), "{heights} height calls");
+}
+
+/// A status poll that fails (or hangs until its timeout) fails every send
+/// that was waiting for it: they try again next tick instead of each
+/// running its own poll, one after another, behind the lock.
+#[tokio::test]
+async fn failed_status_poll_is_shared() {
+    use crate::tx::{send, Sent};
+    let e = Env::new(&[1]);
+    let p = Payer {
+        confirm_timeout: Duration::ZERO,
+        ..payer()
+    };
+    e.chain.with(|c| c.confirm_down = true);
+    let ixs: Vec<_> = (0..8)
+        .map(|_| afterglow_client::ix::close(&Pubkey::new_unique(), &p.pubkey()))
+        .collect();
+    let sends = ixs
+        .iter()
+        .map(|ix| send(&e.state, &e.chain, &p, std::slice::from_ref(ix), LIGHT_CU));
+    for r in futures_util::future::join_all(sends).await {
+        assert!(matches!(r.unwrap(), Sent::Unconfirmed(_)));
+    }
+    assert_eq!(e.chain.with(|c| c.status_calls), 1);
+    // So is a failed blockhash fetch.
+    e.chain.with(|c| c.blockhash_down = true);
+    e.state.txs.forget_blockhash();
+    let sends = ixs
+        .iter()
+        .map(|ix| send(&e.state, &e.chain, &p, std::slice::from_ref(ix), LIGHT_CU));
+    for r in futures_util::future::join_all(sends).await {
+        assert!(r.is_err());
+    }
+    assert_eq!(e.chain.with(|c| c.blockhash_fetches), 2);
+}
+
+/// A shared blockhash must not make a retry byte-identical to an earlier
+/// transaction: the cluster would answer with that one's status.
+#[tokio::test]
+async fn identical_rebuild_gets_a_fresh_blockhash() {
+    use crate::tx::{send, Sent};
+    let e = Env::new(&[1]);
+    let p = payer();
+    let ix = afterglow_client::ix::init_latest(&p.pubkey());
+    let first = send(&e.state, &e.chain, &p, std::slice::from_ref(&ix), LIGHT_CU);
+    assert!(matches!(first.await.unwrap(), Sent::Ok(_)));
+    // Runs again: `Latest` exists now, so this one fails. The node hands
+    // out the same blockhash once more before a new one.
+    e.chain.with(|c| c.repeat_blockhash = 1);
+    let again = send(&e.state, &e.chain, &p, &[ix], LIGHT_CU).await.unwrap();
+    assert!(matches!(again, Sent::Failed(..)), "{again:?}");
+    assert_eq!(e.chain.with(|c| (c.sent.len(), c.blockhashes)), (2, 2));
+}
+
 #[tokio::test]
 async fn purger_expires_and_closes_superseded() {
     let e = Env::new(&[10; 10]);
@@ -1595,7 +1769,14 @@ async fn purger_expires_and_closes_superseded() {
     assert_eq!(state_of(TIP), CheckpointState::Finalized);
 
     // A superseded quorum stays readable for CLOSE_DELAY slots, then is closed.
+    // A tick reads Latest, the payer's balance and the quorums in one call.
+    let reads = || {
+        e.chain
+            .with(|c| (c.snapshot_calls, c.balance_reads, c.latest_fetches))
+    };
+    let before = reads();
     assert_eq!(purger::tick(&e.state, &e.chain, Some(&p)).await.unwrap(), 0);
+    assert_eq!(reads(), (before.0 + 1, before.1 + 1, before.2));
     e.chain
         .with(|c| c.latest.as_mut().unwrap().slot = TIP - 100 + CLOSE_DELAY + 1);
     assert_eq!(purger::tick(&e.state, &e.chain, Some(&p)).await.unwrap(), 1);
@@ -1622,6 +1803,54 @@ async fn purger_expires_and_closes_superseded() {
     purger::tick(&e.state, &e.chain, Some(&p)).await.unwrap();
     let slots: Vec<u64> = e.state.lock().candidates.keys().map(|k| k.0).collect();
     assert_eq!(slots, vec![TIP]);
+}
+
+/// Without a payer there is nothing to close: a tick reads no accounts.
+#[tokio::test]
+async fn purger_without_payer_reads_no_accounts() {
+    let e = Env::new(&[10; 10]);
+    init_latest(&e);
+    purger::tick(&e.state, &e.chain, None).await.unwrap();
+    assert_eq!(
+        e.chain.with(|c| (c.snapshot_calls, c.balance_reads)),
+        (0, 0)
+    );
+}
+
+/// The finalizer takes the stake set from the cache: no full read of it per
+/// attempt, only its header.
+#[tokio::test]
+async fn finalize_reads_the_stake_set_from_the_cache() {
+    let e = Env::new(&[10; 10]);
+    init_latest(&e);
+    let p = payer();
+    e.sign(0..10, TIP - 64, 1).await;
+    assert!(finalizer::tick(&e.state, &e.chain, &p).await.is_some());
+    e.sign(0..10, TIP, 1).await;
+    assert!(finalizer::tick(&e.state, &e.chain, &p).await.is_some());
+    // The one read is ingest's first.
+    assert_eq!(e.chain.with(|c| c.stake_set_fetches), 1);
+}
+
+/// After `current` rotated into `previous`, the finalizer opens and
+/// verifies against `previous`, with the cached contents.
+#[tokio::test]
+async fn finalize_follows_a_rotated_stake_set() {
+    let e = Env::new(&[10; 10]);
+    init_latest(&e);
+    let p = payer();
+    e.sign(0..10, TIP, 1).await;
+    let entries: Vec<_> = e.vals.iter().map(|v| (v.vote, 10)).collect();
+    e.chain
+        .with(|c| c.stake_sets.insert(1, stake_set_data(1, &entries)));
+    let f = finalizer::tick(&e.state, &e.chain, &p).await.unwrap();
+    assert_eq!(f.slot, TIP);
+    let previous = Pubkey::new_from_array(afterglow::stakes::STAKES_PREVIOUS);
+    assert!(e
+        .sent()
+        .iter()
+        .all(|t| t.ixs[0].accounts.contains(&previous)));
+    assert_eq!(e.chain.with(|c| c.stake_set_fetches), 1);
 }
 
 #[tokio::test]

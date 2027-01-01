@@ -41,6 +41,15 @@ impl OwnedStakeSet {
         Ok(Self { table, data, ranks })
     }
 
+    /// The same set, as held by `table` now: a published set is never
+    /// changed, only moved from `current` to `previous`.
+    pub fn moved_to(&self, table: Pubkey) -> Self {
+        Self {
+            table,
+            ..self.clone()
+        }
+    }
+
     pub fn view(&self) -> StakeSet<'_> {
         StakeSet::parse_data(&self.data).expect("validated in new")
     }
@@ -97,6 +106,30 @@ fn parse_latest(owner: &[u8; 32], data: &[u8]) -> Result<Option<LatestInfo>> {
     }))
 }
 
+/// One read of `Latest`, a payer's balance and some quorum accounts
+/// ([`Chain::snapshot`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Snapshot {
+    /// The (confirmed) slot it was read at.
+    pub slot: u64,
+    pub latest: Option<LatestInfo>,
+    /// The payer's lamports (0 if it does not exist); `None` if no payer
+    /// was asked about.
+    pub balance: Option<u64>,
+    /// Each quorum's data, in the order asked; `None` if it does not exist
+    /// or the program does not own it.
+    pub quorums: Vec<Option<Vec<u8>>>,
+}
+
+/// The header of an epoch-stakes account (`current` or `previous`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StakeHeader {
+    pub epoch: u64,
+    pub total_stake: u64,
+    /// Entries; 0 for a zeroed `previous` (a skipped epoch).
+    pub count: u16,
+}
+
 /// What `getSignatureStatuses` says about a sent transaction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TxStatus {
@@ -112,32 +145,49 @@ pub enum TxStatus {
 /// Cluster access. Errors are transport or decoding failures; "absent" is
 /// `Ok(None)`.
 pub trait Chain: Send + Sync + 'static {
-    /// The node's current (processed) slot.
-    fn slot(&self) -> impl Future<Output = Result<u64>> + Send;
     /// The epoch containing `slot`.
     fn epoch_of(&self, slot: u64) -> impl Future<Output = Result<u64>> + Send;
     /// The epoch-stakes set for `epoch`, from `current` or `previous`;
     /// `None` if neither holds it (not published yet, or rotated out).
     fn stake_set(&self, epoch: u64) -> impl Future<Output = Result<Option<OwnedStakeSet>>> + Send;
+    /// Each of `votes`' whole `FalconKey` state, in order (one call per 100
+    /// votes).
+    fn falcon_keys(
+        &self,
+        votes: &[Pubkey],
+    ) -> impl Future<Output = Result<Vec<Option<FalconKeyInfo>>>> + Send;
     /// `vote`'s whole `FalconKey` state.
     fn falcon_key_info(
         &self,
         vote: &Pubkey,
-    ) -> impl Future<Output = Result<Option<FalconKeyInfo>>> + Send;
+    ) -> impl Future<Output = Result<Option<FalconKeyInfo>>> + Send {
+        async move {
+            let mut keys = self.falcon_keys(std::slice::from_ref(vote)).await?;
+            Ok(keys.pop().flatten())
+        }
+    }
     /// The compressed BLS key of vote account `vote`; `None` if it is not a
     /// vote account with a BLS key.
     fn vote_bls_key(&self, vote: &Pubkey) -> impl Future<Output = Result<Option<[u8; 48]>>> + Send;
-    /// The program's `Latest` account; `None` before `init_latest`.
-    fn latest(&self) -> impl Future<Output = Result<Option<LatestInfo>>> + Send;
+    /// The (confirmed) slot it was read at, and the program's `Latest`
+    /// account (`None` before `init_latest`): one call serves as the tip.
+    fn latest(&self) -> impl Future<Output = Result<(u64, Option<LatestInfo>)>> + Send;
     /// The cluster's genesis hash.
     fn genesis(&self) -> impl Future<Output = Result<[u8; 32]>> + Send;
     /// Submits a serialized (TXv1) transaction.
     fn send_v1(&self, tx: Vec<u8>) -> impl Future<Output = Result<Signature>> + Send;
-    /// Where `sig` stands.
-    fn confirm(&self, sig: &Signature) -> impl Future<Output = Result<TxStatus>> + Send;
-    /// A quorum account's data (any account owned by the program).
-    fn quorum_account(&self, addr: &Pubkey)
-        -> impl Future<Output = Result<Option<Vec<u8>>>> + Send;
+    /// Where each of `sigs` stands, in order.
+    fn confirm(&self, sigs: &[Signature]) -> impl Future<Output = Result<Vec<TxStatus>>> + Send;
+    /// `Latest`, `payer`'s balance (if given) and `quorums`, in one read
+    /// (one call per 100 accounts).
+    fn snapshot(
+        &self,
+        payer: Option<&Pubkey>,
+        quorums: &[Pubkey],
+    ) -> impl Future<Output = Result<Snapshot>> + Send;
+    /// The headers of the epoch-stakes `[current, previous]` accounts
+    /// (`None`: missing), without their entries.
+    fn stake_headers(&self) -> impl Future<Output = Result<[Option<StakeHeader>; 2]>> + Send;
     /// A recent (confirmed) blockhash for new transactions, and the last
     /// block height at which a transaction using it can land.
     fn latest_blockhash(&self) -> impl Future<Output = Result<([u8; 32], u64)>> + Send;
@@ -151,8 +201,6 @@ pub trait Chain: Send + Sync + 'static {
         &self,
         opener: &Pubkey,
     ) -> impl Future<Output = Result<Vec<(Pubkey, Vec<u8>)>>> + Send;
-    /// `addr`'s balance in lamports.
-    fn balance(&self, addr: &Pubkey) -> impl Future<Output = Result<u64>> + Send;
 }
 
 // ---------------------------------------------------------------- RpcChain
@@ -184,13 +232,40 @@ struct ScheduleWire {
 
 #[derive(Deserialize)]
 struct WithContext<T> {
+    context: RpcContext,
     value: T,
+}
+
+#[derive(Deserialize)]
+struct RpcContext {
+    slot: u64,
+}
+
+impl<T> WithContext<T> {
+    fn into_parts(self) -> (u64, T) {
+        (self.context.slot, self.value)
+    }
 }
 
 #[derive(Deserialize)]
 struct AccountWire {
     owner: String,
+    #[serde(default)]
+    lamports: u64,
     data: (String, String),
+}
+
+impl AccountWire {
+    /// `(owner, data)`.
+    fn decode(&self) -> Result<([u8; 32], Vec<u8>)> {
+        if self.data.1 != "base64" {
+            bail!("unexpected account encoding {}", self.data.1);
+        }
+        let data = base64::engine::general_purpose::STANDARD
+            .decode(&self.data.0)
+            .context("account data: bad base64")?;
+        Ok((decode32(&self.owner).context("owner")?, data))
+    }
 }
 
 /// How far back quorum recovery looks, in slots before the payer's newest
@@ -208,6 +283,8 @@ const RECOVER_CONCURRENCY: usize = 16;
 const SIGNATURE_PAGE: usize = 1000;
 /// Addresses per `getMultipleAccounts`: the RPC limit.
 const MULTIPLE_ACCOUNTS: usize = 100;
+/// Signatures per `getSignatureStatuses`: the RPC limit.
+const SIGNATURE_STATUSES: usize = 256;
 
 impl RpcChain {
     pub fn new(url: String) -> Self {
@@ -251,20 +328,70 @@ impl RpcChain {
 
     /// `(owner, data)` of `addr`, or `None` if it does not exist.
     async fn account(&self, addr: &Pubkey) -> Result<Option<([u8; 32], Vec<u8>)>> {
+        Ok(self.account_at(addr).await?.1)
+    }
+
+    /// [`Self::account`] and the slot it was read at.
+    async fn account_at(&self, addr: &Pubkey) -> Result<(u64, Option<([u8; 32], Vec<u8>)>)> {
         let r: WithContext<Option<AccountWire>> = self
             .call(
                 "getAccountInfo",
                 json!([addr.to_string(), {"encoding": "base64", "commitment": "confirmed"}]),
             )
             .await?;
-        let Some(a) = r.value else { return Ok(None) };
+        let Some(a) = r.value else {
+            return Ok((r.context.slot, None));
+        };
         if a.data.1 != "base64" {
             bail!("getAccountInfo: unexpected encoding {}", a.data.1);
         }
         let data = base64::engine::general_purpose::STANDARD
             .decode(&a.data.0)
             .context("getAccountInfo: bad base64")?;
-        Ok(Some((decode32(&a.owner).context("owner")?, data)))
+        Ok((
+            r.context.slot,
+            Some((decode32(&a.owner).context("owner")?, data)),
+        ))
+    }
+
+    /// `getMultipleAccounts` of `addrs` at confirmed, one call per
+    /// [`MULTIPLE_ACCOUNTS`], each read no older than the first; `head`:
+    /// only each account's first bytes. The slot is the first call's.
+    async fn multiple_accounts(
+        &self,
+        addrs: &[Pubkey],
+        head: Option<usize>,
+    ) -> Result<WithContext<Vec<Option<AccountWire>>>> {
+        let mut slot = None;
+        let mut value = Vec::with_capacity(addrs.len());
+        for batch in addrs.chunks(MULTIPLE_ACCOUNTS) {
+            let batch: Vec<String> = batch.iter().map(Pubkey::to_string).collect();
+            let mut config = json!({"encoding": "base64", "commitment": "confirmed"});
+            if let Some(len) = head {
+                config["dataSlice"] = json!({"offset": 0, "length": len});
+            }
+            if let Some(s) = slot {
+                config["minContextSlot"] = json!(s);
+            }
+            let r: WithContext<Vec<Option<AccountWire>>> = self
+                .call("getMultipleAccounts", json!([batch, config]))
+                .await?;
+            if r.value.len() != batch.len() {
+                bail!(
+                    "getMultipleAccounts: {} answers for {}",
+                    r.value.len(),
+                    batch.len()
+                );
+            }
+            slot.get_or_insert(r.context.slot);
+            value.extend(r.value);
+        }
+        Ok(WithContext {
+            context: RpcContext {
+                slot: slot.unwrap_or(0),
+            },
+            value,
+        })
     }
 
     async fn schedule(&self) -> Result<&EpochSchedule> {
@@ -284,11 +411,6 @@ impl RpcChain {
 }
 
 impl Chain for RpcChain {
-    async fn slot(&self) -> Result<u64> {
-        self.call("getSlot", json!([{"commitment": "processed"}]))
-            .await
-    }
-
     async fn epoch_of(&self, slot: u64) -> Result<u64> {
         Ok(self.schedule().await?.get_epoch(slot))
     }
@@ -312,19 +434,28 @@ impl Chain for RpcChain {
         Ok(None)
     }
 
-    async fn falcon_key_info(&self, vote: &Pubkey) -> Result<Option<FalconKeyInfo>> {
-        let addr = afterglow_client::ix::falcon_key_address(vote);
-        let Some((owner, data)) = self.account(&addr).await? else {
-            return Ok(None);
-        };
-        let fk = FalconKey::parse(&owner, &data).map_err(|e| anyhow!("bad FalconKey: {e:?}"))?;
-        Ok(Some(FalconKeyInfo {
-            registered_slot: fk.registered_slot(),
-            prepared: *fk.prepared_key(),
-            counter: fk.counter(),
-            pending: fk.pending_key_hash().map(|h| (*h, fk.pending_epoch())),
-            bls_recovery: fk.bls_recovery(),
-        }))
+    async fn falcon_keys(&self, votes: &[Pubkey]) -> Result<Vec<Option<FalconKeyInfo>>> {
+        let addrs: Vec<Pubkey> = votes
+            .iter()
+            .map(afterglow_client::ix::falcon_key_address)
+            .collect();
+        let (_, accounts) = self.multiple_accounts(&addrs, None).await?.into_parts();
+        accounts
+            .into_iter()
+            .map(|a| {
+                let Some(a) = a else { return Ok(None) };
+                let (owner, data) = a.decode()?;
+                let fk =
+                    FalconKey::parse(&owner, &data).map_err(|e| anyhow!("bad FalconKey: {e:?}"))?;
+                Ok(Some(FalconKeyInfo {
+                    registered_slot: fk.registered_slot(),
+                    prepared: *fk.prepared_key(),
+                    counter: fk.counter(),
+                    pending: fk.pending_key_hash().map(|h| (*h, fk.pending_epoch())),
+                    bls_recovery: fk.bls_recovery(),
+                }))
+            })
+            .collect()
     }
 
     async fn vote_bls_key(&self, vote: &Pubkey) -> Result<Option<[u8; 48]>> {
@@ -336,14 +467,15 @@ impl Chain for RpcChain {
         })
     }
 
-    async fn latest(&self) -> Result<Option<LatestInfo>> {
-        let Some((owner, data)) = self
-            .account(&afterglow_client::ix::latest_address())
-            .await?
-        else {
-            return Ok(None);
+    async fn latest(&self) -> Result<(u64, Option<LatestInfo>)> {
+        let (slot, account) = self
+            .account_at(&afterglow_client::ix::latest_address())
+            .await?;
+        let latest = match account {
+            Some((owner, data)) => parse_latest(&owner, &data)?,
+            None => None,
         };
-        parse_latest(&owner, &data)
+        Ok((slot, latest))
     }
 
     async fn genesis(&self) -> Result<[u8; 32]> {
@@ -368,38 +500,22 @@ impl Chain for RpcChain {
             .map_err(|e| anyhow!("sendTransaction: bad signature {s}: {e}"))
     }
 
-    async fn confirm(&self, sig: &Signature) -> Result<TxStatus> {
-        let r: WithContext<Vec<Option<Value>>> = self
-            .call("getSignatureStatuses", json!([[sig.to_string()]]))
-            .await?;
-        Ok(match r.value.first() {
-            // Only a confirmed status counts, failed or not: a processed one
-            // may be on a fork that is dropped.
-            Some(Some(st))
-                if matches!(
-                    st["confirmationStatus"].as_str(),
-                    Some("confirmed" | "finalized")
-                ) =>
-            {
-                if st["err"].is_null() {
-                    TxStatus::Ok
-                } else {
-                    TxStatus::Failed(
-                        st["err"]["InstructionError"][1]["Custom"]
-                            .as_u64()
-                            .map(|c| c as u32),
-                    )
-                }
+    async fn confirm(&self, sigs: &[Signature]) -> Result<Vec<TxStatus>> {
+        let mut out = Vec::with_capacity(sigs.len());
+        for batch in sigs.chunks(SIGNATURE_STATUSES) {
+            let batch: Vec<String> = batch.iter().map(Signature::to_string).collect();
+            let r: WithContext<Vec<Option<Value>>> =
+                self.call("getSignatureStatuses", json!([batch])).await?;
+            if r.value.len() != batch.len() {
+                bail!(
+                    "getSignatureStatuses: {} answers for {}",
+                    r.value.len(),
+                    batch.len()
+                );
             }
-            _ => TxStatus::Pending,
-        })
-    }
-
-    async fn quorum_account(&self, addr: &Pubkey) -> Result<Option<Vec<u8>>> {
-        Ok(match self.account(addr).await? {
-            Some((owner, data)) if owner == afterglow::ID => Some(data),
-            _ => None,
-        })
+            out.extend(r.value.iter().map(|st| tx_status(st.as_ref())));
+        }
+        Ok(out)
     }
 
     async fn latest_blockhash(&self) -> Result<([u8; 32], u64)> {
@@ -533,14 +649,86 @@ impl Chain for RpcChain {
         Ok(found)
     }
 
-    async fn balance(&self, addr: &Pubkey) -> Result<u64> {
-        let r: WithContext<u64> = self
-            .call(
-                "getBalance",
-                json!([addr.to_string(), {"commitment": "confirmed"}]),
-            )
-            .await?;
-        Ok(r.value)
+    async fn snapshot(&self, payer: Option<&Pubkey>, quorums: &[Pubkey]) -> Result<Snapshot> {
+        let mut addrs = vec![afterglow_client::ix::latest_address()];
+        addrs.extend(payer);
+        addrs.extend_from_slice(quorums);
+        let (slot, mut accounts) = self.multiple_accounts(&addrs, None).await?.into_parts();
+        let mut accounts = accounts.drain(..);
+        let latest = match accounts.next().flatten() {
+            Some(a) => {
+                let (owner, data) = a.decode()?;
+                parse_latest(&owner, &data)?
+            }
+            None => None,
+        };
+        let balance = payer.map(|_| accounts.next().flatten().map_or(0, |a| a.lamports));
+        let quorums = accounts
+            .map(|a| match a {
+                Some(a) => {
+                    let (owner, data) = a.decode()?;
+                    Ok((owner == afterglow::ID).then_some(data))
+                }
+                None => Ok(None),
+            })
+            .collect::<Result<_>>()?;
+        Ok(Snapshot {
+            slot,
+            latest,
+            balance,
+            quorums,
+        })
+    }
+
+    async fn stake_headers(&self) -> Result<[Option<StakeHeader>; 2]> {
+        use afterglow::stakes::{SE_COUNT, SE_EPOCH, SE_TOTAL_STAKE, STAKES_HEADER_LEN};
+        let addrs = [STAKES_CURRENT, STAKES_PREVIOUS].map(Pubkey::new_from_array);
+        let (_, accounts) = self
+            .multiple_accounts(&addrs, Some(STAKES_HEADER_LEN))
+            .await?
+            .into_parts();
+        let mut out = [None, None];
+        for ((addr, account), slot) in addrs.iter().zip(accounts).zip(&mut out) {
+            let Some(account) = account else { continue };
+            let (owner, data) = account.decode()?;
+            if owner != STAKES_PROGRAM_ID {
+                bail!("stake account {addr} has the wrong owner");
+            }
+            if data.len() < STAKES_HEADER_LEN {
+                bail!("stake account {addr} is shorter than its header");
+            }
+            let u64_at = |o: usize| u64::from_le_bytes(data[o..o + 8].try_into().unwrap());
+            *slot = Some(StakeHeader {
+                epoch: u64_at(SE_EPOCH),
+                total_stake: u64_at(SE_TOTAL_STAKE),
+                count: u16::from_le_bytes([data[SE_COUNT], data[SE_COUNT + 1]]),
+            });
+        }
+        Ok(out)
+    }
+}
+
+/// One `getSignatureStatuses` answer. Only a confirmed status counts,
+/// failed or not: a processed one may be on a fork that is dropped.
+fn tx_status(st: Option<&Value>) -> TxStatus {
+    match st {
+        Some(st)
+            if matches!(
+                st["confirmationStatus"].as_str(),
+                Some("confirmed" | "finalized")
+            ) =>
+        {
+            if st["err"].is_null() {
+                TxStatus::Ok
+            } else {
+                TxStatus::Failed(
+                    st["err"]["InstructionError"][1]["Custom"]
+                        .as_u64()
+                        .map(|c| c as u32),
+                )
+            }
+        }
+        _ => TxStatus::Pending,
     }
 }
 
@@ -658,7 +846,7 @@ mod tests {
                 json!({
                     "owner": bs58::encode(o).into_string(),
                     "data": [base64::engine::general_purpose::STANDARD.encode(d), "base64"],
-                    "lamports": 1, "executable": false, "rentEpoch": 0, "space": d.len(),
+                    "lamports": 1000 + d.len(), "executable": false, "rentEpoch": 0, "space": d.len(),
                 })
             })
         };
@@ -697,19 +885,32 @@ mod tests {
                                 "meta": {"err": null, "loadedAddresses": {"writable": [], "readonly": []}}})
                         }
                         "getMultipleAccounts" => {
-                            let value: Vec<Value> = req["params"][0]
-                                .as_array()
-                                .unwrap()
+                            let addrs = req["params"][0].as_array().unwrap();
+                            assert!(addrs.len() <= 100, "over the RPC limit");
+                            let slice = &req["params"][1]["dataSlice"];
+                            let value: Vec<Value> = addrs
                                 .iter()
-                                .map(|a| account_json(&accounts, a.as_str().unwrap()).unwrap_or(Value::Null))
+                                .map(|a| {
+                                    let mut j = account_json(&accounts, a.as_str().unwrap())?;
+                                    if let (Some(o), Some(l)) = (slice["offset"].as_u64(), slice["length"].as_u64()) {
+                                        let d = base64::engine::general_purpose::STANDARD
+                                            .decode(j["data"][0].as_str().unwrap())
+                                            .unwrap();
+                                        let end = ((o + l) as usize).min(d.len());
+                                        let part = &d[(o as usize).min(end)..end];
+                                        j["data"][0] = base64::engine::general_purpose::STANDARD.encode(part).into();
+                                    }
+                                    Some(j)
+                                })
+                                .map(|j| j.unwrap_or(Value::Null))
                                 .collect();
                             json!({"context": {"slot": 1}, "value": value})
                         }
                         "getBalance" => json!({"context": {"slot": 1}, "value": 777}),
                         "getSignatureStatuses" => {
-                            let statuses: Vec<Value> = req["params"][0]
-                                .as_array()
-                                .unwrap()
+                            let sigs = req["params"][0].as_array().unwrap();
+                            assert!(sigs.len() <= 256, "over the RPC limit");
+                            let statuses: Vec<Value> = sigs
                                 .iter()
                                 .map(|s| match s.as_str().unwrap().as_bytes()[0] {
                                     b'2' => json!({"err": null, "confirmationStatus": "confirmed"}),
@@ -736,7 +937,7 @@ mod tests {
                                 "data": [base64::engine::general_purpose::STANDARD.encode(d), "base64"],
                                 "lamports": 1, "executable": false, "rentEpoch": 0, "space": d.len(),
                             }));
-                            json!({"context": {"slot": 1}, "value": value})
+                            json!({"context": {"slot": 1234}, "value": value})
                         }
                         m => panic!("unexpected {m}"),
                     };
@@ -798,15 +999,20 @@ mod tests {
         ])
         .await;
         let c = RpcChain::new(url);
-        assert_eq!(c.slot().await.unwrap(), 1234);
         assert_eq!(c.genesis().await.unwrap(), [9; 32]);
         assert_eq!(c.epoch_of(432_000 * 5 + 1).await.unwrap(), 5);
         assert_eq!(c.stake_set(5).await.unwrap().unwrap().total_stake(), 10);
         assert_eq!(c.stake_set(4).await.unwrap().unwrap().total_stake(), 8);
         assert!(c.stake_set(6).await.unwrap().is_none());
-        let missing = c.falcon_key_info(&Pubkey::new_unique()).await;
-        assert_eq!(missing.unwrap(), None);
-        let info = c.falcon_key_info(&vote).await.unwrap().unwrap();
+        // In order, one call per 100 (the mock refuses more).
+        let mut votes = vec![Pubkey::new_unique(); 130];
+        votes[0] = vote;
+        votes[129] = pending_vote;
+        let infos = c.falcon_keys(&votes).await.unwrap();
+        assert_eq!(infos.len(), 130);
+        assert_eq!(infos.iter().flatten().count(), 2);
+        assert_eq!(infos[1], None);
+        let info = infos[0].unwrap();
         assert_eq!(
             (info.prepared, info.registered_slot),
             ([7; PREPARED_LEN], 42)
@@ -815,12 +1021,15 @@ mod tests {
             (info.counter, info.pending, info.bls_recovery),
             (3, None, false)
         );
-        let info = c.falcon_key_info(&pending_vote).await.unwrap().unwrap();
+        let info = infos[129].unwrap();
         assert_eq!(
             (info.pending, info.bls_recovery),
             (Some(([8; 32], 4)), true)
         );
-        let l = c.latest().await.unwrap().unwrap();
+        let (slot, l) = c.latest().await.unwrap();
+        // The tip slot is the read's context slot.
+        assert_eq!(slot, 1234);
+        let l = l.unwrap();
         assert_eq!((l.slot, l.message_hash), (99, [4; 32]));
         // A Latest from before the message was added: missing, not an error.
         let old = vec![0u8; afterglow::L_MESSAGE];
@@ -844,7 +1053,33 @@ mod tests {
         v4[144] = 0;
         assert_eq!(afterglow::vote_bls_key(&v4), Some(None));
         assert_eq!(c.vote_bls_key(&vote).await.unwrap(), None);
-        assert_eq!(c.balance(&vote).await.unwrap(), 777);
+        // One read: Latest, the payer's lamports, the quorums (only the
+        // program's), in order, past one call's worth of addresses.
+        let payer = afterglow_client::ix::falcon_key_address(&vote);
+        let mut quorums = vec![Pubkey::new_unique(); 150];
+        quorums[3] = afterglow_client::ix::latest_address();
+        quorums[120] = Pubkey::new_from_array(STAKES_CURRENT);
+        let snap = c.snapshot(Some(&payer), &quorums).await.unwrap();
+        assert_eq!(snap.latest.unwrap().slot, 99);
+        assert_eq!(snap.balance, Some(1000 + afterglow::FALCON_KEY_LEN as u64));
+        assert_eq!(snap.quorums.len(), 150);
+        assert!(snap.quorums[3].is_some());
+        assert!(snap.quorums[120].is_none(), "not the program's");
+        assert_eq!(snap.quorums.iter().flatten().count(), 1);
+        let unfunded = c.snapshot(Some(&Pubkey::new_unique()), &[]).await.unwrap();
+        assert_eq!(unfunded.balance, Some(0));
+        assert_eq!(c.snapshot(None, &[]).await.unwrap().balance, None);
+        // Only the stake accounts' headers.
+        let [cur, prev] = c.stake_headers().await.unwrap();
+        assert_eq!(
+            cur,
+            Some(StakeHeader {
+                epoch: 5,
+                total_stake: 10,
+                count: 1
+            })
+        );
+        assert_eq!(prev.map(|h| (h.epoch, h.total_stake)), Some((4, 8)));
         // The mock keys statuses by the signature's first base58 character.
         let sig_starting = |ch: u8| loop {
             let s = Signature::from(rand_bytes());
@@ -852,7 +1087,7 @@ mod tests {
                 return s;
             }
         };
-        for (ch, want) in [
+        let cases = [
             (b'2', TxStatus::Ok),
             (b'3', TxStatus::Failed(None)),
             (b'7', TxStatus::Failed(Some(25))),
@@ -860,9 +1095,18 @@ mod tests {
             (b'5', TxStatus::Pending),
             // Failed on a fork that may be dropped: not failed yet.
             (b'6', TxStatus::Pending),
-        ] {
-            assert_eq!(c.confirm(&sig_starting(ch)).await.unwrap(), want);
-        }
+        ];
+        // One call for all of them, answers in order; more than one call's
+        // worth (256) is split.
+        let sigs: Vec<Signature> = cases
+            .iter()
+            .cycle()
+            .take(300)
+            .map(|(ch, _)| sig_starting(*ch))
+            .collect();
+        let want: Vec<TxStatus> = cases.iter().cycle().take(300).map(|c| c.1).collect();
+        assert_eq!(c.confirm(&sigs).await.unwrap(), want);
+        assert_eq!(c.confirm(&[]).await.unwrap(), vec![]);
     }
 
     fn rand_bytes() -> [u8; 64] {
@@ -877,7 +1121,7 @@ mod tests {
             l.local_addr().unwrap()
         };
         let c = RpcChain::new(format!("http://{closed}/?api-key=SECRET"));
-        let err = c.slot().await.unwrap_err();
+        let err = c.latest().await.unwrap_err();
         assert!(!format!("{err:#}").contains("SECRET"));
         assert!(!format!("{err:?}").contains("SECRET"));
     }
