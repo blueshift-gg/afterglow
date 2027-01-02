@@ -300,6 +300,31 @@ every key explained are in `packaging/config/`. The Firedancer unit has
 `ProtectHome=read-only`, not `yes`, because Firedancer keeps its ledger, with
 the `genesis.bin` the tap reads, under `/home` by default.
 
+**In one directory, without systemd or root** (Agave; to try it out, or to run
+it under your own supervisor). Run it as the user that will run the sidecar:
+
+```sh
+mkdir afterglow && cd afterglow
+afterglow-agave init      # asks for your node's RPC URL, vote account and voter keypair
+afterglow-agave check
+afterglow-agave run
+```
+
+`init` asks your node which network it is on, makes the Falcon key, writes
+`agave.toml` and, given the voter keypair, registers the key. It checks
+everything first and never overwrites a config or key. For scripts, every
+question is a flag, and `--json` prints one JSON object (`config`, `falcon_key`,
+`key_name`, `network`, `coordinator`, `vote`, `registered`,
+`registration_error`) and asks nothing:
+
+```sh
+afterglow-agave init --dir /srv/afterglow --rpc http://127.0.0.1:8899 --vote <VOTE> --voter <authorized-voter.json> --json
+```
+
+It exits non-zero if anything fails, including a registration that was asked
+for. Without `--config`, the commands use the `agave.toml` in the current
+directory if it belongs to you, or else `/etc/afterglow/agave.toml`.
+
 **With cargo only.** The binary alone, without a clone: to upgrade an installed
 service, or to use the key commands on another machine. Pick a release from the
 `sidecar-v*` tags:

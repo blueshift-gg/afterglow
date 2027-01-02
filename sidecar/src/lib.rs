@@ -16,6 +16,7 @@ pub mod check;
 pub mod cli;
 pub mod commands;
 pub mod config;
+pub mod init;
 pub mod keyfile;
 pub mod poster;
 pub mod run;

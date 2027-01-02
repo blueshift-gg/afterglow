@@ -80,6 +80,32 @@ mod tests {
         assert!(e.contains("rpc"), "{e}");
     }
 
+    /// `init`'s config is one this binary loads.
+    #[tokio::test]
+    async fn loads_what_init_writes() {
+        use afterglow_sidecar::{config::Client, init};
+        let dir = tempfile::tempdir().unwrap();
+        let vote = "Vote111111111111111111111111111111111111111";
+        let a = init::InitArgs {
+            dir: dir.path().into(),
+            rpc: Some("http://127.0.0.1:1/?key=\"q\"".into()),
+            network: Some("mainnet".into()),
+            vote: Some(vote.parse().unwrap()),
+            coordinator: None,
+            falcon: None,
+            voter: None,
+            metrics_bind: "127.0.0.1:7".parse().unwrap(),
+            yes: true,
+            json: false,
+        };
+        let d = init::init(a, Client::Agave, None).await.unwrap();
+        let c = load(&d.config).unwrap();
+        assert_eq!(c.rpc.as_deref(), Some("http://127.0.0.1:1/?key=\"q\""));
+        assert_eq!(c.coordinator, "https://mainnet.afterglow.blueshift.gg");
+        assert_eq!((c.falcon_key, c.metrics_bind.port()), (d.falcon_key, 7));
+        assert_eq!(c.vote, vote);
+    }
+
     /// `client` belonged to afterglow-sidecar; so do the Firedancer keys.
     #[test]
     fn agave_config_rejects_client_key() {
