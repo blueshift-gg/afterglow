@@ -18,8 +18,10 @@ import {
   fieldDiscriminatorNode,
   fixedCountNode,
   fixedSizeTypeNode,
+  instructionAccountDisplayNode,
   instructionAccountNode,
   instructionArgumentNode,
+  instructionDisplayNode,
   instructionNode,
   numberTypeNode,
   numberValueNode,
@@ -33,6 +35,7 @@ import {
   publicKeyValueNode,
   remainderCountNode,
   rootNode,
+  structFieldDisplayNode,
   structFieldTypeNode,
   structTypeNode,
   variablePdaSeedNode,
@@ -216,74 +219,91 @@ const signedEvent = definedTypeNode({
 });
 
 // Instructions
+// A wallet lists accounts and arguments under the sentence, by these labels.
+const label = (text) => instructionAccountDisplayNode({ label: text });
+const unlistedAccount = instructionAccountDisplayNode({ skip: 'always' });
+const unlisted = structFieldDisplayNode({ skip: 'always' });
 const tag = (value) =>
-  instructionArgumentNode({ name: 'discriminator', type: u8, defaultValue: numberValueNode(value), defaultValueStrategy: 'omitted' });
-const arg = (name, type, docs) => instructionArgumentNode({ name, type, docs });
-const bytesArg = (name, n, docs) => arg(name, fixedBytes(n), docs);
+  instructionArgumentNode({ name: 'discriminator', type: u8, defaultValue: numberValueNode(value), defaultValueStrategy: 'omitted', display: unlisted });
+const arg = (name, type, label, docs) => instructionArgumentNode({ name, type, docs, display: structFieldDisplayNode({ label }) });
+const bytesArg = (name, n, label, docs) => arg(name, fixedBytes(n), label, docs);
+// Checked by the program and unreadable to a person, so not listed.
+const proofArg = (name, type, docs) => instructionArgumentNode({ name, type, docs, display: unlisted });
 
 const sys = instructionAccountNode({
   name: 'systemProgram',
   isSigner: false,
   isWritable: false,
   defaultValue: publicKeyValueNode(SYSTEM_PROGRAM, 'systemProgram'),
+  display: unlistedAccount,
 });
 const payer = (docs) => instructionAccountNode({ name: 'payer', isSigner: true, isWritable: true, docs });
 const falconKeyFromVote = pdaValueNode(pdaLinkNode('falconKey'), [pdaSeedValueNode('vote', accountValueNode('vote'))]);
 const latestDefault = pdaValueNode(pdaLinkNode('latest'), []);
-const falconKeyAcc = (docs) => instructionAccountNode({ name: 'falconKey', isSigner: false, isWritable: true, docs });
+const falconKeyAcc = (docs) => instructionAccountNode({ name: 'falconKey', isSigner: false, isWritable: true, docs, display: label('Falcon Key Account') });
 const eventAuthorityAcc = (isSigner) =>
-  instructionAccountNode({ name: 'eventAuthority', isSigner, isWritable: false, defaultValue: pdaValueNode(pdaLinkNode('eventAuthority'), []) });
-const voteAcc = (docs) => instructionAccountNode({ name: 'vote', isSigner: false, isWritable: false, docs });
+  instructionAccountNode({ name: 'eventAuthority', isSigner, isWritable: false, defaultValue: pdaValueNode(pdaLinkNode('eventAuthority'), []), display: unlistedAccount });
+const voteAcc = (docs) => instructionAccountNode({ name: 'vote', isSigner: false, isWritable: false, docs, display: label('Vote Account') });
 
-const ix = (name, t, docs, accounts, args) =>
-  instructionNode({ name, docs, accounts, arguments: [tag(t), ...args], discriminators: [fieldDiscriminatorNode('discriminator')] });
+// `intent` and `sentence` are what a wallet shows before signing (Solana Clear
+// Signing). The sentence must hold for any values the instruction can carry,
+// so it shows a value, never assumes it.
+const ix = (name, t, intent, sentence, docs, accounts, args) =>
+  instructionNode({
+    name,
+    docs,
+    display: instructionDisplayNode({ intent, interpolatedIntent: sentence }),
+    accounts,
+    arguments: [tag(t), ...args],
+    discriminators: [fieldDiscriminatorNode('discriminator')],
+  });
 
 const instructions = [
-  ix('register', 0, [
+  ix('register', 0, 'Register Falcon key', 'Register a Falcon key for vote account ${accounts.vote}', [
     "Bind a Falcon-512 key to a vote account, authorized by a BLS signature from the vote account's BLS key.",
     'Anyone can submit it. Signs "pq-quorum-register-v1" || program || vote || sha256(falconPubkey) || 0.',
   ], [
     payer('Pays for the account.'),
     voteAcc('The vote account (VoteStateV4 with a BLS key).'),
-    instructionAccountNode({ name: 'falconKey', isSigner: false, isWritable: true, defaultValue: falconKeyFromVote }),
+    instructionAccountNode({ name: 'falconKey', isSigner: false, isWritable: true, defaultValue: falconKeyFromVote, display: label('Falcon Key Account') }),
     sys,
   ], [
-    bytesArg('falconPubkey', FALCON_PK_LEN, 'Raw Falcon-512 public key.'),
-    bytesArg('blsSignature', BLS_SIG_LEN, 'Compressed G2 signature.'),
-    bytesArg('hints', HINTS_LEN, HINTS_DOC),
+    bytesArg('falconPubkey', FALCON_PK_LEN, 'Falcon Public Key', 'Raw Falcon-512 public key.'),
+    proofArg('blsSignature', fixedBytes(BLS_SIG_LEN), 'Compressed G2 signature.'),
+    proofArg('hints', fixedBytes(HINTS_LEN), HINTS_DOC),
   ]),
-  ix('rotate', 1, [
+  ix('rotate', 1, 'Replace Falcon key', 'Replace the Falcon key held by ${accounts.falconKey}', [
     'Replace the Falcon key immediately. Signed by the current Falcon key over',
     '"pq-quorum-rotate-v1" || program || vote || sha256(newFalconPubkey) || counter. Clears any pending re-registration.',
   ], [falconKeyAcc()], [
-    bytesArg('newFalconPubkey', FALCON_PK_LEN),
-    bytesArg('signature', FALCON_SIG_LEN, 'Falcon-512 signature, zero padded.'),
+    bytesArg('newFalconPubkey', FALCON_PK_LEN, 'New Falcon Public Key'),
+    proofArg('signature', fixedBytes(FALCON_SIG_LEN), 'Falcon-512 signature, zero padded.'),
   ]),
-  ix('requestReregister', 2, [
+  ix('requestReregister', 2, 'Request Falcon key recovery', 'Request a new Falcon key for vote account ${accounts.vote}', [
     "Start a delayed re-registration, authorized by the vote account's current BLS key (fails while blsRecovery is 0).",
     'Signs "pq-quorum-reregister-v1" || program || vote || newKeyHash || counter. Bumps the counter.',
     'Fails with tooEarly while a request made in the current epoch is pending. Finishable after two full epochs.',
   ], [
-    instructionAccountNode({ name: 'falconKey', isSigner: false, isWritable: true, defaultValue: falconKeyFromVote }),
+    instructionAccountNode({ name: 'falconKey', isSigner: false, isWritable: true, defaultValue: falconKeyFromVote, display: label('Falcon Key Account') }),
     voteAcc(),
   ], [
-    bytesArg('newKeyHash', 32, 'sha256 of the new raw Falcon public key.'),
-    bytesArg('blsSignature', BLS_SIG_LEN),
-    bytesArg('hints', HINTS_LEN, HINTS_DOC),
+    bytesArg('newKeyHash', 32, 'New Key Hash (SHA-256)', 'sha256 of the new raw Falcon public key.'),
+    proofArg('blsSignature', fixedBytes(BLS_SIG_LEN)),
+    proofArg('hints', fixedBytes(HINTS_LEN), HINTS_DOC),
   ]),
-  ix('cancelReregister', 3, [
+  ix('cancelReregister', 3, 'Cancel Falcon key recovery', 'Cancel the Falcon key recovery pending on ${accounts.falconKey}', [
     'Clear a pending re-registration. Signed by the current Falcon key over',
     '"pq-quorum-cancel-v1" || program || vote || pendingKeyHash || counter.',
-  ], [falconKeyAcc()], [bytesArg('signature', FALCON_SIG_LEN)]),
-  ix('finishReregister', 4, [
+  ], [falconKeyAcc()], [proofArg('signature', fixedBytes(FALCON_SIG_LEN))]),
+  ix('finishReregister', 4, 'Finish Falcon key recovery', 'Install the requested new Falcon key in ${accounts.falconKey}', [
     'Permissionless once current epoch > pendingEpoch + 2: installs the key whose sha256 is pendingKeyHash',
     'and bumps the counter.',
-  ], [falconKeyAcc()], [bytesArg('newFalconPubkey', FALCON_PK_LEN)]),
-  ix('setBlsRecovery', 5, [
+  ], [falconKeyAcc()], [bytesArg('newFalconPubkey', FALCON_PK_LEN, 'New Falcon Public Key')]),
+  ix('setBlsRecovery', 5, 'Set BLS recovery', 'Set BLS recovery to ${data.enabled} for Falcon key account ${accounts.falconKey}', [
     'Enable or disable BLS re-registration. Signed by the current Falcon key over',
     '"pq-quorum-recovery-v1" || program || vote || enabled || counter. Disabling clears any pending re-registration.',
-  ], [falconKeyAcc()], [arg('enabled', booleanTypeNode(u8)), bytesArg('signature', FALCON_SIG_LEN)]),
-  ix('open', 6, [
+  ], [falconKeyAcc()], [arg('enabled', booleanTypeNode(u8), 'BLS Recovery Enabled'), proofArg('signature', fixedBytes(FALCON_SIG_LEN))]),
+  ix('open', 6, 'Open checkpoint quorum', 'Open checkpoint quorum ${accounts.quorum}, paid by ${accounts.payer}', [
     'Open a quorum for a checkpoint message against the epoch-stakes program\'s current or previous account,',
     'whichever holds the epoch of the message slot.',
     `The message must be ${MESSAGE_LEN} bytes and start with "afterglow-attestation" || version 2.`,
@@ -298,12 +318,13 @@ const instructions = [
       isSigner: false,
       isWritable: false,
       defaultValue: publicKeyValueNode(STAKES_CURRENT),
+      display: label('Epoch Stakes'),
       docs: [`Epoch-stakes current (${STAKES_CURRENT}) or previous (${STAKES_PREVIOUS}) holding the message epoch.`],
     }),
-    instructionAccountNode({ name: 'latest', isSigner: false, isWritable: false, defaultValue: latestDefault }),
+    instructionAccountNode({ name: 'latest', isSigner: false, isWritable: false, defaultValue: latestDefault, display: label('Latest Checkpoint') }),
     sys,
-  ], [bytesArg('message', MESSAGE_LEN, 'Afterglow attestation message.')]),
-  ix('verify', 7, [
+  ], [bytesArg('message', MESSAGE_LEN, 'Checkpoint Message', 'Afterglow attestation message.')]),
+  ix('verify', 7, 'Add checkpoint signatures', 'Verify validator signatures for checkpoint quorum ${accounts.quorum}', [
     'Verify up to 5 Falcon signatures over the quorum message. Accounts after `program` are the signers\' FalconKey',
     'accounts in item order (remaining accounts). A new rank needs a key registered by the message slot.',
     'A quorum that is not final and whose slot is not newer than latest.slot fails Superseded before any signature',
@@ -316,19 +337,21 @@ const instructions = [
       name: 'table',
       isSigner: false,
       isWritable: false,
+      display: label('Epoch Stakes'),
       docs: ['Epoch-stakes current or previous holding the quorum epoch and total stake (previous after a rotation).'],
     }),
-    instructionAccountNode({ name: 'latest', isSigner: false, isWritable: true, defaultValue: latestDefault }),
+    instructionAccountNode({ name: 'latest', isSigner: false, isWritable: true, defaultValue: latestDefault, display: label('Latest Checkpoint') }),
     eventAuthorityAcc(false),
     instructionAccountNode({
       name: 'program',
       isSigner: false,
       isWritable: false,
       defaultValue: publicKeyValueNode(PROGRAM_ID, 'afterglow'),
+      display: unlistedAccount,
       docs: ['This program, for the event self-CPI.'],
     }),
   ], [
-    arg('items', arrayTypeNode(
+    proofArg('items', arrayTypeNode(
       structTypeNode([
         structFieldTypeNode({ name: 'rank', type: u16, docs: ['Index in the epoch-stakes set (stake desc, vote asc).'] }),
         structFieldTypeNode({ name: 'signature', type: fixedBytes(FALCON_SIG_LEN) }),
@@ -336,24 +359,24 @@ const instructions = [
       remainderCountNode(),
     ), 'At most 5; no count prefix.'),
   ]),
-  ix('close', 8, [
+  ix('close', 8, 'Close checkpoint quorum', 'Close checkpoint quorum ${accounts.quorum} and return its rent to ${accounts.opener}', [
     'Close a superseded quorum (latest.slot > quorum.slot, or latest.slot == quorum.slot and the quorum is not',
     'latest.quorum); rent goes to its opener. Permissionless.',
   ], [
     instructionAccountNode({ name: 'quorum', isSigner: false, isWritable: true }),
-    instructionAccountNode({ name: 'opener', isSigner: false, isWritable: true }),
-    instructionAccountNode({ name: 'latest', isSigner: false, isWritable: false, defaultValue: latestDefault }),
+    instructionAccountNode({ name: 'opener', isSigner: false, isWritable: true, display: label('Rent Returned To') }),
+    instructionAccountNode({ name: 'latest', isSigner: false, isWritable: false, defaultValue: latestDefault, display: label('Latest Checkpoint') }),
   ], []),
-  ix('initLatest', 9, ['Create the Latest account, or grow one created before it carried the message. Permissionless.'], [
+  ix('initLatest', 9, 'Set up latest checkpoint account', 'Create or grow the latest checkpoint account ${accounts.latest}', ['Create the Latest account, or grow one created before it carried the message. Permissionless.'], [
     payer(),
-    instructionAccountNode({ name: 'latest', isSigner: false, isWritable: true, defaultValue: latestDefault }),
+    instructionAccountNode({ name: 'latest', isSigner: false, isWritable: true, defaultValue: latestDefault, display: label('Latest Checkpoint') }),
     sys,
   ], []),
-  ix('emit', 10, [
+  ix('emit', 10, 'Record event', undefined, [
     'Self-CPI only: carries an event (finalizedEvent or signedEvent, told apart by their first 8 bytes) in its',
     'instruction data. Fails wrongPda unless eventAuthority signed, which only this program can arrange.',
   ], [eventAuthorityAcc(true)], [
-    arg('event', bytesTypeNode(), 'A finalizedEvent or signedEvent.'),
+    instructionArgumentNode({ name: 'event', type: bytesTypeNode(), docs: 'A finalizedEvent or signedEvent.' }),
   ]),
 ];
 

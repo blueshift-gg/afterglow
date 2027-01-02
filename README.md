@@ -898,6 +898,20 @@ which runs register, init_latest, open and verify in Mollusk. Note the
 `Quorum` bitmap: `bitmapLen` is the number of ranks covered, and `bitmap` is
 the remaining `ceil(bitmapLen / 8)` bytes.
 
+Every instruction has an **intent**: what a wallet that supports Solana Clear
+Signing shows before signing, e.g. "Close checkpoint quorum C9cP… and return its
+rent to epoc…". They are declared with each instruction in
+`build.mjs`, and `check.mjs` renders each one. A sentence must hold for any values the instruction can carry.
+
+Wallets and explorers read the IDL from the Program Metadata program
+(seed `idl`), signed by the program's upgrade authority. Republish after a
+change, per cluster (testnet has no Program Metadata program):
+
+```sh
+npx @solana-program/program-metadata@0.11.2 write idl Afterg1owgMvi2UpoXsuQUsFYPEXR7MXJQfv3T5B1xGQ \
+  idl/afterglow.json -k <upgrade-authority.json> --rpc <url>
+```
+
 ## Build and test
 
 ```
