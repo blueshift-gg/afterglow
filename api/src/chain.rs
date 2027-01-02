@@ -64,6 +64,18 @@ pub trait Chain: Send + Sync + 'static {
     /// `getProgramAccounts` is gone in Agave 5.0), with the slot they were
     /// read at.
     async fn falcon_keys(&self, votes: &[Pubkey]) -> Result<(u64, Vec<Vec<u8>>)>;
+    /// Data of a `Quorum` account owned by the Afterglow program at
+    /// `finalized` (at least `min_context_slot`), or `None` if absent or owned
+    /// by another program. Used as a fallback when RPC omits
+    /// `innerInstructions` and a `VERIFY` arrives either for an unrecorded
+    /// quorum (e.g., `OPEN` preceded the indexed range or ran while
+    /// `innerInstructions` was still returned) or for a recorded quorum whose
+    /// epoch stake set has been pruned.
+    async fn quorum_account(
+        &self,
+        address: &Pubkey,
+        min_context_slot: u64,
+    ) -> Result<Option<Vec<u8>>>;
     /// The oldest slot the node still has the block of.
     async fn first_available_block(&self) -> Result<u64>;
     /// Notes from `logsSubscribe` for the program at `finalized`. The
@@ -99,6 +111,7 @@ struct Context_ {
 
 #[derive(Deserialize)]
 struct AccountWire {
+    owner: String,
     data: (String, String),
 }
 
@@ -323,6 +336,30 @@ impl Chain for RpcChain {
         Ok((slot, data))
     }
 
+    async fn quorum_account(
+        &self,
+        address: &Pubkey,
+        min_context_slot: u64,
+    ) -> Result<Option<Vec<u8>>> {
+        let r: WithContext<Option<AccountWire>> = self
+            .call(
+                "getAccountInfo",
+                json!([address.to_string(), {
+                    "encoding": "base64",
+                    "commitment": "finalized",
+                    "minContextSlot": min_context_slot,
+                }]),
+            )
+            .await?;
+        let Some(a) = r.value else {
+            return Ok(None);
+        };
+        if a.owner != program() {
+            return Ok(None);
+        }
+        Ok(Some(b64(&a.data.0)?))
+    }
+
     async fn subscribe(&self) -> Result<mpsc::Receiver<Note>> {
         subscribe_ws(&self.ws_url, PING_EVERY).await
     }
@@ -433,6 +470,13 @@ pub mod fake {
         /// Every `FalconKey` account on the fake chain; `falcon_keys` returns
         /// those of the votes asked for.
         pub keys: (u64, Vec<Vec<u8>>),
+        /// Live `Quorum` accounts on the fake chain (for fallback reads when
+        /// `innerInstructions` is absent and a `VERIFY` arrives for an
+        /// unrecorded quorum or a recorded quorum whose epoch stake set was
+        /// pruned).
+        pub quorums: std::collections::HashMap<Pubkey, Vec<u8>>,
+        /// `(address, min_context_slot)` pairs passed to `quorum_account`.
+        pub quorum_min_slots: Vec<(Pubkey, u64)>,
         /// Page size of `signatures` (to exercise paging).
         pub page: usize,
         /// Open subscriptions; never written to unless a test does.
@@ -537,6 +581,16 @@ pub mod fake {
             Ok((g.keys.0, found))
         }
 
+        async fn quorum_account(
+            &self,
+            address: &Pubkey,
+            min_context_slot: u64,
+        ) -> Result<Option<Vec<u8>>> {
+            let mut g = self.0.lock().unwrap();
+            g.quorum_min_slots.push((*address, min_context_slot));
+            Ok(g.quorums.get(address).cloned())
+        }
+
         async fn subscribe(&self) -> Result<mpsc::Receiver<Note>> {
             let (tx, rx) = mpsc::channel(16);
             let mut g = self.0.lock().unwrap();
@@ -619,5 +673,72 @@ mod tests {
             }
         })
         .await;
+    }
+
+    #[tokio::test]
+    async fn rpc_quorum_account_passes_min_context_slot_and_filters_owner() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let addr = Pubkey::new_unique();
+        let other = Pubkey::new_unique();
+        let payload = vec![1u8, 2, 3, 4];
+        let b64_payload = base64::engine::general_purpose::STANDARD.encode(&payload);
+        let responses = vec![
+            serde_json::json!({"jsonrpc":"2.0","id":1,"result":{"context":{"slot":150},"value":{"owner":program(),"data":[b64_payload,"base64"]}}}),
+            serde_json::json!({"jsonrpc":"2.0","id":2,"result":{"context":{"slot":150},"value":{"owner":other.to_string(),"data":[b64_payload,"base64"]}}}),
+            serde_json::json!({"jsonrpc":"2.0","id":3,"result":{"context":{"slot":150},"value":null}}),
+            serde_json::json!({"jsonrpc":"2.0","id":4,"error":{"code":-32016,"message":"Minimum context slot has not been reached"}}),
+        ];
+        let server = tokio::spawn(async move {
+            let mut bodies = Vec::new();
+            for resp in responses {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let mut n = 0;
+                let body_start = loop {
+                    n += sock.read(&mut buf[n..]).await.unwrap();
+                    if let Some(pos) = buf[..n].windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                };
+                let head = String::from_utf8_lossy(&buf[..body_start]);
+                let cl: usize = head
+                    .lines()
+                    .find_map(|l| {
+                        l.to_ascii_lowercase()
+                            .strip_prefix("content-length:")
+                            .map(|v| v.trim().parse().unwrap())
+                    })
+                    .unwrap();
+                while n < body_start + cl {
+                    n += sock.read(&mut buf[n..]).await.unwrap();
+                }
+                let req: Value = serde_json::from_slice(&buf[body_start..body_start + cl]).unwrap();
+                bodies.push(req);
+                let out = resp.to_string();
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                    out.len(),
+                    out
+                );
+                sock.write_all(reply.as_bytes()).await.unwrap();
+            }
+            bodies
+        });
+        let rpc = RpcChain::new(url.clone(), url);
+        assert_eq!(rpc.quorum_account(&addr, 142).await.unwrap(), Some(payload));
+        assert_eq!(rpc.quorum_account(&addr, 143).await.unwrap(), None);
+        assert_eq!(rpc.quorum_account(&addr, 144).await.unwrap(), None);
+        assert!(rpc.quorum_account(&addr, 145).await.is_err());
+        let bodies = within("rpc server", server).await.unwrap();
+        assert_eq!(bodies[0]["method"], "getAccountInfo");
+        assert_eq!(bodies[0]["params"][0], addr.to_string());
+        assert_eq!(bodies[0]["params"][1]["minContextSlot"], 142);
+        assert_eq!(bodies[0]["params"][1]["commitment"], "finalized");
+        assert_eq!(bodies[0]["params"][1]["encoding"], "base64");
+        assert_eq!(bodies[1]["params"][1]["minContextSlot"], 143);
+        assert_eq!(bodies[2]["params"][1]["minContextSlot"], 144);
+        assert_eq!(bodies[3]["params"][1]["minContextSlot"], 145);
     }
 }
