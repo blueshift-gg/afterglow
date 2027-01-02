@@ -14,12 +14,12 @@ use afterglow_sidecar::config::{parse_hash, Client};
 use afterglow_sidecar::source::firedancer::{trusted_fd_config, trusted_tap, Firedancer};
 use afterglow_sidecar::source::FD_TAP_PATH;
 use anyhow::Result;
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand};
 
 const DEFAULT_CONFIG: &str = "/etc/afterglow/firedancer.toml";
 
 #[derive(Parser)]
-#[command(name = "afterglow-firedancer", version, about)]
+#[command(name = "afterglow-firedancer", version = afterglow_sidecar::VERSION, about)]
 struct Cli {
     /// Read events and log the checkpoints that would be signed, without
     /// locking files, writing slot records, or posting to the coordinator.
@@ -57,6 +57,8 @@ enum Cmd {
         #[arg(long, default_value = DEFAULT_CONFIG)]
         config: PathBuf,
     },
+    /// Print the version and the commit it was built from (as --version).
+    Version,
     #[command(flatten)]
     Key(KeyCommand),
 }
@@ -114,6 +116,10 @@ async fn main() -> Result<()> {
             print!("{}", afterglow_sidecar::commands::status(&cfg).await?);
             Ok(())
         }
+        Cmd::Version => {
+            print!("{}", Cli::command().render_version());
+            Ok(())
+        }
         Cmd::Key(k) => k.execute().await,
     }
 }
@@ -121,6 +127,15 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn version_names_the_build() {
+        let c = Cli::try_parse_from(["afterglow-firedancer", "version"]).unwrap();
+        assert!(matches!(c.cmd, Some(Cmd::Version)));
+        let v = Cli::command().render_version().to_string();
+        let package = concat!("afterglow-firedancer ", env!("CARGO_PKG_VERSION"), " (");
+        assert!(v.starts_with(package) && v.ends_with(")\n"), "{v}");
+    }
     use clap::CommandFactory;
 
     #[test]

@@ -176,6 +176,9 @@ pub trait Chain: Send + Sync + 'static {
     fn genesis(&self) -> impl Future<Output = Result<[u8; 32]>> + Send;
     /// Submits a serialized (TXv1) transaction.
     fn send_v1(&self, tx: Vec<u8>) -> impl Future<Output = Result<Signature>> + Send;
+    /// What the cluster would do with a serialized (TXv1) transaction now:
+    /// `Ok`, or `Failed` if one of its instructions would. Costs nothing.
+    fn simulate_v1(&self, tx: Vec<u8>) -> impl Future<Output = Result<TxStatus>> + Send;
     /// Where each of `sigs` stands, in order.
     fn confirm(&self, sigs: &[Signature]) -> impl Future<Output = Result<Vec<TxStatus>>> + Send;
     /// `Latest`, `payer`'s balance (if given) and `quorums`, in one read
@@ -500,6 +503,16 @@ impl Chain for RpcChain {
             .map_err(|e| anyhow!("sendTransaction: bad signature {s}: {e}"))
     }
 
+    async fn simulate_v1(&self, tx: Vec<u8>) -> Result<TxStatus> {
+        let b64 = base64::engine::general_purpose::STANDARD.encode(tx);
+        let config = json!({"encoding": "base64", "commitment": "confirmed",
+            "sigVerify": false, "replaceRecentBlockhash": true});
+        let r: WithContext<Value> = self
+            .call("simulateTransaction", json!([b64, config]))
+            .await?;
+        simulated(&r.value)
+    }
+
     async fn confirm(&self, sigs: &[Signature]) -> Result<Vec<TxStatus>> {
         let mut out = Vec::with_capacity(sigs.len());
         for batch in sigs.chunks(SIGNATURE_STATUSES) {
@@ -710,6 +723,25 @@ impl Chain for RpcChain {
 
 /// One `getSignatureStatuses` answer. Only a confirmed status counts,
 /// failed or not: a processed one may be on a fork that is dropped.
+/// The custom program error code in a transaction error, if it was one.
+fn custom_code(err: &Value) -> Option<u32> {
+    err["InstructionError"][1]["Custom"]
+        .as_u64()
+        .map(|c| c as u32)
+}
+
+/// A `simulateTransaction` result. An error outside the instructions (an
+/// empty payer, say) says nothing about the request: `Err`.
+fn simulated(value: &Value) -> Result<TxStatus> {
+    match value.get("err") {
+        Some(Value::Null) => Ok(TxStatus::Ok),
+        Some(err) if err.get("InstructionError").is_some() => {
+            Ok(TxStatus::Failed(custom_code(err)))
+        }
+        err => bail!("simulateTransaction: {err:?}"),
+    }
+}
+
 fn tx_status(st: Option<&Value>) -> TxStatus {
     match st {
         Some(st)
@@ -721,11 +753,7 @@ fn tx_status(st: Option<&Value>) -> TxStatus {
             if st["err"].is_null() {
                 TxStatus::Ok
             } else {
-                TxStatus::Failed(
-                    st["err"]["InstructionError"][1]["Custom"]
-                        .as_u64()
-                        .map(|c| c as u32),
-                )
+                TxStatus::Failed(custom_code(&st["err"]))
             }
         }
         _ => TxStatus::Pending,
@@ -757,6 +785,22 @@ mod tests {
         assert_eq!(s.rank_of(&a), Some((0, 30)));
         assert_eq!(s.rank_of(&b), Some((1, 10)));
         assert_eq!(s.rank_of(&Pubkey::new_unique()), None);
+    }
+
+    #[test]
+    fn simulation_results() {
+        let failed = |e| json!({"err": {"InstructionError": [0, e]}, "logs": []});
+        assert_eq!(simulated(&json!({"err": null})).unwrap(), TxStatus::Ok);
+        assert_eq!(
+            simulated(&failed(json!({"Custom": 12}))).unwrap(),
+            TxStatus::Failed(Some(12))
+        );
+        assert_eq!(
+            simulated(&failed(json!("ProgramFailedToComplete"))).unwrap(),
+            TxStatus::Failed(None)
+        );
+        assert!(simulated(&json!({"err": "AccountNotFound"})).is_err());
+        assert!(simulated(&json!({})).is_err());
     }
 
     fn quorum_data(slot: u64, opener: &Pubkey) -> Vec<u8> {

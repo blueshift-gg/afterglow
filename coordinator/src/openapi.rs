@@ -281,25 +281,28 @@ fn post_registration() {}
 /// key state: 422 `BadSignature` (Falcon signature or BLS signature/hints
 /// wrong), `NoBlsKey`, `NoPending` (cancel or finish with nothing pending),
 /// `PendingMismatch` (finish with a key other than the pending one),
-/// `RecoveryDisabled` (request while BLS recovery is off) and `TooEarly`
+/// `RecoveryDisabled` (request, or turn off, while BLS recovery is off) and `TooEarly`
 /// (finish before the re-registration delay of two full epochs has passed, or
-/// request when one is already pending from this epoch). Then it sends the
-/// transaction with its payer, as `/v1/registrations` does, with the same
+/// request when one is already pending from this epoch). It then simulates the
+/// transaction: 422 `TooEarly` for a rotation within 10,000 slots of the last
+/// key change (registration included), `TransactionFailed` for anything else the
+/// program refuses, neither using the allowance. Then it sends the transaction with its payer, as `/v1/registrations` does, with the same
 /// per-IP and global rate limits and the same 202 body.
 ///
-/// **Allowance.** One BLS-authorized and one Falcon-signed paid submission per
-/// vote per epoch. `finish_reregister` and `request_reregister` use the BLS
-/// allowance; `rotate`, `set_bls_recovery` and `cancel_reregister` the Falcon
-/// one. The allowance is released when the transaction is not confirmed or
-/// cannot be sent, and stays used when it fails onchain (422
-/// `TransactionFailed`).
+/// **Allowance.** One BLS-authorized paid submission per vote per epoch:
+/// `finish_reregister` or `request_reregister`. It is released when the
+/// transaction is not confirmed or cannot be sent, and stays used when it fails
+/// onchain (422 `TransactionFailed`). The Falcon-signed actions have none, only
+/// the program's own limits, and one at a time is submitted per vote (429
+/// `RateLimited`). `set_bls_recovery` only turns recovery off (422 `OneWay`
+/// otherwise), for good (422 `RecoveryDisabled` if it already is).
 #[utoipa::path(post, path = "/v1/key-actions", tag = "sidecar",
     request_body(content = KeyActionPost, description = "A key action for a vote."),
     responses(
         (status = 202, description = "Submitted. `confirmed` says whether it confirmed in time.", body = Submitted),
         (status = 400, description = "Malformed body.", body = ApiError),
         (status = 404, description = "`NotStaked` or `NotRegistered`.", body = ApiError),
-        (status = 422, description = "The program would reject it (`BadSignature`, `BadFalconKey`, `NoBlsKey`, `NoPending`, `PendingMismatch`, `RecoveryDisabled`, `TooEarly`), or it did reject the transaction (`TransactionFailed`).", body = ApiError),
+        (status = 422, description = "The program would reject it (`BadSignature`, `BadFalconKey`, `NoBlsKey`, `NoPending`, `PendingMismatch`, `RecoveryDisabled`, `OneWay`, `TooEarly`), or it did reject the transaction (`TransactionFailed`).", body = ApiError),
         (status = 429, description = "`RateLimited`, or `EpochLimit` (this vote already used this authorization's allowance this epoch).", body = ApiError),
         (status = 503, description = "RPC down, no stake set yet, or `NoPayer`.", body = ApiError),
     ))]

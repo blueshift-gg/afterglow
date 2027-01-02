@@ -105,7 +105,8 @@ pub fn finish_reregister(vote: &Pubkey, new_pk: &[u8]) -> Instruction {
     )
 }
 
-/// `[falcon_key w]`, `SET_BLS_RECOVERY ‖ enabled ‖ sig`.
+/// `[falcon_key w]`, `SET_BLS_RECOVERY ‖ enabled ‖ sig`. The program only
+/// takes `false`: recovery is never turned back on.
 pub fn set_bls_recovery(vote: &Pubkey, enabled: bool, sig: &[u8; FALCON_SIG_LEN]) -> Instruction {
     ix(
         vec![falcon_key_w(vote)],

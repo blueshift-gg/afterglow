@@ -283,19 +283,17 @@ fn switch_hint(new_falcon: &Path, new_public: &[u8]) -> String {
     }
 }
 
-/// `enable-bls-recovery` / `disable-bls-recovery`.
-pub async fn set_bls_recovery(a: &KeyArgs, enabled: bool) -> Result<()> {
+/// `disable-bls-recovery`, for good: nothing turns it back on.
+pub async fn disable_bls_recovery(a: &KeyArgs) -> Result<()> {
     let falcon = FalconKeypair::load(&a.falcon)?;
     let st = current_key(&a.rpc, &a.vote, &falcon).await?;
-    if st.bls_recovery == enabled {
-        println!(
-            "BLS recovery is already {}; submitting anyway",
-            if enabled { "enabled" } else { "disabled" }
-        );
+    if !st.bls_recovery {
+        println!("BLS recovery is already disabled");
+        return Ok(());
     }
-    let sig = sign_recovery(&falcon.secret, &a.vote, enabled, st.counter);
+    let sig = sign_recovery(&falcon.secret, &a.vote, false, st.counter);
     let action = KeyAction::SetBlsRecovery {
-        enabled,
+        enabled: false,
         signature: hex::encode(sig),
     };
     submit_key_action(&a.coordinator, &a.vote, action).await?;
@@ -632,7 +630,7 @@ mod tests {
             rpc,
         };
 
-        set_bls_recovery(&args, false).await.unwrap();
+        disable_bls_recovery(&args).await.unwrap();
         rotate(&args, &new).await.unwrap();
 
         let posts = posts.lock().unwrap().clone();
@@ -666,7 +664,7 @@ mod tests {
             falcon: new.clone(),
             ..args
         };
-        let e = set_bls_recovery(&wrong, true).await.unwrap_err();
+        let e = disable_bls_recovery(&wrong).await.unwrap_err();
         assert!(e.to_string().contains("not the key registered"), "{e}");
     }
 
@@ -1126,7 +1124,7 @@ mod tests {
             coordinator,
             rpc,
         };
-        let e = set_bls_recovery(&args, false).await.unwrap_err();
+        let e = disable_bls_recovery(&args).await.unwrap_err();
         assert!(e.to_string().contains("register first"), "{e}");
     }
 }

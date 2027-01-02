@@ -1078,7 +1078,7 @@ async fn http_ignores_xff_from_an_untrusted_peer() {
 
 // ---------------------------------------------------------------- finalizer
 
-use afterglow::{CLOSE, OPEN, REGISTER, ROTATE, SET_BLS_RECOVERY, VERIFY};
+use afterglow::{CLOSE, OPEN, REGISTER, REQUEST_REREGISTER, ROTATE, SET_BLS_RECOVERY, VERIFY};
 use afterglow_client::tx::{verify_cu, LIGHT_CU, REGISTER_CU};
 use afterglow_core::api::{KeyAction, KeyActionPost, SignedRegistration};
 
@@ -2056,8 +2056,8 @@ async fn registration_endpoint_rejects_unstaked_and_second_per_epoch() {
         Some(crate::chain::TxStatus::Ok)
     );
 
-    // One BLS-authorized and one Falcon-signed submission per vote per
-    // epoch: registering does not use up the Falcon key's allowance.
+    // Only the program limits rotations: registering uses no allowance of
+    // theirs.
     let (new_pk, new_sk) = falcon_pubkey();
     let rotate = |sk: &SecretKey, counter| KeyActionPost {
         vote: vote.to_string(),
@@ -2067,18 +2067,19 @@ async fn registration_endpoint_rejects_unstaked_and_second_per_epoch() {
         },
     };
     let ka = "/v1/key-actions";
-    let (s, body) = call(&r, paid_req(ka, &rotate(&sk, 1))).await;
+    // The program refuses to rotate a key this new: found by simulating, so
+    // nothing is sent and the request works later.
+    let rotation = rotate(&sk, 1);
+    expect(&r, paid_req(ka, &rotation), unprocessable, "TooEarly").await;
+    move_to_epoch(&app, &vals, 2);
+    let (s, body) = call(&r, paid_req(ka, &rotation)).await;
     assert_eq!(s, StatusCode::ACCEPTED, "{body}");
-    expect(
-        &r,
-        paid_req(ka, &rotate(&new_sk, 2)),
-        StatusCode::TOO_MANY_REQUESTS,
-        "EpochLimit",
-    )
-    .await;
+    let again = paid_req(ka, &rotate(&new_sk, 2));
+    expect(&r, again, unprocessable, "TooEarly").await;
+    assert_eq!(app.chain.with(|c| c.sends), 2);
     // That spent the second global token: the next valid one is refused,
     // and keeps its allowance.
-    move_to_epoch(&app, &vals, 1);
+    move_to_epoch(&app, &vals, 4);
     expect(
         &r,
         paid_req(ka, &rotate(&new_sk, 2)),
@@ -2090,13 +2091,12 @@ async fn registration_endpoint_rejects_unstaked_and_second_per_epoch() {
     assert!(!paid.contains_key(&(vote, Auth::Falcon)), "{paid:?}");
 }
 
-/// Refuses a vote that races its own action onchain to make the payer pay
-/// for a failing copy again and again: a failed one uses the allowance up.
 #[tokio::test]
-async fn key_action_endpoint_checks_signatures_and_failed_ones_use_the_allowance() {
+async fn key_action_endpoint_checks_what_it_pays_for() {
     let e = Env::new(&[3, 1, 1, 1]);
     e.chain.with(|c| c.falcon_keys.remove(&e.vals[2].vote));
     let (r, app, vals) = paid_app(e, Some(payer()));
+    move_to_epoch(&app, &vals, 1); // the keys are old enough to rotate
     let path = "/v1/key-actions";
     let (new_pk, new_sk) = falcon_pubkey();
     let rotate = |v: &Val, sk: &SecretKey, counter| KeyActionPost {
@@ -2132,44 +2132,52 @@ async fn key_action_endpoint_checks_signatures_and_failed_ones_use_the_allowance
         vec![vec![ROTATE]]
     );
     assert_eq!(app.chain.with(|c| c.falcon_keys[&vals[0].vote].1), 1);
-    // A valid second action this epoch (new key, new counter).
+    // Not again until the program allows it, which costs no fee to learn; the
+    // key's other actions have their own allowance.
     expect(
         &r,
         paid_req(path, &rotate(&vals[0], &new_sk, 1)),
-        StatusCode::TOO_MANY_REQUESTS,
-        "EpochLimit",
+        unprocessable,
+        "TooEarly",
     )
     .await;
+    assert_eq!(app.chain.with(|c| c.sends), 1);
+    // While one is being submitted, a copy is not paid for too.
+    let busy = (vals[3].vote, Auth::Falcon);
+    app.state.lock().paid.insert(busy, 1);
+    expect(
+        &r,
+        paid_req(path, &rotate(&vals[3], &vals[3].sk, 0)),
+        StatusCode::TOO_MANY_REQUESTS,
+        "RateLimited",
+    )
+    .await;
+    app.state.lock().paid.remove(&busy);
 
-    // A transaction the program rejects cost the payer its fee: it uses
-    // the allowance up, or a vote could make the payer pay every second.
-    let recovery = KeyActionPost {
-        vote: vals[1].vote.to_string(),
+    // BLS recovery is only turned off, once.
+    let recovery = |v: &Val, enabled, counter| KeyActionPost {
+        vote: v.vote.to_string(),
         action: KeyAction::SetBlsRecovery {
-            enabled: false,
-            signature: hex::encode(sign_recovery(&vals[1].sk, &vals[1].vote, false, 0)),
+            enabled,
+            signature: hex::encode(sign_recovery(&v.sk, &v.vote, enabled, counter)),
         },
     };
+    let v = &vals[1];
+    let on = paid_req(path, &recovery(v, true, 0));
+    expect(&r, on, unprocessable, "OneWay").await;
+    // One that fails onchain all the same can be tried again.
     app.chain.with(|c| {
         c.fail_tags.insert(SET_BLS_RECOVERY);
     });
-    expect(
-        &r,
-        paid_req(path, &recovery),
-        unprocessable,
-        "TransactionFailed",
-    )
-    .await;
+    let off = || paid_req(path, &recovery(v, false, 0));
+    expect(&r, off(), unprocessable, "TransactionFailed").await;
     app.chain.with(|c| c.fail_tags.clear());
-    expect(
-        &r,
-        paid_req(path, &recovery),
-        StatusCode::TOO_MANY_REQUESTS,
-        "EpochLimit",
-    )
-    .await;
+    let (s, body) = call(&r, off()).await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{body}");
+    let off_again = paid_req(path, &recovery(v, false, 1));
+    expect(&r, off_again, unprocessable, "RecoveryDisabled").await;
 
-    // One that is never confirmed does not: the retry goes through.
+    // One that is never confirmed can be retried too.
     let recovery = KeyActionPost {
         vote: vals[3].vote.to_string(),
         action: KeyAction::SetBlsRecovery {
@@ -2270,6 +2278,16 @@ async fn reregistration_actions_are_checked_offchain() {
     app.chain
         .with(|c| c.key_meta.entry(vote).or_default().bls_recovery = true);
     assert!(app.chain.with(|c| c.sent.is_empty()));
+    // A BLS-authorized one that fails onchain cost the payer its fee and uses
+    // the epoch's allowance up, or a vote could make it pay every second.
+    app.chain.with(|c| c.fail_tags.insert(REQUEST_REREGISTER));
+    let fails = paid_req(path, &request(0));
+    expect(&r, fails, unprocessable, "TransactionFailed").await;
+    app.chain.with(|c| c.fail_tags.clear());
+    let again = paid_req(path, &request(0));
+    expect(&r, again, StatusCode::TOO_MANY_REQUESTS, "EpochLimit").await;
+    app.state.lock().paid.clear();
+    app.chain.with(|c| c.sent.clear());
     let (s, body) = call(&r, paid_req(path, &request(0))).await;
     assert_eq!(s, StatusCode::ACCEPTED, "{body}");
     assert_eq!(
