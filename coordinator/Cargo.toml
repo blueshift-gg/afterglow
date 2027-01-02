@@ -19,10 +19,10 @@ name = "afterglow-coordinator"
 path = "src/main.rs"
 
 [dependencies]
-afterglow = { path = "../crates/afterglow" }
+afterglow.workspace = true
 solana-bls = { workspace = true }
-afterglow-client = { path = "../crates/afterglow-client" }
-afterglow-core = { path = "../crates/afterglow-core", features = ["openapi"] }
+afterglow-client.workspace = true
+afterglow-core = { workspace = true, features = ["openapi"] }
 anyhow = "1"
 axum = "0.8"
 base64 = "0.22"

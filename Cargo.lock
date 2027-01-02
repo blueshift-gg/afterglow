@@ -9,14 +9,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
-name = "afterglow"
-version = "0.1.0"
-dependencies = [
- "bs58",
- "sha2 0.10.9",
-]
-
-[[package]]
 name = "afterglow-agave"
 version = "0.1.0"
 dependencies = [
@@ -35,9 +27,9 @@ dependencies = [
 name = "afterglow-api"
 version = "0.1.0"
 dependencies = [
- "afterglow",
  "afterglow-client",
  "afterglow-core",
+ "afterglow-interface",
  "anyhow",
  "async-trait",
  "axum",
@@ -70,7 +62,7 @@ dependencies = [
 name = "afterglow-client"
 version = "0.1.0"
 dependencies = [
- "afterglow",
+ "afterglow-interface",
  "base64 0.22.1",
  "bs58",
  "hex",
@@ -99,9 +91,9 @@ dependencies = [
 name = "afterglow-coordinator"
 version = "0.1.0"
 dependencies = [
- "afterglow",
  "afterglow-client",
  "afterglow-core",
+ "afterglow-interface",
  "anyhow",
  "axum",
  "base64 0.22.1",
@@ -141,8 +133,8 @@ dependencies = [
 name = "afterglow-core"
 version = "0.1.0"
 dependencies = [
- "afterglow",
  "afterglow-client",
+ "afterglow-interface",
  "serde",
  "serde_json",
  "utoipa",
@@ -164,13 +156,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "afterglow-interface"
+version = "0.1.0"
+dependencies = [
+ "bs58",
+ "sha2 0.10.9",
+]
+
+[[package]]
 name = "afterglow-loadgen"
 version = "0.1.0"
 dependencies = [
- "afterglow",
  "afterglow-client",
  "afterglow-coordinator",
  "afterglow-core",
+ "afterglow-interface",
  "anyhow",
  "axum",
  "bs58",
@@ -191,7 +191,7 @@ dependencies = [
 name = "afterglow-program"
 version = "0.1.0"
 dependencies = [
- "afterglow",
+ "afterglow-interface",
  "mollusk-svm",
  "pinocchio",
  "pinocchio-system",
@@ -219,9 +219,9 @@ dependencies = [
 name = "afterglow-sidecar"
 version = "0.1.0"
 dependencies = [
- "afterglow",
  "afterglow-client",
  "afterglow-core",
+ "afterglow-interface",
  "anyhow",
  "axum",
  "base64 0.22.1",

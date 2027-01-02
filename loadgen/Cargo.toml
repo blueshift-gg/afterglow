@@ -15,9 +15,9 @@ name = "afterglow-loadgen"
 path = "src/main.rs"
 
 [dependencies]
-afterglow = { path = "../crates/afterglow" }
-afterglow-client = { path = "../crates/afterglow-client" }
-afterglow-core = { path = "../crates/afterglow-core" }
+afterglow.workspace = true
+afterglow-client.workspace = true
+afterglow-core.workspace = true
 afterglow-coordinator = { path = "../coordinator", features = ["mock"] }
 anyhow = "1"
 axum = "0.8"

@@ -115,9 +115,26 @@ jobs:
       - name: Rustfmt (every crate except program/)
         run: >
           cargo fmt --check
-          -p afterglow -p afterglow-core -p afterglow-client
+          -p afterglow-interface -p afterglow-core -p afterglow-client
           -p afterglow-coordinator -p afterglow-sidecar -p afterglow-agave
           -p afterglow-firedancer -p afterglow-loadgen -p afterglow-api
+
+  # Each published crate builds from its own archive, as from crates.io.
+  package:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          rustup default "$RUST_VERSION"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Package the published crates
+        run: >
+          cargo package --locked
+          -p afterglow-interface -p afterglow-client -p afterglow-core
+          -p afterglow-sidecar -p afterglow-agave -p afterglow-firedancer
 
   idl:
     runs-on: ubuntu-latest

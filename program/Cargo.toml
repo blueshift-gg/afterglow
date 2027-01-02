@@ -10,7 +10,7 @@ publish = false
 crate-type = ["cdylib", "lib"]
 
 [dependencies]
-afterglow = { path = "../crates/afterglow" }
+afterglow.workspace = true
 solana-bls = { workspace = true }
 pinocchio = { version = "0.12.0", features = ["account-resize", "cpi"] }
 pinocchio-system = "0.7.1"

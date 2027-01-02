@@ -325,12 +325,19 @@ It exits non-zero if anything fails, including a registration that was asked
 for. Without `--config`, the commands use the `agave.toml` in the current
 directory if it belongs to you, or else `/etc/afterglow/agave.toml`.
 
-**With cargo only.** The binary alone, without a clone: to upgrade an installed
-service, or to use the key commands on another machine. Pick a release from the
-`sidecar-v*` tags:
+**With cargo only.** The binary alone, without a clone, from crates.io or from
+GitHub (the same code; `version` prints the commit either way). Pick a GitHub
+release from the `sidecar-v*` tags:
 
 ```sh
+cargo install --locked afterglow-agave
+# or
 cargo install --locked --git https://github.com/blueshift-gg/afterglow --tag <sidecar-vX.Y.Z> afterglow-agave
+```
+
+Then set it up with `init` (above), or use it to upgrade an installed service:
+
+```sh
 ~/.cargo/bin/afterglow-agave version
 # To upgrade the service: it runs a root-owned copy, not the one in your home.
 sudo install -o root -g root -m 0755 ~/.cargo/bin/afterglow-agave /usr/local/bin/afterglow-agave
@@ -966,6 +973,19 @@ pinned Firedancer commit (no link), shellcheck on the scripts, both
 `install.sh --dry-run`s and `systemd-analyze verify` on the units.
 
 ## Deploying the services
+
+The sidecar is released to crates.io and as a GitHub tag, from the same commit.
+Set the new version in the root `Cargo.toml` (the package version and the four
+`afterglow*` dependencies), commit, tag it `sidecar-vX.Y.Z`, and from a clean
+checkout of the tag publish the six crates together (cargo orders them):
+
+```sh
+cargo publish --locked -p afterglow-interface -p afterglow-client -p afterglow-core \
+  -p afterglow-sidecar -p afterglow-agave -p afterglow-firedancer
+```
+
+A published version cannot be replaced, only yanked. `afterglow` is someone
+else's crate, so `crates/afterglow` is published as `afterglow-interface`.
 
 The coordinator and the API are released and deployed separately, per network:
 see [`k8s/README.md`](k8s/README.md).

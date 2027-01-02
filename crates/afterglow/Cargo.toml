@@ -1,8 +1,10 @@
 [package]
-name = "afterglow"
+name = "afterglow-interface"
+description = "Accounts, messages and constants of the Afterglow program: post-quantum (Falcon-512) checkpoint finality for Solana. no_std, zero-copy."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [dev-dependencies]
 sha2 = "0.10"

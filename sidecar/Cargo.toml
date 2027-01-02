@@ -4,7 +4,7 @@ description = "Afterglow validator sidecar library: the signing loop, slot recor
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-publish = false
+repository.workspace = true
 
 [lib]
 path = "src/lib.rs"
@@ -19,9 +19,9 @@ firedancer = []
 testutil = ["dep:solana-slot-hashes", "dep:wincode"]
 
 [dependencies]
-afterglow = { path = "../crates/afterglow" }
-afterglow-client = { path = "../crates/afterglow-client" }
-afterglow-core = { path = "../crates/afterglow-core" }
+afterglow.workspace = true
+afterglow-client.workspace = true
+afterglow-core.workspace = true
 anyhow = "1"
 axum = "0.8"
 base64 = "0.22"
