@@ -415,6 +415,7 @@ where
     S: CheckpointSource,
     F: FnOnce(Arc<Metrics>) -> Result<S>,
 {
+    tracing::info!("{} {}", client.binary(), crate::VERSION);
     let vote = cfg.vote_pubkey()?;
     let falcon = FalconKeypair::load(&cfg.falcon_key)?;
     let genesis = parse_hash(&cfg.genesis_hash)?;

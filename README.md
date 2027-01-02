@@ -470,6 +470,12 @@ unit), e.g. `sudo -u afterglow ...`. A JSON key holds its public key inside the 
 these commands read the secret file; there is no separate public file to read
 as another user. A raw key with its `.pub` behaves as before.
 
+**Reporting a problem?** Include the output of `afterglow-agave version` (or
+`afterglow-firedancer version`), such as `afterglow-agave 0.1.0 (ce34794464
+2027-01-02)`: the version, commit and its date, with `modified` if it was built
+from uncommitted changes. `run` logs the same line first. A build without a git
+checkout says `unknown commit` unless `AFTERGLOW_COMMIT` was set for it.
+
 Both binaries have the same key commands; `afterglow-agave` is shown below,
 and `afterglow-firedancer` takes the same arguments. By hand, without
 `install.sh`:
