@@ -4,7 +4,7 @@ use afterglow::{
     cancel_message, recovery_message, register_message, reregister_message, reregister_ready,
     rotate_message, BLS_SIG_LEN, FALCON_KEY_DISC, FALCON_KEY_LEN, FALCON_PK_LEN, FALCON_SEED,
     FALCON_SIG_LEN, FK_BLS_RECOVERY, FK_BUMP, FK_COUNTER, FK_PENDING_EPOCH, FK_PENDING_HASH,
-    FK_PREPARED, FK_REGISTERED_SLOT, FK_VOTE, HINTS_LEN, PREPARED_LEN,
+    FK_PREPARED, FK_REGISTERED_SLOT, FK_VOTE, HINTS_LEN, PREPARED_LEN, ROTATE_COOLDOWN,
 };
 use pinocchio::{
     cpi::{Seed, Signer},
@@ -198,7 +198,9 @@ fn bump_counter(d: &mut [u8], counter: u64) {
 }
 
 /// Accounts: falcon_key (writable). Data: `new_pk[897] ‖ falcon_sig[666]`,
-/// signed by the current Falcon key.
+/// signed by the current Falcon key. Fails `TooEarly` within
+/// `ROTATE_COOLDOWN` slots of the current key's installation, however it was
+/// installed. `finish_reregister` has its own, longer delay.
 pub fn rotate(program_id: &Address, accounts: &mut [AccountView], data: &[u8]) -> ProgramResult {
     let [falcon_key, ..] = accounts else {
         return Err(ProgramError::NotEnoughAccountKeys);
@@ -208,6 +210,10 @@ pub fn rotate(program_id: &Address, accounts: &mut [AccountView], data: &[u8]) -
     }
     let (new_pk, sig) = data.split_at(FALCON_PK_LEN);
     let (vote, counter) = load_key(program_id, falcon_key)?;
+    let installed = le_u64(&falcon_key.try_borrow()?, FK_REGISTERED_SLOT);
+    if Clock::get()?.slot < installed.saturating_add(ROTATE_COOLDOWN) {
+        return Err(Error::TooEarly.into());
+    }
     let prepared = prepare_falcon(new_pk)?;
     let msg = rotate_message(
         program_id.as_array(),

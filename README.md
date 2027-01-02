@@ -109,7 +109,7 @@ that locks it ([lock prompt](#lock-prompt)).
 | Instruction | Authorized by | Effect |
 |---|---|---|
 | `register` | BLS key of the vote account | First registration; `bls_recovery = 1` |
-| `rotate` | Falcon signature, current key | Replace the key now; clears any pending re-registration |
+| `rotate` | Falcon signature, current key | Replace the key now, at most once per 10,000 slots (counted from when the current key was installed, registration included); clears any pending re-registration |
 | `request_reregister` | BLS key of the vote account | Start a delayed replacement (fails if `bls_recovery = 0`) |
 | `cancel_reregister` | Falcon signature, current key | Clear the pending request |
 | `finish_reregister` | anyone, from `pending_epoch + 3` | Install the key matching the pending hash; `counter` increases |
@@ -192,7 +192,10 @@ point sidecars at it; the program does not care.
    cranks do not fail. Verifying after finalization is allowed and adds
    signers. The batch that reaches 60% advances `Latest` if the slot is newer.
 4. `close`: once `Latest` has a newer slot, anyone can close a quorum; rent
-   returns to its opener. Registry accounts and `Latest` are never closed.
+   returns to its opener. It can never be opened again: `open`
+   refuses a slot at or below `Latest`'s. Until something newer is final, an
+   unfinished quorum stays open and can still finalize: `open` already checked
+   its bank hash. Registry accounts and `Latest` are never closed.
 
 Several quorums can exist for one slot (different messages). With a 60%
 threshold two can both finalize only if more than 20% of stake equivocated.
