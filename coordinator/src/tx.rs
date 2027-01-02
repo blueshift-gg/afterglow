@@ -264,6 +264,37 @@ impl TxCache {
     }
 }
 
+/// What the cluster would do with a TXv1 of `ixs` paid by `payer`, without
+/// sending it.
+pub async fn simulate(
+    state: &State,
+    chain: &impl Chain,
+    payer: &Payer,
+    ixs: &[Instruction],
+    cu_limit: u32,
+) -> Result<TxStatus> {
+    let (blockhash, _) = state.txs.blockhash(chain).await?;
+    chain
+        .simulate_v1(build(payer, ixs, blockhash, cu_limit)?)
+        .await
+}
+
+fn build(
+    payer: &Payer,
+    ixs: &[Instruction],
+    blockhash: [u8; 32],
+    cu_limit: u32,
+) -> Result<Vec<u8>> {
+    Ok(build_v1(
+        &payer.keypair,
+        ixs,
+        Hash::new_from_array(blockhash),
+        cu_limit,
+        DEFAULT_LOADED_DATA_LIMIT,
+        payer.priority_fee,
+    )?)
+}
+
 /// Builds a TXv1 of `ixs` paid by `payer`, sends it, and resends the same
 /// bytes every `resend_every` until it is confirmed, fails, or can no longer
 /// land. `Err` is a transport failure before the first send went out.
@@ -275,16 +306,7 @@ pub async fn send(
     cu_limit: u32,
 ) -> Result<Sent> {
     let txs = &state.txs;
-    let build = |blockhash| {
-        build_v1(
-            &payer.keypair,
-            ixs,
-            Hash::new_from_array(blockhash),
-            cu_limit,
-            DEFAULT_LOADED_DATA_LIMIT,
-            payer.priority_fee,
-        )
-    };
+    let build = |blockhash| build(payer, ixs, blockhash, cu_limit);
     let (blockhash, mut last_valid) = txs.blockhash(chain).await?;
     let mut tx = build(blockhash)?;
     if !txs.first_send(signature_of(&tx)) {

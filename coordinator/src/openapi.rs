@@ -283,14 +283,17 @@ fn post_registration() {}
 /// `PendingMismatch` (finish with a key other than the pending one),
 /// `RecoveryDisabled` (request while BLS recovery is off) and `TooEarly`
 /// (finish before the re-registration delay of two full epochs has passed, or
-/// request when one is already pending from this epoch). Then it sends the
-/// transaction with its payer, as `/v1/registrations` does, with the same
+/// request when one is already pending from this epoch). It then simulates the
+/// transaction: 422 `TooEarly` for a rotation within 10,000 slots of the last
+/// key change (registration included), `TransactionFailed` for anything else the
+/// program refuses, neither using the allowance. Then it sends the transaction with its payer, as `/v1/registrations` does, with the same
 /// per-IP and global rate limits and the same 202 body.
 ///
 /// **Allowance.** One BLS-authorized and one Falcon-signed paid submission per
 /// vote per epoch. `finish_reregister` and `request_reregister` use the BLS
-/// allowance; `rotate`, `set_bls_recovery` and `cancel_reregister` the Falcon
-/// one. The allowance is released when the transaction is not confirmed or
+/// allowance; `set_bls_recovery` and `cancel_reregister` the Falcon one.
+/// `rotate` has none: the program limits it, and one at a time is submitted per
+/// vote (429 `RateLimited`). The allowance is released when the transaction is not confirmed or
 /// cannot be sent, and stays used when it fails onchain (422
 /// `TransactionFailed`).
 #[utoipa::path(post, path = "/v1/key-actions", tag = "sidecar",

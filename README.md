@@ -496,11 +496,13 @@ afterglow-agave run --config /etc/afterglow/agave.toml
 The coordinator only registers votes in the current epoch's stake set (404
 `NotStaked` otherwise). Per vote per epoch it submits at most one
 BLS-authorized transaction (`register`, `request_reregister`, and the
-`finish_reregister` that completes one) and one Falcon-signed key action
-(429 `EpochLimit`), so registering and then disabling BLS recovery in the
-same epoch works, and nothing the BLS key signs can use up the Falcon key's
-allowance. A transaction the program rejects uses the allowance up (the
-payer paid for it); one that was never confirmed does not.
+`finish_reregister` that completes one) and one `set_bls_recovery` or
+`cancel_reregister` (429 `EpochLimit`). `rotate` is only limited by the program,
+once per 10,000 slots (422 `TooEarly`). So registering and then disabling BLS
+recovery in the same epoch works, and nothing the BLS key signs can use up the Falcon key's
+allowance. Each transaction is simulated first, so one the program would reject
+costs nothing; one that still fails onchain uses the allowance up (the payer
+paid for it), and one that was never confirmed does not.
 
 Key commands, all signed by the current Falcon key and submitted through the
 coordinator (they read the `FalconKey` counter over `--rpc` and refuse to sign if

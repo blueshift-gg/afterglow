@@ -2,12 +2,13 @@
 //! validators' behalf.
 //!
 //! Paid submissions are only for votes in the current stake set, at most one
-//! BLS-authorized and one Falcon-signed per vote per epoch (one that fails or
-//! is not confirmed gives the allowance back), within a per-IP and a global
-//! rate. Everything the program checks is checked here
+//! BLS-authorized and one Falcon-signed per vote per epoch (one that is
+//! refused or not confirmed gives the allowance back), within a per-IP and a
+//! global rate. Key rotations are as frequent as the program allows, no less:
+//! anyone can send one without us. Everything the program checks is checked here
 //! first (BLS and Falcon signatures, BLS hints, key state, re-registration
-//! delay), so a request the program would reject costs no fee and cannot
-//! use up the vote's allowance. The global token is taken last, right
+//! delay), and the transaction is then simulated, so a request the program
+//! would reject costs no fee and cannot use up the vote's allowance. The global token is taken last, right
 //! before sending, so refused requests don't spend it.
 
 use std::str::FromStr;
@@ -25,9 +26,9 @@ use solana_instruction::Instruction;
 use solana_pubkey::Pubkey;
 use solana_signature::Signature;
 
-use crate::chain::{Chain, FalconKeyInfo};
+use crate::chain::{Chain, FalconKeyInfo, TxStatus};
 use crate::state::{Auth, Inner, State};
-use crate::tx::{send, Payer, Sent};
+use crate::tx::{send, simulate, Payer, Sent};
 use crate::verify::{bls_valid, falcon_valid, prepare_falcon};
 
 /// Why a paid submission was refused. `code()` is the wire code.
@@ -53,9 +54,10 @@ pub enum PaidReject {
     NoPending,
     /// `finish_reregister` with a key other than the pending one.
     PendingMismatch,
-    /// `finish_reregister` before the re-registration delay has passed.
+    /// `finish_reregister` before the re-registration delay has passed, or
+    /// `rotate` too soon after the last key change.
     TooEarly,
-    /// The program rejected the transaction.
+    /// The program rejected the transaction, simulated or sent.
     TransactionFailed,
     RateLimited,
     /// This vote already had a submission with this authorization this epoch.
@@ -177,16 +179,24 @@ async fn check_bls(
 /// the RPC reads and signature checks too, so a refused vote costs nothing.
 fn allowance_left(g: &Inner, who: (Pubkey, Auth), epoch: u64) -> Result<(), PaidReject> {
     if g.paid.get(&who) == Some(&epoch) {
-        return Err(PaidReject::EpochLimit);
+        return Err(match who.1 {
+            // Another rotation of this key is being submitted.
+            Auth::Rotate => PaidReject::RateLimited,
+            Auth::Bls | Auth::Falcon => PaidReject::EpochLimit,
+        });
     }
     Ok(())
 }
 
-/// Sends `ixs`, using up the `(vote, authorization)` allowance `who` for
+/// The program's `TooEarly`.
+const TOO_EARLY: u32 = 12;
+
+/// Simulates `ixs`, then sends them, using up the `(vote, authorization)` allowance `who` for
 /// `epoch` unless the transaction is not confirmed or cannot be sent. One
 /// that fails onchain cost the payer its fee, so it uses the allowance up:
 /// otherwise a vote could race its own action onchain and make the payer
-/// pay for a failing copy every second.
+/// pay for a failing copy every second. A rotation only holds its allowance
+/// until it has ended: the next one is the program's to refuse.
 async fn submit(
     state: &State,
     chain: &impl Chain,
@@ -208,11 +218,29 @@ async fn submit(
             g.paid.remove(&who);
         }
     };
+    match simulate(state, chain, payer, ixs, cu_limit).await {
+        Ok(TxStatus::Failed(code)) => {
+            release();
+            return Err(match code {
+                Some(TOO_EARLY) => PaidReject::TooEarly,
+                _ => PaidReject::TransactionFailed,
+            });
+        }
+        Ok(_) => {}
+        Err(e) => {
+            release();
+            return Err(unavailable(e));
+        }
+    }
     if !state.paid_limiter.try_take(&(), Instant::now()) {
         release();
         return Err(PaidReject::RateLimited);
     }
-    match send(state, chain, payer, ixs, cu_limit).await {
+    let sent = send(state, chain, payer, ixs, cu_limit).await;
+    if who.1 == Auth::Rotate {
+        release();
+    }
+    match sent {
         Ok(Sent::Ok(signature)) => Ok(Submitted {
             signature,
             confirmed: true,
@@ -273,9 +301,8 @@ impl Action {
     /// Whose allowance the action uses.
     fn auth(&self) -> Auth {
         match self {
-            Action::Rotate(..) | Action::SetBlsRecovery(..) | Action::CancelReregister(..) => {
-                Auth::Falcon
-            }
+            Action::Rotate(..) => Auth::Rotate,
+            Action::SetBlsRecovery(..) | Action::CancelReregister(..) => Auth::Falcon,
             Action::FinishReregister(..) | Action::RequestReregister(..) => Auth::Bls,
         }
     }

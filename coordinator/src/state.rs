@@ -173,8 +173,11 @@ pub enum Auth {
     /// `register`, `request_reregister`, and the permissionless
     /// `finish_reregister` that completes one.
     Bls,
-    /// `rotate`, `cancel_reregister`, `set_bls_recovery`.
+    /// `cancel_reregister`, `set_bls_recovery`.
     Falcon,
+    /// `rotate`. The program limits how often a key changes, so this is only
+    /// held while one is being submitted.
+    Rotate,
 }
 
 /// A quorum account this coordinator opened.

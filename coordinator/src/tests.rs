@@ -2056,8 +2056,8 @@ async fn registration_endpoint_rejects_unstaked_and_second_per_epoch() {
         Some(crate::chain::TxStatus::Ok)
     );
 
-    // One BLS-authorized and one Falcon-signed submission per vote per
-    // epoch: registering does not use up the Falcon key's allowance.
+    // Only the program limits rotations: registering uses no allowance of
+    // theirs.
     let (new_pk, new_sk) = falcon_pubkey();
     let rotate = |sk: &SecretKey, counter| KeyActionPost {
         vote: vote.to_string(),
@@ -2067,18 +2067,19 @@ async fn registration_endpoint_rejects_unstaked_and_second_per_epoch() {
         },
     };
     let ka = "/v1/key-actions";
-    let (s, body) = call(&r, paid_req(ka, &rotate(&sk, 1))).await;
+    // The program refuses to rotate a key this new: found by simulating, so
+    // nothing is sent and the request works later.
+    let rotation = rotate(&sk, 1);
+    expect(&r, paid_req(ka, &rotation), unprocessable, "TooEarly").await;
+    move_to_epoch(&app, &vals, 2);
+    let (s, body) = call(&r, paid_req(ka, &rotation)).await;
     assert_eq!(s, StatusCode::ACCEPTED, "{body}");
-    expect(
-        &r,
-        paid_req(ka, &rotate(&new_sk, 2)),
-        StatusCode::TOO_MANY_REQUESTS,
-        "EpochLimit",
-    )
-    .await;
+    let again = paid_req(ka, &rotate(&new_sk, 2));
+    expect(&r, again, unprocessable, "TooEarly").await;
+    assert_eq!(app.chain.with(|c| c.sends), 2);
     // That spent the second global token: the next valid one is refused,
     // and keeps its allowance.
-    move_to_epoch(&app, &vals, 1);
+    move_to_epoch(&app, &vals, 4);
     expect(
         &r,
         paid_req(ka, &rotate(&new_sk, 2)),
@@ -2087,7 +2088,7 @@ async fn registration_endpoint_rejects_unstaked_and_second_per_epoch() {
     )
     .await;
     let paid = app.state.lock().paid.clone();
-    assert!(!paid.contains_key(&(vote, Auth::Falcon)), "{paid:?}");
+    assert!(!paid.contains_key(&(vote, Auth::Rotate)), "{paid:?}");
 }
 
 /// Refuses a vote that races its own action onchain to make the payer pay
@@ -2097,6 +2098,7 @@ async fn key_action_endpoint_checks_signatures_and_failed_ones_use_the_allowance
     let e = Env::new(&[3, 1, 1, 1]);
     e.chain.with(|c| c.falcon_keys.remove(&e.vals[2].vote));
     let (r, app, vals) = paid_app(e, Some(payer()));
+    move_to_epoch(&app, &vals, 1); // the keys are old enough to rotate
     let path = "/v1/key-actions";
     let (new_pk, new_sk) = falcon_pubkey();
     let rotate = |v: &Val, sk: &SecretKey, counter| KeyActionPost {
@@ -2132,14 +2134,27 @@ async fn key_action_endpoint_checks_signatures_and_failed_ones_use_the_allowance
         vec![vec![ROTATE]]
     );
     assert_eq!(app.chain.with(|c| c.falcon_keys[&vals[0].vote].1), 1);
-    // A valid second action this epoch (new key, new counter).
+    // Not again until the program allows it, which costs no fee to learn; the
+    // key's other actions have their own allowance.
     expect(
         &r,
         paid_req(path, &rotate(&vals[0], &new_sk, 1)),
-        StatusCode::TOO_MANY_REQUESTS,
-        "EpochLimit",
+        unprocessable,
+        "TooEarly",
     )
     .await;
+    assert_eq!(app.chain.with(|c| c.sends), 1);
+    // While one is being submitted, a copy is not paid for too.
+    let busy = (vals[3].vote, Auth::Rotate);
+    app.state.lock().paid.insert(busy, 1);
+    expect(
+        &r,
+        paid_req(path, &rotate(&vals[3], &vals[3].sk, 0)),
+        StatusCode::TOO_MANY_REQUESTS,
+        "RateLimited",
+    )
+    .await;
+    app.state.lock().paid.remove(&busy);
 
     // A transaction the program rejects cost the payer its fee: it uses
     // the allowance up, or a vote could make the payer pay every second.
