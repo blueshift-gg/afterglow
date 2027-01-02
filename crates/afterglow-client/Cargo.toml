@@ -4,7 +4,7 @@ description = "Sidecar client for Afterglow: instruction builders, registration 
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-publish = false
+repository.workspace = true
 
 [features]
 # Derives `utoipa::ToSchema` for `SignedRegistration` (the coordinator's OpenAPI document).
@@ -18,7 +18,7 @@ ctgrind = []
 utoipa = { version = "6", optional = true }
 bs58 = "0.5"
 hex = "0.4"
-afterglow = { path = "../afterglow" }
+afterglow.workspace = true
 solana-bls = { workspace = true }
 pqcrypto-falcon = "0.4"
 pqcrypto-traits = "0.3"

@@ -22,6 +22,12 @@ use crate::signer::FalconKeypair;
 /// (or none: the current one) gets `<key name>.json`; anything else is the
 /// file's exact path. Never overwrites. Returns the path written.
 pub fn keygen(out: Option<&Path>) -> Result<PathBuf> {
+    let path = new_key(out)?;
+    println!("{}", path.display());
+    Ok(path)
+}
+
+pub(crate) fn new_key(out: Option<&Path>) -> Result<PathBuf> {
     use pqcrypto_traits::sign::SecretKey as _;
     let kp = FalconKeypair::generate();
     let dir = out.unwrap_or(Path::new("."));
@@ -31,7 +37,6 @@ pub fn keygen(out: Option<&Path>) -> Result<PathBuf> {
         dir.to_path_buf()
     };
     crate::keyfile::write_json_secret(&path, kp.secret.as_bytes())?;
-    println!("{}", path.display());
     Ok(path)
 }
 
@@ -100,6 +105,14 @@ pub struct FalconKeyState {
 
 /// Fetch and parse `vote`'s `FalconKey` account.
 pub async fn fetch_falcon_key(rpc: &str, vote: &Pubkey) -> Result<FalconKeyState> {
+    find_falcon_key(rpc, vote).await?.with_context(|| {
+        let addr = afterglow_client::ix::falcon_key_address(vote);
+        format!("no FalconKey account {addr} for vote {vote}: register first")
+    })
+}
+
+/// [`fetch_falcon_key`], with `None` if `vote` has none.
+pub(crate) async fn find_falcon_key(rpc: &str, vote: &Pubkey) -> Result<Option<FalconKeyState>> {
     let addr = afterglow_client::ix::falcon_key_address(vote);
     let v = rpc_call(
         rpc,
@@ -109,7 +122,7 @@ pub async fn fetch_falcon_key(rpc: &str, vote: &Pubkey) -> Result<FalconKeyState
     .await?;
     let acct = &v["value"];
     if acct.is_null() {
-        bail!("no FalconKey account {addr} for vote {vote}: register first");
+        return Ok(None);
     }
     let owner = parse_hash(acct["owner"].as_str().context("account owner")?)?;
     let data = B64
@@ -120,14 +133,14 @@ pub async fn fetch_falcon_key(rpc: &str, vote: &Pubkey) -> Result<FalconKeyState
     if fk.vote() != &vote.to_bytes() {
         bail!("{addr} belongs to a different vote account");
     }
-    Ok(FalconKeyState {
+    Ok(Some(FalconKeyState {
         counter: fk.counter(),
         prepared_key: *fk.prepared_key(),
         bls_recovery: fk.bls_recovery(),
         pending_key_hash: fk.pending_key_hash().copied(),
         pending_epoch: fk.pending_epoch(),
         registered_slot: fk.registered_slot(),
-    })
+    }))
 }
 
 /// `status --config <path>`: the vote's onchain Falcon key state, against
@@ -421,7 +434,11 @@ fn http(secs: u64) -> reqwest::Client {
 }
 
 /// POST `body` as JSON to `<coordinator><path>`; the response body on 2xx.
-async fn post_json(coordinator: &str, path: &str, body: &impl serde::Serialize) -> Result<String> {
+pub(crate) async fn post_json(
+    coordinator: &str,
+    path: &str,
+    body: &impl serde::Serialize,
+) -> Result<String> {
     let url = format!("{}{path}", coordinator.trim_end_matches('/'));
     // The coordinator answers once the transaction is confirmed or given up on.
     let r = http(90)

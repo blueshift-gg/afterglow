@@ -55,7 +55,22 @@ impl Client {
         }
     }
 
-    /// Where the binary looks for its config unless given `--config`.
+    /// The config to use without `--config`: `<client>.toml` in the current
+    /// directory, as `init` writes it, or else [`Client::default_config`].
+    /// One that belongs to another user is not picked up: whoever can put a
+    /// file in a shared directory would choose what gets signed.
+    pub fn find_config(self) -> PathBuf {
+        use std::os::unix::fs::MetadataExt;
+        let here = PathBuf::from(format!("{}.toml", self.name()));
+        let ours = std::fs::metadata(&here).is_ok_and(|m| m.uid() == unsafe { libc::geteuid() });
+        if ours {
+            here
+        } else {
+            self.default_config().into()
+        }
+    }
+
+    /// Where the service's config is.
     pub fn default_config(self) -> &'static str {
         match self {
             Client::Agave => "/etc/afterglow/agave.toml",

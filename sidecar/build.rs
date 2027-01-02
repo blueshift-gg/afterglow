@@ -16,6 +16,12 @@ const SOURCES: [&str; 6] = [
 
 fn main() {
     println!("cargo:rerun-if-env-changed=AFTERGLOW_COMMIT");
+    // Only in a crate from crates.io, where there is no workspace around it.
+    let packaged = std::fs::read_to_string(".cargo_vcs_info.json").ok();
+    if let Some(info) = packaged {
+        println!("cargo:rerun-if-changed=.cargo_vcs_info.json");
+        return version(packaged_commit(&info));
+    }
     for s in SOURCES {
         println!("cargo:rerun-if-changed=../{s}");
     }
@@ -28,16 +34,37 @@ fn main() {
             }
         }
     }
+    version(commit());
+}
+
+fn version(commit: Option<String>) {
     // Set by whoever builds without a checkout (a source archive, Docker).
     let commit = std::env::var("AFTERGLOW_COMMIT")
         .ok()
         .filter(|c| !c.is_empty())
-        .or_else(commit)
+        .or(commit)
         .unwrap_or_else(|| "unknown commit".into());
     println!(
         "cargo:rustc-env=AFTERGLOW_VERSION={} ({commit})",
         std::env::var("CARGO_PKG_VERSION").unwrap()
     );
+}
+
+/// The commit `cargo package` recorded: `{"git": {"sha1": "…", "dirty": true}}`,
+/// `dirty` only if it was.
+fn packaged_commit(info: &str) -> Option<String> {
+    let hash = info
+        .split("\"sha1\"")
+        .nth(1)?
+        .split('"')
+        .nth(1)?
+        .get(..10)?;
+    let modified = if info.contains("\"dirty\": true") {
+        ", modified"
+    } else {
+        ""
+    };
+    Some(format!("{hash}{modified}"))
 }
 
 /// `<hash> <date>`, and whether the sources differ from it.

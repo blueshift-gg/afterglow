@@ -15,8 +15,8 @@ name = "afterglow-api"
 path = "src/main.rs"
 
 [dependencies]
-afterglow = { path = "../crates/afterglow" }
-afterglow-core = { path = "../crates/afterglow-core", features = ["openapi"] }
+afterglow.workspace = true
+afterglow-core = { workspace = true, features = ["openapi"] }
 anyhow = "1"
 async-trait = "0.1"
 axum = "0.8"
@@ -41,7 +41,7 @@ utoipa = "6"
 utoipa-swagger-ui = { version = "10", features = ["axum", "vendored"] }
 
 [dev-dependencies]
-afterglow-client = { path = "../crates/afterglow-client" }
+afterglow-client.workspace = true
 http-body-util = "0.1"
 solana-instruction = "4"
 solana-message = "5"
