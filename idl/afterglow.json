@@ -479,7 +479,11 @@
             "isOptional": false,
             "docs": [
               "The vote account (VoteStateV4 with a BLS key)."
-            ]
+            ],
+            "display": {
+              "kind": "instructionAccountDisplayNode",
+              "label": "Vote Account"
+            }
           },
           {
             "kind": "instructionAccountNode",
@@ -503,6 +507,10 @@
                   }
                 }
               ]
+            },
+            "display": {
+              "kind": "instructionAccountDisplayNode",
+              "label": "Falcon Key Account"
             }
           },
           {
@@ -515,6 +523,10 @@
               "kind": "publicKeyValueNode",
               "publicKey": "11111111111111111111111111111111",
               "identifier": "systemProgram"
+            },
+            "display": {
+              "kind": "instructionAccountDisplayNode",
+              "skip": "always"
             }
           }
         ],
@@ -531,6 +543,10 @@
             "defaultValue": {
               "kind": "numberValueNode",
               "number": 0
+            },
+            "display": {
+              "kind": "structFieldDisplayNode",
+              "skip": "always"
             }
           },
           {
@@ -545,6 +561,10 @@
               "type": {
                 "kind": "bytesTypeNode"
               }
+            },
+            "display": {
+              "kind": "structFieldDisplayNode",
+              "label": "Falcon Public Key"
             }
           },
           {
@@ -559,6 +579,10 @@
               "type": {
                 "kind": "bytesTypeNode"
               }
+            },
+            "display": {
+              "kind": "structFieldDisplayNode",
+              "skip": "always"
             }
           },
           {
@@ -573,6 +597,10 @@
               "type": {
                 "kind": "bytesTypeNode"
               }
+            },
+            "display": {
+              "kind": "structFieldDisplayNode",
+              "skip": "always"
             }
           }
         ],
@@ -582,7 +610,12 @@
             "name": "discriminator",
             "offset": 0
           }
-        ]
+        ],
+        "display": {
+          "kind": "instructionDisplayNode",
+          "intent": "Register Falcon key",
+          "interpolatedIntent": "Register a Falcon key for vote account ${accounts.vote}"
+        }
       },
       {
         "kind": "instructionNode",
@@ -598,7 +631,11 @@
             "name": "falconKey",
             "isWritable": true,
             "isSigner": false,
-            "isOptional": false
+            "isOptional": false,
+            "display": {
+              "kind": "instructionAccountDisplayNode",
+              "label": "Falcon Key Account"
+            }
           }
         ],
         "arguments": [
@@ -614,6 +651,10 @@
             "defaultValue": {
               "kind": "numberValueNode",
               "number": 1
+            },
+            "display": {
+              "kind": "structFieldDisplayNode",
+              "skip": "always"
             }
           },
           {
@@ -625,6 +666,10 @@
               "type": {
                 "kind": "bytesTypeNode"
               }
+            },
+            "display": {
+              "kind": "structFieldDisplayNode",
+              "label": "New Falcon Public Key"
             }
           },
           {
@@ -639,6 +684,10 @@
               "type": {
                 "kind": "bytesTypeNode"
               }
+            },
+            "display": {
+              "kind": "structFieldDisplayNode",
+              "skip": "always"
             }
           }
         ],
@@ -648,7 +697,12 @@
             "name": "discriminator",
             "offset": 0
           }
-        ]
+        ],
+        "display": {
+          "kind": "instructionDisplayNode",
+          "intent": "Replace Falcon key",
+          "interpolatedIntent": "Replace the Falcon key held by ${accounts.falconKey}"
+        }
       },
       {
         "kind": "instructionNode",
@@ -682,6 +736,10 @@
                   }
                 }
               ]
+            },
+            "display": {
+              "kind": "instructionAccountDisplayNode",
+              "label": "Falcon Key Account"
             }
           },
           {
@@ -689,7 +747,11 @@
             "name": "vote",
             "isWritable": false,
             "isSigner": false,
-            "isOptional": false
+            "isOptional": false,
+            "display": {
+              "kind": "instructionAccountDisplayNode",
+              "label": "Vote Account"
+            }
           }
         ],
         "arguments": [
@@ -705,6 +767,10 @@
             "defaultValue": {
               "kind": "numberValueNode",
               "number": 2
+            },
+            "display": {
+              "kind": "structFieldDisplayNode",
+              "skip": "always"
             }
           },
           {
@@ -719,6 +785,10 @@
               "type": {
                 "kind": "bytesTypeNode"
               }
+            },
+            "display": {
+              "kind": "structFieldDisplayNode",
+              "label": "New Key Hash (SHA-256)"
             }
           },
           {
@@ -730,6 +800,10 @@
               "type": {
                 "kind": "bytesTypeNode"
               }
+            },
+            "display": {
+              "kind": "structFieldDisplayNode",
+              "skip": "always"
             }
           },
           {
@@ -744,6 +818,10 @@
               "type": {
                 "kind": "bytesTypeNode"
               }
+            },
+            "display": {
+              "kind": "structFieldDisplayNode",
+              "skip": "always"
             }
           }
         ],
@@ -753,7 +831,12 @@
             "name": "discriminator",
             "offset": 0
           }
-        ]
+        ],
+        "display": {
+          "kind": "instructionDisplayNode",
+          "intent": "Request Falcon key recovery",
+          "interpolatedIntent": "Request a new Falcon key for vote account ${accounts.vote}"
+        }
       },
       {
         "kind": "instructionNode",
@@ -769,7 +852,11 @@
             "name": "falconKey",
             "isWritable": true,
             "isSigner": false,
-            "isOptional": false
+            "isOptional": false,
+            "display": {
+              "kind": "instructionAccountDisplayNode",
+              "label": "Falcon Key Account"
+            }
           }
         ],
         "arguments": [
@@ -785,6 +872,10 @@
             "defaultValue": {
               "kind": "numberValueNode",
               "number": 3
+            },
+            "display": {
+              "kind": "structFieldDisplayNode",
+              "skip": "always"
             }
           },
           {
@@ -796,6 +887,10 @@
               "type": {
                 "kind": "bytesTypeNode"
               }
+            },
+            "display": {
+              "kind": "structFieldDisplayNode",
+              "skip": "always"
             }
           }
         ],
@@ -805,7 +900,12 @@
             "name": "discriminator",
             "offset": 0
           }
-        ]
+        ],
+        "display": {
+          "kind": "instructionDisplayNode",
+          "intent": "Cancel Falcon key recovery",
+          "interpolatedIntent": "Cancel the Falcon key recovery pending on ${accounts.falconKey}"
+        }
       },
       {
         "kind": "instructionNode",
@@ -821,7 +921,11 @@
             "name": "falconKey",
             "isWritable": true,
             "isSigner": false,
-            "isOptional": false
+            "isOptional": false,
+            "display": {
+              "kind": "instructionAccountDisplayNode",
+              "label": "Falcon Key Account"
+            }
           }
         ],
         "arguments": [
@@ -837,6 +941,10 @@
             "defaultValue": {
               "kind": "numberValueNode",
               "number": 4
+            },
+            "display": {
+              "kind": "structFieldDisplayNode",
+              "skip": "always"
             }
           },
           {
@@ -848,6 +956,10 @@
               "type": {
                 "kind": "bytesTypeNode"
               }
+            },
+            "display": {
+              "kind": "structFieldDisplayNode",
+              "label": "New Falcon Public Key"
             }
           }
         ],
@@ -857,7 +969,12 @@
             "name": "discriminator",
             "offset": 0
           }
-        ]
+        ],
+        "display": {
+          "kind": "instructionDisplayNode",
+          "intent": "Finish Falcon key recovery",
+          "interpolatedIntent": "Install the requested new Falcon key in ${accounts.falconKey}"
+        }
       },
       {
         "kind": "instructionNode",
@@ -874,7 +991,11 @@
             "name": "falconKey",
             "isWritable": true,
             "isSigner": false,
-            "isOptional": false
+            "isOptional": false,
+            "display": {
+              "kind": "instructionAccountDisplayNode",
+              "label": "Falcon Key Account"
+            }
           }
         ],
         "arguments": [
@@ -890,6 +1011,10 @@
             "defaultValue": {
               "kind": "numberValueNode",
               "number": 5
+            },
+            "display": {
+              "kind": "structFieldDisplayNode",
+              "skip": "always"
             }
           },
           {
@@ -902,6 +1027,10 @@
                 "format": "u8",
                 "endian": "le"
               }
+            },
+            "display": {
+              "kind": "structFieldDisplayNode",
+              "label": "BLS Recovery Enabled"
             }
           },
           {
@@ -913,6 +1042,10 @@
               "type": {
                 "kind": "bytesTypeNode"
               }
+            },
+            "display": {
+              "kind": "structFieldDisplayNode",
+              "skip": "always"
             }
           }
         ],
@@ -922,7 +1055,12 @@
             "name": "discriminator",
             "offset": 0
           }
-        ]
+        ],
+        "display": {
+          "kind": "instructionDisplayNode",
+          "intent": "Set BLS recovery",
+          "interpolatedIntent": "Set BLS recovery to ${data.enabled} for Falcon key account ${accounts.falconKey}"
+        }
       },
       {
         "kind": "instructionNode",
@@ -966,6 +1104,10 @@
             "defaultValue": {
               "kind": "publicKeyValueNode",
               "publicKey": "9rWmn3hLqDRk1o336UPsqCi7hsBys2mAdRcDtMPWDQVa"
+            },
+            "display": {
+              "kind": "instructionAccountDisplayNode",
+              "label": "Epoch Stakes"
             }
           },
           {
@@ -980,6 +1122,10 @@
                 "kind": "pdaLinkNode",
                 "name": "latest"
               }
+            },
+            "display": {
+              "kind": "instructionAccountDisplayNode",
+              "label": "Latest Checkpoint"
             }
           },
           {
@@ -992,6 +1138,10 @@
               "kind": "publicKeyValueNode",
               "publicKey": "11111111111111111111111111111111",
               "identifier": "systemProgram"
+            },
+            "display": {
+              "kind": "instructionAccountDisplayNode",
+              "skip": "always"
             }
           }
         ],
@@ -1008,6 +1158,10 @@
             "defaultValue": {
               "kind": "numberValueNode",
               "number": 6
+            },
+            "display": {
+              "kind": "structFieldDisplayNode",
+              "skip": "always"
             }
           },
           {
@@ -1022,6 +1176,10 @@
               "type": {
                 "kind": "bytesTypeNode"
               }
+            },
+            "display": {
+              "kind": "structFieldDisplayNode",
+              "label": "Checkpoint Message"
             }
           }
         ],
@@ -1031,7 +1189,12 @@
             "name": "discriminator",
             "offset": 0
           }
-        ]
+        ],
+        "display": {
+          "kind": "instructionDisplayNode",
+          "intent": "Open checkpoint quorum",
+          "interpolatedIntent": "Open checkpoint quorum ${accounts.quorum}, paid by ${accounts.payer}"
+        }
       },
       {
         "kind": "instructionNode",
@@ -1061,7 +1224,11 @@
             "isOptional": false,
             "docs": [
               "Epoch-stakes current or previous holding the quorum epoch and total stake (previous after a rotation)."
-            ]
+            ],
+            "display": {
+              "kind": "instructionAccountDisplayNode",
+              "label": "Epoch Stakes"
+            }
           },
           {
             "kind": "instructionAccountNode",
@@ -1075,6 +1242,10 @@
                 "kind": "pdaLinkNode",
                 "name": "latest"
               }
+            },
+            "display": {
+              "kind": "instructionAccountDisplayNode",
+              "label": "Latest Checkpoint"
             }
           },
           {
@@ -1089,6 +1260,10 @@
                 "kind": "pdaLinkNode",
                 "name": "eventAuthority"
               }
+            },
+            "display": {
+              "kind": "instructionAccountDisplayNode",
+              "skip": "always"
             }
           },
           {
@@ -1104,6 +1279,10 @@
               "kind": "publicKeyValueNode",
               "publicKey": "Afterg1owgMvi2UpoXsuQUsFYPEXR7MXJQfv3T5B1xGQ",
               "identifier": "afterglow"
+            },
+            "display": {
+              "kind": "instructionAccountDisplayNode",
+              "skip": "always"
             }
           }
         ],
@@ -1120,6 +1299,10 @@
             "defaultValue": {
               "kind": "numberValueNode",
               "number": 7
+            },
+            "display": {
+              "kind": "structFieldDisplayNode",
+              "skip": "always"
             }
           },
           {
@@ -1161,6 +1344,10 @@
               "count": {
                 "kind": "remainderCountNode"
               }
+            },
+            "display": {
+              "kind": "structFieldDisplayNode",
+              "skip": "always"
             }
           }
         ],
@@ -1170,7 +1357,12 @@
             "name": "discriminator",
             "offset": 0
           }
-        ]
+        ],
+        "display": {
+          "kind": "instructionDisplayNode",
+          "intent": "Add checkpoint signatures",
+          "interpolatedIntent": "Verify validator signatures for checkpoint quorum ${accounts.quorum}"
+        }
       },
       {
         "kind": "instructionNode",
@@ -1193,7 +1385,11 @@
             "name": "opener",
             "isWritable": true,
             "isSigner": false,
-            "isOptional": false
+            "isOptional": false,
+            "display": {
+              "kind": "instructionAccountDisplayNode",
+              "label": "Rent Returned To"
+            }
           },
           {
             "kind": "instructionAccountNode",
@@ -1207,6 +1403,10 @@
                 "kind": "pdaLinkNode",
                 "name": "latest"
               }
+            },
+            "display": {
+              "kind": "instructionAccountDisplayNode",
+              "label": "Latest Checkpoint"
             }
           }
         ],
@@ -1223,6 +1423,10 @@
             "defaultValue": {
               "kind": "numberValueNode",
               "number": 8
+            },
+            "display": {
+              "kind": "structFieldDisplayNode",
+              "skip": "always"
             }
           }
         ],
@@ -1232,7 +1436,12 @@
             "name": "discriminator",
             "offset": 0
           }
-        ]
+        ],
+        "display": {
+          "kind": "instructionDisplayNode",
+          "intent": "Close checkpoint quorum",
+          "interpolatedIntent": "Close checkpoint quorum ${accounts.quorum} and return its rent to ${accounts.opener}"
+        }
       },
       {
         "kind": "instructionNode",
@@ -1261,6 +1470,10 @@
                 "kind": "pdaLinkNode",
                 "name": "latest"
               }
+            },
+            "display": {
+              "kind": "instructionAccountDisplayNode",
+              "label": "Latest Checkpoint"
             }
           },
           {
@@ -1273,6 +1486,10 @@
               "kind": "publicKeyValueNode",
               "publicKey": "11111111111111111111111111111111",
               "identifier": "systemProgram"
+            },
+            "display": {
+              "kind": "instructionAccountDisplayNode",
+              "skip": "always"
             }
           }
         ],
@@ -1289,6 +1506,10 @@
             "defaultValue": {
               "kind": "numberValueNode",
               "number": 9
+            },
+            "display": {
+              "kind": "structFieldDisplayNode",
+              "skip": "always"
             }
           }
         ],
@@ -1298,7 +1519,12 @@
             "name": "discriminator",
             "offset": 0
           }
-        ]
+        ],
+        "display": {
+          "kind": "instructionDisplayNode",
+          "intent": "Set up latest checkpoint account",
+          "interpolatedIntent": "Create or grow the latest checkpoint account ${accounts.latest}"
+        }
       },
       {
         "kind": "instructionNode",
@@ -1321,6 +1547,10 @@
                 "kind": "pdaLinkNode",
                 "name": "eventAuthority"
               }
+            },
+            "display": {
+              "kind": "instructionAccountDisplayNode",
+              "skip": "always"
             }
           }
         ],
@@ -1337,6 +1567,10 @@
             "defaultValue": {
               "kind": "numberValueNode",
               "number": 10
+            },
+            "display": {
+              "kind": "structFieldDisplayNode",
+              "skip": "always"
             }
           },
           {
@@ -1356,7 +1590,11 @@
             "name": "discriminator",
             "offset": 0
           }
-        ]
+        ],
+        "display": {
+          "kind": "instructionDisplayNode",
+          "intent": "Record event"
+        }
       }
     ],
     "definedTypes": [

@@ -7,6 +7,7 @@
 // Fixtures come from `cargo test -p afterglow-program --test idl_fixtures`.
 import { readFileSync, existsSync } from 'node:fs';
 import { getNodeCodec } from '@codama/dynamic-codecs';
+import { getInstructionDisplay } from '@codama/dynamic-instructions';
 import { parseAccountData, parseInstructionData } from '@codama/dynamic-parsers';
 import { getAddressDecoder } from '@solana/kit';
 
@@ -161,6 +162,36 @@ rt('close', [8], 'close', () => true);
     const s = eventCodec('signedEvent').decode(bytesOf(d.event));
     return BigInt(s.signedStake) === 789n && s.signers === 4 && s.ranks.join() === '3,700' && s.quorum === b58(new Uint8Array(32).fill(7));
   });
+}
+
+// What a wallet shows (Solana Clear Signing), by Codama's own renderer. Each
+// account is its name's position, so a sentence naming the wrong one differs.
+console.log('intents');
+const account = (i) => b58(new Uint8Array(32).fill(i + 1));
+const zeros = (n) => new Array(n).fill(0);
+const SHOWN = {
+  register: [zeros(897 + 96 + 576), 'Register a Falcon key for vote account {vote}'],
+  rotate: [zeros(897 + 666), 'Replace the Falcon key held by {falconKey}'],
+  requestReregister: [zeros(32 + 96 + 576), 'Request a new Falcon key for vote account {vote}'],
+  cancelReregister: [zeros(666), 'Cancel the Falcon key recovery pending on {falconKey}'],
+  finishReregister: [zeros(897), 'Install the requested new Falcon key in {falconKey}'],
+  setBlsRecovery: [zeros(1 + 666), 'Set BLS recovery to false for Falcon key account {falconKey}'],
+  open: [zeros(MESSAGE_LEN), 'Open checkpoint quorum {quorum}, paid by {payer}'],
+  verify: [[3, 0, ...sig(1)], 'Verify validator signatures for checkpoint quorum {quorum}'],
+  close: [[], 'Close checkpoint quorum {quorum} and return its rent to {opener}'],
+  initLatest: [[], 'Create or grow the latest checkpoint account {latest}'],
+  emit: [zeros(8), null],
+};
+for (const [tag, ix] of root.program.instructions.entries()) {
+  const [data, want] = SHOWN[ix.name];
+  const shown = await getInstructionDisplay(root, {
+    programAddress: root.program.publicKey,
+    accounts: ix.accounts.map((a, i) => ({ address: account(i), role: (a.isSigner ? 2 : 0) + (a.isWritable ? 1 : 0) })),
+    data: new Uint8Array([tag, ...data]),
+  });
+  const sentence = want?.replace(/{(\w+)}/g, (_, name) => account(ix.accounts.findIndex((a) => a.name === name))) ?? null;
+  expect(`${ix.name}: ${shown?.intent}`, shown?.interpolatedIntent, sentence);
+  expect(`${ix.name}: no proofs listed`, shown?.fields.some((f) => /signature|hints|discriminator|items/i.test(f.label)), false);
 }
 
 if (failures) {
