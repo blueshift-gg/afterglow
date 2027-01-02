@@ -80,6 +80,15 @@ groups:
         annotations:
           summary: "afterglow-api on {{ $labels.instance }} has not finished its first gap fill in 15 minutes"
 
+      # Mainnet grows by about 0.7 GB a year (README, afterglow-api).
+      - alert: AfterglowApiDatabaseLarge
+        expr: afterglow_api_db_bytes > 5e9
+        for: 1h
+        labels: {severity: warning}
+        annotations:
+          summary: "The database of afterglow-api on {{ $labels.instance }} is {{ $value | humanize1024 }}B"
+          description: "It should take years to get here: see which table grew."
+
   - name: epoch-stakes
     rules:
       # Its own /health allows 10 minutes into an epoch.

@@ -797,6 +797,9 @@ pub async fn run<C: Chain>(indexer: Indexer<C>) {
                     tracing::warn!(error = %format!("{e:#}"), "key snapshot failed");
                 }
                 sync("snapshot").await;
+                if let Err(e) = indexer.store.prune().await {
+                    tracing::warn!(error = %format!("{e:#}"), "pruning failed");
+                }
             }
             n = next => match n {
                 Some(Note::Alive) => heard = Instant::now(),
