@@ -17,6 +17,16 @@ spec:
     limits.cpu: "1"
     limits.memory: 1Gi
 ---
+# The pods run as default; it pulls the private images with the copy of
+# default/ghcr-secret that namespace.sh makes.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: default
+  namespace: ${NAMESPACE}
+imagePullSecrets:
+  - name: ghcr-secret
+---
 apiVersion: v1
 kind: ServiceAccount
 metadata:
