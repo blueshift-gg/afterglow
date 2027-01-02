@@ -51,7 +51,13 @@ block. From each transaction it decodes the program's events (inner \
 `EMIT` instructions signed by the program's event authority): a \
 `FinalizedEvent` when a quorum crosses 60% (slot, bank hash, epoch, signed \
 and total stake, signer bitmap) and a `Signed` event when signers are added \
-to an already final quorum. It also decodes the registry instructions \
+to an already final quorum. When the RPC omits `innerInstructions`, it \
+reconstructs those checkpoints from top-level `open` and `verify` \
+instructions and the epoch's stake set (if recovering from an already-final \
+live `Quorum` account after a missed `open` or pruned stake set, `txs` \
+attributes all previously unindexed ranks on the live account—including from \
+earlier or later unindexed transactions up to the read slot—to the recovery \
+transaction). It also decodes the registry instructions \
 (`register`, `rotate`, `set_bls_recovery`, `request_reregister`, \
 `cancel_reregister`, `finish_reregister`) into each Falcon key's history. \
 History starts at the network's v2 program upgrade (`INDEX_FROM_SLOT`).
@@ -156,7 +162,7 @@ fn metrics() {}
 /// key snapshot (refreshed every 60 s); `locked_stake` sums
 /// those whose key is locked in that snapshot (BLS recovery off, no
 /// re-registration pending). `latest_finalized_slot` is the newest
-/// checkpoint indexed from a `FinalizedEvent`. `latest_final_offchain_slot`
+/// checkpoint indexed from the chain (see the overview). `latest_final_offchain_slot`
 /// is the newest slot the coordinator's stream reported `final_offchain`
 /// (or `finalized`) since this process started; `null` until then.
 /// `latest_pq_final_slot` is the newest finalized checkpoint stored with
@@ -210,7 +216,7 @@ fn validator() {}
 
 /// Finalized checkpoints, newest first
 ///
-/// Checkpoints indexed from the program's `FinalizedEvent`s, newest slot
+/// Finalized checkpoints indexed from the chain (see the overview), newest slot
 /// first, older than `before` if given; `limit` defaults to 50 and is
 /// clamped to 1..=100. `signed_stake` is the newest of the finalization's
 /// and later `Signed` events'; `signers` counts the ranks in the finalized

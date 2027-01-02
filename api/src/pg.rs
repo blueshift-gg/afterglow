@@ -1,7 +1,7 @@
 //! [`Store`] on Postgres (one database per network). The schema is
 //! `migrations/`, applied by [`PgStore::connect`].
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::str::FromStr;
 
 use anyhow::{Context, Result};
@@ -12,10 +12,10 @@ use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgRow};
 use sqlx::types::Json;
 use sqlx::{PgPool, Postgres, Row, Transaction};
 
-use crate::decode::{Decoded, KeyChange, Record, BASELINE_ORDER};
+use crate::decode::{Decoded, KeyChange, OpenQuorum, Record, BASELINE_ORDER};
 use crate::keys::{KeyHistory, KeyState};
 use crate::locked::Derived;
-use crate::store::{CheckpointRow, StakeSetRow, Store};
+use crate::store::{CheckpointRow, FinalizedQuorum, StakeSetRow, Store};
 
 pub struct PgStore {
     pool: PgPool,
@@ -30,12 +30,25 @@ fn u(v: i64) -> u64 {
     v as u64
 }
 
+fn decode_ranks(ranks: Vec<i32>) -> Result<BTreeSet<u16>> {
+    ranks
+        .into_iter()
+        .map(|x| u16::try_from(x).context("bad rank in database"))
+        .collect()
+}
+
 fn pubkey(s: &str) -> Result<Pubkey> {
     Pubkey::from_str(s).with_context(|| format!("bad pubkey in database: {s}"))
 }
 
 fn signature(s: &str) -> Result<Signature> {
     Signature::from_str(s).with_context(|| format!("bad signature in database: {s}"))
+}
+
+fn message(bytes: Vec<u8>) -> Result<[u8; afterglow::MESSAGE_LEN]> {
+    bytes
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("bad message length in database"))
 }
 
 const CHECKPOINT_COLUMNS: &str = "slot, quorum, message, epoch, signed_stake, total_stake, \
@@ -127,6 +140,14 @@ impl PgStore {
         Ok(())
     }
 
+    async fn delete_open(t: &mut Transaction<'_, Postgres>, quorum: &str) -> Result<()> {
+        sqlx::query("DELETE FROM open_quorums WHERE quorum = $1")
+            .bind(quorum)
+            .execute(&mut **t)
+            .await?;
+        Ok(())
+    }
+
     /// Rows from `cps` (selected with [`CHECKPOINT_COLUMNS`]), with signer
     /// lists when `with_signers`.
     async fn rows(&self, cps: Vec<PgRow>, with_signers: bool) -> Result<Vec<CheckpointRow>> {
@@ -164,7 +185,7 @@ impl PgStore {
             .map(|r| {
                 let q: String = r.get("quorum");
                 let ups = updates.remove(&q).unwrap_or_default();
-                let message: Vec<u8> = r.get("message");
+                let message = message(r.get("message"))?;
                 let mut txs = vec![signature(r.get::<&str, _>("finalized_tx"))?];
                 for (t, _) in &ups {
                     txs.push(signature(t)?);
@@ -172,9 +193,7 @@ impl PgStore {
                 Ok(CheckpointRow {
                     slot: u(r.get("slot")),
                     quorum: pubkey(&q)?,
-                    message: message
-                        .try_into()
-                        .map_err(|_| anyhow::anyhow!("bad message length in database"))?,
+                    message,
                     epoch: u(r.get("epoch")),
                     signed_stake: ups
                         .iter()
@@ -249,6 +268,7 @@ impl Store for PgStore {
             match r {
                 Record::Finalized(f) => {
                     let q = f.quorum.to_string();
+                    Self::delete_open(&mut t, &q).await?;
                     let inserted = sqlx::query(
                         "INSERT INTO checkpoints (slot, quorum, message, epoch, signed_stake, total_stake, finalized_tx)
                          VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT DO NOTHING",
@@ -278,6 +298,8 @@ impl Store for PgStore {
                     signed_stake,
                 } => {
                     let q = quorum.to_string();
+                    // Clear any open_quorums row left when a CPI finalized this quorum while innerInstructions was null.
+                    Self::delete_open(&mut t, &q).await?;
                     let ranks: Vec<i32> = ranks.iter().map(|r| i32::from(*r)).collect();
                     sqlx::query(
                         "INSERT INTO quorum_updates (quorum, tx, slot, signed_stake) VALUES ($1, $2, $3, $4)
@@ -311,6 +333,28 @@ impl Store for PgStore {
                         .bind(i(k.slot))
                         .execute(&mut *t)
                         .await?;
+                }
+                Record::Open(o) => {
+                    let ranks: Vec<i32> = o.ranks.iter().map(|r| i32::from(*r)).collect();
+                    sqlx::query(
+                        "INSERT INTO open_quorums (quorum, slot, epoch, message, ranks)
+                         VALUES ($1, $2, $3, $4, $5)
+                         ON CONFLICT (quorum) DO UPDATE SET
+                             slot = EXCLUDED.slot,
+                             epoch = EXCLUDED.epoch,
+                             message = EXCLUDED.message,
+                             ranks = EXCLUDED.ranks",
+                    )
+                    .bind(o.quorum.to_string())
+                    .bind(i(o.slot))
+                    .bind(i(o.epoch))
+                    .bind(&o.message[..])
+                    .bind(&ranks)
+                    .execute(&mut *t)
+                    .await?;
+                }
+                Record::Close { quorum } => {
+                    Self::delete_open(&mut t, &quorum.to_string()).await?;
                 }
             }
         }
@@ -403,6 +447,45 @@ impl Store for PgStore {
             .fetch_all(&self.pool)
             .await?;
         Ok(rows.iter().map(|r| u(r.get("epoch"))).collect())
+    }
+
+    async fn open_quorum(&self, quorum: &Pubkey) -> Result<Option<OpenQuorum>> {
+        let row =
+            sqlx::query("SELECT slot, epoch, message, ranks FROM open_quorums WHERE quorum = $1")
+                .bind(quorum.to_string())
+                .fetch_optional(&self.pool)
+                .await?;
+        let Some(r) = row else {
+            return Ok(None);
+        };
+        let message = message(r.get("message"))?;
+        Ok(Some(OpenQuorum {
+            quorum: *quorum,
+            slot: u(r.get("slot")),
+            epoch: u(r.get("epoch")),
+            message,
+            ranks: decode_ranks(r.get("ranks"))?,
+        }))
+    }
+
+    async fn finalized_signers(&self, quorum: &Pubkey) -> Result<Option<FinalizedQuorum>> {
+        let row = sqlx::query(
+            "SELECT epoch,
+                    GREATEST(signed_stake, (SELECT MAX(signed_stake) FROM quorum_updates WHERE quorum = $1)) AS signed_stake,
+                    ARRAY(SELECT rank FROM quorum_signers WHERE quorum = $1 ORDER BY rank) AS ranks
+             FROM checkpoints WHERE quorum = $1",
+        )
+        .bind(quorum.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some(r) = row else {
+            return Ok(None);
+        };
+        Ok(Some(FinalizedQuorum {
+            epoch: u(r.get("epoch")),
+            signed_stake: u(r.get("signed_stake")),
+            signers: decode_ranks(r.get("ranks"))?,
+        }))
     }
 
     async fn key_history(&self) -> Result<KeyHistory> {

@@ -69,9 +69,11 @@ pub struct RpcLoadedAddresses {
 /// What one transaction told us.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Record {
-    /// The program's `FinalizedEvent`: a quorum crossed 60%.
+    /// The program's `FinalizedEvent` (or reconstructed by the indexer when
+    /// RPC omits `innerInstructions`): a quorum crossed 60%.
     Finalized(Finalized),
-    /// The program's `SignedEvent`: signers added to a final quorum.
+    /// The program's `SignedEvent` (or reconstructed by the indexer when RPC
+    /// omits `innerInstructions`): signers added to a final quorum.
     Signed {
         quorum: Pubkey,
         ranks: Vec<u16>,
@@ -79,6 +81,42 @@ pub enum Record {
     },
     /// A registry instruction changed a Falcon key.
     Key(KeyEvent),
+    /// Unfinalized quorum state persisted across transactions/restarts when
+    /// RPC omits `innerInstructions`.
+    Open(OpenQuorum),
+    /// An unfinalized quorum was closed and should be forgotten.
+    Close { quorum: Pubkey },
+}
+
+/// An unfinalized quorum's metadata and accumulated signer ranks.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpenQuorum {
+    pub quorum: Pubkey,
+    pub slot: u64,
+    pub epoch: u64,
+    pub message: [u8; afterglow::MESSAGE_LEN],
+    pub ranks: std::collections::BTreeSet<u16>,
+}
+
+/// Top-level or inner quorum instruction decoded for the indexer to resolve
+/// into [`Record`]s. `OPEN` is emitted only when RPC omits `innerInstructions`;
+/// `VERIFY` and `CLOSE` are emitted unconditionally so existing `open_quorums`
+/// rows stay accurate across RPC mode transitions.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum QuorumOp {
+    Open {
+        quorum: Pubkey,
+        slot: u64,
+        epoch: u64,
+        message: [u8; afterglow::MESSAGE_LEN],
+    },
+    Verify {
+        quorum: Pubkey,
+        ranks: Vec<u16>,
+    },
+    Close {
+        quorum: Pubkey,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -156,12 +194,18 @@ pub enum KeyChange {
 }
 
 /// One decoded transaction: always its signature and slot, and the records
-/// (none for a failed transaction or one with nothing for us).
+/// (none for a failed transaction or one with nothing for us). `has_inner` is
+/// `true` when the RPC returned `meta.innerInstructions`; `quorum_ops` holds
+/// `OPEN` only when `!has_inner`, and `VERIFY`/`CLOSE` unconditionally (from
+/// both top-level and inner instructions) for the indexer to resolve into
+/// [`Record`]s.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Decoded {
     pub signature: Signature,
     pub slot: u64,
+    pub has_inner: bool,
     pub records: Vec<Record>,
+    pub quorum_ops: Vec<QuorumOp>,
 }
 
 /// One instruction with its accounts resolved.
@@ -172,7 +216,7 @@ struct Ix {
 }
 
 /// Decodes `tx` (fetched with `"json"` encoding). Failed transactions
-/// decode to no records: their logs may still mention the program, but
+/// decode to no records or quorum ops: their logs may still mention the program, but
 /// nothing they did happened. An error when the transaction cannot be read
 /// (no status, no signature, bad account keys): the caller retries rather
 /// than mark it applied.
@@ -192,7 +236,9 @@ pub fn decode(
     let mut out = Decoded {
         signature,
         slot,
+        has_inner: false,
         records: Vec::new(),
+        quorum_ops: Vec::new(),
     };
     // No status: we cannot tell whether it succeeded.
     let meta = tx
@@ -229,6 +275,8 @@ pub fn decode(
             data: bs58::decode(&i.data).into_vec().ok()?,
         })
     };
+    let has_inner = meta.inner_instructions.is_some();
+    out.has_inner = has_inner;
     let inner: Vec<(u16, Vec<Ix>)> = meta
         .inner_instructions
         .iter()
@@ -245,15 +293,22 @@ pub fn decode(
     for (i, top) in msg.instructions.iter().enumerate() {
         if let Some(ix) = resolve(top) {
             if ix.program == program {
-                out.records.extend(key_event(&ix, at(ix_index), schedule));
+                if let Some(rec) = key_event(&ix, at(ix_index), schedule) {
+                    out.records.push(rec);
+                } else {
+                    out.quorum_ops.extend(quorum_op(&ix, schedule, !has_inner));
+                }
             }
         }
         ix_index += 1;
         for (_, ixs) in inner.iter().filter(|(g, _)| *g as usize == i) {
             for ix in ixs {
                 if ix.program == program {
-                    out.records
-                        .extend(event(ix).or_else(|| key_event(ix, at(ix_index), schedule)));
+                    if let Some(rec) = event(ix).or_else(|| key_event(ix, at(ix_index), schedule)) {
+                        out.records.push(rec);
+                    } else {
+                        out.quorum_ops.extend(quorum_op(ix, schedule, false));
+                    }
                 }
                 ix_index += 1;
             }
@@ -267,6 +322,65 @@ struct Position {
     slot: u64,
     tx_index: u32,
     ix_index: u32,
+}
+
+/// Quorum instruction decoding for fallback checkpoint reconstruction and
+/// `open_quorums` tracking. [`decode`] emits `OPEN` only when RPC omits
+/// `innerInstructions`, and emits `VERIFY` and `CLOSE` unconditionally (top-level
+/// and CPI) so existing `open_quorums` rows stay consistent across mode switches.
+/// Account positions per `afterglow_client::ix`:
+/// - `open`: `[payer, quorum, table, latest, system]`, `OPEN ‖ message`
+/// - `verify`: `[quorum, table, latest, event_authority, program, falcon_key...]`,
+///   `VERIFY ‖ n × (rank u16 LE ‖ sig[666])`
+/// - `close`: `[quorum, opener, latest]`, `CLOSE`
+fn quorum_op(
+    ix: &Ix,
+    schedule: &solana_epoch_schedule::EpochSchedule,
+    include_open: bool,
+) -> Option<QuorumOp> {
+    const ITEM_LEN: usize = 2 + afterglow::FALCON_SIG_LEN;
+    let (&tag, rest) = ix.data.split_first()?;
+    match tag {
+        afterglow::OPEN if include_open => {
+            let message: [u8; afterglow::MESSAGE_LEN] = rest.try_into().ok()?;
+            if ix.accounts.len() < 5 || !message.starts_with(&afterglow::MESSAGE_HEADER) {
+                return None;
+            }
+            let slot = u64::from_le_bytes(
+                message[afterglow::MESSAGE_SLOT..afterglow::MESSAGE_SLOT + 8]
+                    .try_into()
+                    .unwrap(),
+            );
+            Some(QuorumOp::Open {
+                quorum: ix.accounts[1],
+                slot,
+                epoch: schedule.get_epoch(slot),
+                message,
+            })
+        }
+        afterglow::VERIFY => {
+            let (items, rem) = rest.as_chunks::<ITEM_LEN>();
+            if items.is_empty()
+                || !rem.is_empty()
+                || items.len() > afterglow::MAX_VERIFY
+                || ix.accounts.len() != 5 + items.len()
+            {
+                return None;
+            }
+            let ranks = items
+                .iter()
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .collect();
+            Some(QuorumOp::Verify {
+                quorum: ix.accounts[0],
+                ranks,
+            })
+        }
+        afterglow::CLOSE if rest.is_empty() && ix.accounts.len() >= 3 => Some(QuorumOp::Close {
+            quorum: ix.accounts[0],
+        }),
+        _ => None,
+    }
 }
 
 /// An `EMIT` self-CPI: only the program can sign for the event authority, so
@@ -575,5 +689,186 @@ mod tests {
             false,
         );
         assert!(decode(&t, &schedule()).unwrap().records.is_empty());
+    }
+
+    #[test]
+    fn decodes_quorum_instructions_when_inner_instructions_are_null() {
+        let m = message(1088, 0xcd);
+        let q = ix::quorum_address(1088, &m);
+        let table = Pubkey::new_from_array(afterglow::stakes::STAKES_CURRENT);
+        let open = ix::open(&pk(1), &table, &m);
+        let verify = ix::verify(&q, &table, &[(0, pk(2), [4; 666]), (3, pk(3), [5; 666])]);
+        let close = ix::close(&q, &pk(1));
+
+        // When innerInstructions is present (even empty), OPEN is skipped,
+        // while VERIFY and CLOSE are emitted to keep open_quorums accurate.
+        let t_with_inner = tx(
+            sig(40),
+            1100,
+            &[open.clone(), verify.clone(), close.clone()],
+            &[],
+            false,
+        );
+        let d = decode(&t_with_inner, &schedule()).unwrap();
+        assert!(d.has_inner);
+        assert!(d.records.is_empty());
+        assert_eq!(
+            d.quorum_ops,
+            vec![
+                QuorumOp::Verify {
+                    quorum: q,
+                    ranks: vec![0, 3],
+                },
+                QuorumOp::Close { quorum: q },
+            ]
+        );
+
+        // When innerInstructions is null (RPC without extended metadata), top-level
+        // OPEN / VERIFY / CLOSE are decoded into quorum_ops in order.
+        let mut t = t_with_inner;
+        t.meta.as_mut().unwrap().inner_instructions = None;
+        let d = decode(&t, &schedule()).unwrap();
+        assert!(!d.has_inner);
+        assert!(d.records.is_empty());
+        assert_eq!(
+            d.quorum_ops,
+            vec![
+                QuorumOp::Open {
+                    quorum: q,
+                    slot: 1088,
+                    epoch: 34,
+                    message: m,
+                },
+                QuorumOp::Verify {
+                    quorum: q,
+                    ranks: vec![0, 3],
+                },
+                QuorumOp::Close { quorum: q },
+            ]
+        );
+
+        // Failed transactions still produce no records or ops even without innerInstructions.
+        let mut failed = tx(sig(41), 1101, &[open.clone(), verify], &[], true);
+        failed.meta.as_mut().unwrap().inner_instructions = None;
+        let d = decode(&failed, &schedule()).unwrap();
+        assert!(d.records.is_empty());
+        assert!(d.quorum_ops.is_empty());
+
+        // Malformed OPEN / VERIFY / CLOSE instructions are ignored.
+        let mut bad_open_header = open.clone();
+        bad_open_header.data[1] ^= 0xff;
+        let mut bad_open_len = open.clone();
+        bad_open_len.data.pop();
+        let mut bad_open_accts = open.clone();
+        bad_open_accts.accounts.pop();
+        let empty_verify = ix::verify(&q, &table, &[]);
+        let too_many_verify = ix::verify(
+            &q,
+            &table,
+            &[(0, pk(2), [1; 666]); afterglow::MAX_VERIFY + 1],
+        );
+        let mut trailing_verify = ix::verify(&q, &table, &[(0, pk(2), [1; 666])]);
+        trailing_verify.data.push(0);
+        let mut bad_verify_accts = ix::verify(&q, &table, &[(0, pk(2), [1; 666])]);
+        bad_verify_accts.accounts.pop();
+        let mut extra_verify_accts = ix::verify(&q, &table, &[(0, pk(2), [1; 666])]);
+        extra_verify_accts
+            .accounts
+            .push(solana_instruction::AccountMeta::new_readonly(pk(99), false));
+        let mut bad_close_data = close.clone();
+        bad_close_data.data.push(1);
+        let mut bad_close_accts = close.clone();
+        bad_close_accts.accounts.pop();
+        let mut bad_tx = tx(
+            sig(42),
+            1102,
+            &[
+                bad_open_header,
+                bad_open_len,
+                bad_open_accts,
+                empty_verify,
+                too_many_verify,
+                trailing_verify,
+                bad_verify_accts,
+                extra_verify_accts,
+                bad_close_data,
+                bad_close_accts,
+            ],
+            &[],
+            false,
+        );
+        bad_tx.meta.as_mut().unwrap().inner_instructions = None;
+        let d = decode(&bad_tx, &schedule()).unwrap();
+        assert!(d.records.is_empty());
+        assert!(d.quorum_ops.is_empty());
+
+        // Mixed key_event and quorum_op in one tx without innerInstructions, plus ALT resolution.
+        let vote = pk(7);
+        let mut mixed = tx(
+            sig(43),
+            1103,
+            &[ix::set_bls_recovery(&vote, false, &[0; 666]), open],
+            &[],
+            false,
+        );
+        mixed.meta.as_mut().unwrap().inner_instructions = None;
+        // Move the last static account key (system program) into loaded_addresses.readonly.
+        let last = mixed.transaction.message.account_keys.pop().unwrap();
+        mixed
+            .meta
+            .as_mut()
+            .unwrap()
+            .loaded_addresses
+            .as_mut()
+            .unwrap()
+            .readonly
+            .push(last);
+        let d = decode(&mixed, &schedule()).unwrap();
+        assert_eq!(d.records.len(), 1);
+        assert!(matches!(d.records[0], Record::Key(_)));
+        assert_eq!(
+            d.quorum_ops,
+            vec![QuorumOp::Open {
+                quorum: q,
+                slot: 1088,
+                epoch: 34,
+                message: m,
+            }]
+        );
+    }
+
+    #[test]
+    fn decodes_verify_and_close_with_inner_instructions_and_cpi() {
+        let table = Pubkey::new_from_array(afterglow::stakes::STAKES_CURRENT);
+        let m = message(1088, 0xaa);
+        let q = ix::quorum_address(1088, &m);
+        let open = ix::open(&pk(1), &table, &m);
+        let verify = ix::verify(&q, &table, &[(1, pk(2), [2; 666])]);
+        let close = ix::close(&q, &pk(1));
+        let dummy = solana_instruction::Instruction {
+            program_id: pk(99),
+            accounts: vec![],
+            data: vec![],
+        };
+        let t = tx(
+            sig(44),
+            1104,
+            &[open.clone(), dummy],
+            &[(1, open), (1, verify), (1, close)],
+            false,
+        );
+        let d = decode(&t, &schedule()).unwrap();
+        assert!(d.has_inner);
+        assert!(d.records.is_empty());
+        assert_eq!(
+            d.quorum_ops,
+            vec![
+                QuorumOp::Verify {
+                    quorum: q,
+                    ranks: vec![1],
+                },
+                QuorumOp::Close { quorum: q },
+            ]
+        );
     }
 }

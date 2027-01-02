@@ -24,7 +24,7 @@ use async_trait::async_trait;
 use solana_pubkey::Pubkey;
 use solana_signature::Signature;
 
-use crate::decode::{Decoded, KeyChange, Record, BASELINE_ORDER};
+use crate::decode::{Decoded, KeyChange, OpenQuorum, Record, BASELINE_ORDER};
 use crate::keys::{KeyHistory, KeyState};
 use crate::locked::Derived;
 
@@ -75,6 +75,14 @@ impl StakeSetRow {
     }
 }
 
+/// Stored metadata and signer ranks of an already finalized quorum.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FinalizedQuorum {
+    pub epoch: u64,
+    pub signed_stake: u64,
+    pub signers: BTreeSet<u16>,
+}
+
 #[async_trait]
 pub trait Store: Send + Sync {
     /// Applies one decoded transaction. Idempotent per signature: returns
@@ -89,6 +97,10 @@ pub trait Store: Send + Sync {
     async fn stake_set(&self, epoch: u64) -> Result<Option<StakeSetRow>>;
     /// Epochs with a stored stake set, ascending.
     async fn stake_set_epochs(&self) -> Result<Vec<u64>>;
+    /// An open (unfinalized) quorum tracked for fallback indexing, if any.
+    async fn open_quorum(&self, quorum: &Pubkey) -> Result<Option<OpenQuorum>>;
+    /// Stored state of an already finalized quorum, if any.
+    async fn finalized_signers(&self, quorum: &Pubkey) -> Result<Option<FinalizedQuorum>>;
     /// Every key event, in program order per key.
     async fn key_history(&self) -> Result<KeyHistory>;
     /// The events at or before `until` of the keys at PDAs `keys`.
@@ -143,6 +155,7 @@ struct Mem {
     cursor: Option<(u64, Signature)>,
     checkpoints: BTreeMap<u64, Checkpoint>,
     by_quorum: HashMap<Pubkey, u64>,
+    open_quorums: HashMap<Pubkey, OpenQuorum>,
     signers: HashMap<Pubkey, BTreeSet<u16>>,
     /// `Signed` events per quorum: `(slot, tx, signed_stake)`.
     updates: HashMap<Pubkey, Vec<(u64, Signature, u64)>>,
@@ -199,14 +212,23 @@ impl Mem {
         h
     }
 
+    fn signed_stake(&self, quorum: &Pubkey, base: u64) -> u64 {
+        self.updates
+            .get(quorum)
+            .into_iter()
+            .flatten()
+            .map(|(_, _, s)| *s)
+            .fold(base, u64::max)
+    }
+
     fn row(&self, slot: u64, with_signers: bool) -> Option<CheckpointRow> {
         let c = self.checkpoints.get(&slot)?;
-        let updates = self
+        let mut ordered = self
             .updates
             .get(&c.quorum)
             .map(Vec::as_slice)
-            .unwrap_or_default();
-        let mut ordered = updates.to_vec();
+            .unwrap_or_default()
+            .to_vec();
         ordered.sort_by_key(|(s, _, _)| *s);
         let mut txs = vec![c.tx];
         txs.extend(ordered.iter().map(|(_, t, _)| *t));
@@ -216,10 +238,7 @@ impl Mem {
             quorum: c.quorum,
             message: c.message,
             epoch: c.epoch,
-            signed_stake: updates
-                .iter()
-                .map(|(_, _, s)| *s)
-                .fold(c.signed_stake, u64::max),
+            signed_stake: self.signed_stake(&c.quorum, c.signed_stake),
             total_stake: c.total_stake,
             signer_count: signers.map_or(0, |s| s.len() as u32),
             signers: match (with_signers, signers) {
@@ -252,6 +271,7 @@ impl Store for MemStore {
         for r in &tx.records {
             match r {
                 Record::Finalized(f) => {
+                    m.open_quorums.remove(&f.quorum);
                     if m.checkpoints.contains_key(&f.slot) || m.by_quorum.contains_key(&f.quorum) {
                         continue;
                     }
@@ -278,6 +298,8 @@ impl Store for MemStore {
                     ranks,
                     signed_stake,
                 } => {
+                    // Clear any open_quorums row left when a CPI finalized this quorum while innerInstructions was null.
+                    m.open_quorums.remove(quorum);
                     m.updates.entry(*quorum).or_default().push((
                         tx.slot,
                         tx.signature,
@@ -290,6 +312,12 @@ impl Store for MemStore {
                     }
                 }
                 Record::Key(k) => m.add_key(k.key, k.slot, k.tx_index, k.ix_index, k.change),
+                Record::Open(o) => {
+                    m.open_quorums.insert(o.quorum, o.clone());
+                }
+                Record::Close { quorum } => {
+                    m.open_quorums.remove(quorum);
+                }
             }
         }
         Ok(true)
@@ -339,6 +367,33 @@ impl Store for MemStore {
 
     async fn stake_set_epochs(&self) -> Result<Vec<u64>> {
         Ok(self.0.lock().unwrap().stake_sets.keys().copied().collect())
+    }
+
+    async fn open_quorum(&self, quorum: &Pubkey) -> Result<Option<OpenQuorum>> {
+        Ok(self.0.lock().unwrap().open_quorums.get(quorum).cloned())
+    }
+
+    async fn finalized_signers(&self, quorum: &Pubkey) -> Result<Option<FinalizedQuorum>> {
+        let m = self.0.lock().unwrap();
+        let Some(slot) = m.by_quorum.get(quorum) else {
+            return Ok(None);
+        };
+        let Some(cp) = m.checkpoints.get(slot) else {
+            return Ok(None);
+        };
+        let signed_stake = m.signed_stake(quorum, cp.signed_stake);
+        let signers = m
+            .signers
+            .get(quorum)
+            .into_iter()
+            .flatten()
+            .copied()
+            .collect();
+        Ok(Some(FinalizedQuorum {
+            epoch: cp.epoch,
+            signed_stake,
+            signers,
+        }))
     }
 
     async fn key_history(&self) -> Result<KeyHistory> {
@@ -469,7 +524,9 @@ pub(crate) mod tests {
         Decoded {
             signature: sig(n),
             slot,
+            has_inner: true,
             records,
+            quorum_ops: Vec::new(),
         }
     }
 
@@ -818,6 +875,129 @@ pub(crate) mod tests {
                 vec![0, 1, 2],
                 "{name}"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn open_quorums_persist_upsert_clear_and_report_finalized_signers() {
+        for (name, s) in stores().await {
+            let q = pk(70);
+            let m = message(128, 0xab);
+            let mut open = OpenQuorum {
+                quorum: q,
+                slot: 128,
+                epoch: 4,
+                message: m,
+                ranks: [0, u16::MAX].into_iter().collect(),
+            };
+            assert!(s.open_quorum(&q).await.unwrap().is_none(), "{name}");
+            assert!(s.finalized_signers(&q).await.unwrap().is_none(), "{name}");
+
+            s.apply(&dtx(1, 129, vec![Record::Open(open.clone())]))
+                .await
+                .unwrap();
+            assert_eq!(
+                s.open_quorum(&q).await.unwrap(),
+                Some(open.clone()),
+                "{name}"
+            );
+
+            // Upserting replaces ranks; re-applying the same tx is a no-op.
+            open.ranks.insert(2);
+            let tx2 = dtx(2, 130, vec![Record::Open(open.clone())]);
+            assert!(s.apply(&tx2).await.unwrap(), "{name}");
+            assert!(!s.apply(&tx2).await.unwrap(), "{name}");
+            assert_eq!(s.open_quorum(&q).await.unwrap(), Some(open), "{name}");
+
+            // Finalized clears open_quorums and makes finalized_signers available.
+            s.apply(&dtx(3, 131, vec![finalized(128, 4, q, &[0, 2], 70)]))
+                .await
+                .unwrap();
+            assert!(s.open_quorum(&q).await.unwrap().is_none(), "{name}");
+            assert_eq!(
+                s.finalized_signers(&q).await.unwrap(),
+                Some(FinalizedQuorum {
+                    epoch: 4,
+                    signed_stake: 70,
+                    signers: [0, 2].into_iter().collect(),
+                }),
+                "{name}"
+            );
+
+            // Signed adds ranks and updates signed_stake in finalized_signers.
+            s.apply(&dtx(4, 132, vec![signed(q, vec![3], 90)]))
+                .await
+                .unwrap();
+            assert_eq!(
+                s.finalized_signers(&q).await.unwrap(),
+                Some(FinalizedQuorum {
+                    epoch: 4,
+                    signed_stake: 90,
+                    signers: [0, 2, 3].into_iter().collect(),
+                }),
+                "{name}"
+            );
+
+            // Signed with lower stake keeps max signed_stake in finalized_signers.
+            s.apply(&dtx(8, 133, vec![signed(q, vec![4], 85)]))
+                .await
+                .unwrap();
+            assert_eq!(
+                s.finalized_signers(&q).await.unwrap(),
+                Some(FinalizedQuorum {
+                    epoch: 4,
+                    signed_stake: 90,
+                    signers: [0, 2, 3, 4].into_iter().collect(),
+                }),
+                "{name}"
+            );
+
+            // Empty ranks round-trip through open_quorums; Finalized clears it even on slot conflict.
+            let q3 = pk(72);
+            let open3 = OpenQuorum {
+                quorum: q3,
+                slot: 128,
+                epoch: 4,
+                message: message(128, 0xf0),
+                ranks: std::collections::BTreeSet::new(),
+            };
+            s.apply(&dtx(9, 134, vec![Record::Open(open3.clone())]))
+                .await
+                .unwrap();
+            assert_eq!(s.open_quorum(&q3).await.unwrap(), Some(open3), "{name}");
+            s.apply(&dtx(10, 135, vec![finalized(128, 4, q3, &[0], 60)]))
+                .await
+                .unwrap();
+            assert!(s.open_quorum(&q3).await.unwrap().is_none(), "{name}");
+            assert!(s.finalized_signers(&q3).await.unwrap().is_none(), "{name}");
+
+            // Closing a finalized quorum preserves the checkpoint and finalized_signers.
+            s.apply(&dtx(5, 190, vec![Record::Close { quorum: q }]))
+                .await
+                .unwrap();
+            assert_eq!(
+                s.finalized_signers(&q).await.unwrap().map(|f| f.signers),
+                Some([0, 2, 3, 4].into_iter().collect()),
+                "{name}"
+            );
+
+            // Close on an unfinalized quorum removes it; duplicate close tx is idempotent.
+            let q2 = pk(71);
+            let open2 = OpenQuorum {
+                quorum: q2,
+                slot: 192,
+                epoch: 4,
+                message: message(192, 0xef),
+                ranks: [1].into_iter().collect(),
+            };
+            s.apply(&dtx(6, 193, vec![Record::Open(open2)]))
+                .await
+                .unwrap();
+            assert!(s.open_quorum(&q2).await.unwrap().is_some(), "{name}");
+            let close_tx = dtx(7, 200, vec![Record::Close { quorum: q2 }]);
+            assert!(s.apply(&close_tx).await.unwrap(), "{name}");
+            assert!(!s.apply(&close_tx).await.unwrap(), "{name}");
+            assert!(s.open_quorum(&q2).await.unwrap().is_none(), "{name}");
         }
     }
 }

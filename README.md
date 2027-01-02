@@ -745,7 +745,13 @@ Where its data comes from:
   program transaction, and when it errors or is silent for 60 s. A
   transaction it cannot read is retried, never skipped. It decodes the program's `FinalizedEvent` and `Signed`
   events (inner `EMIT` instructions) and the registry instructions (each
-  Falcon key's history). Failed transactions are skipped. History starts at
+  Falcon key's history). When the RPC omits `innerInstructions`, it
+  reconstructs those checkpoints from top-level `open` and `verify`
+  instructions and the epoch's stake set (if recovering from an already-final
+  live `Quorum` account after a missed `open` or pruned stake set, `txs`
+  attributes all previously unindexed ranks on the live account—including from
+  earlier or later unindexed transactions up to the read slot—to the recovery
+  transaction). Failed transactions are skipped. History starts at
   `INDEX_FROM_SLOT`, the network's v2 program upgrade.
 - **Snapshots** every 60 s: the epoch-stakes `current` and `previous` sets
   (each epoch stored once) and the `FalconKey` account of every known vote
