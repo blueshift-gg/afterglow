@@ -300,6 +300,23 @@ every key explained are in `packaging/config/`. The Firedancer unit has
 `ProtectHome=read-only`, not `yes`, because Firedancer keeps its ledger, with
 the `genesis.bin` the tap reads, under `/home` by default.
 
+**With cargo only.** The binary alone, without a clone: to upgrade an installed
+service, or to use the key commands on another machine. Pick a release from the
+`sidecar-v*` tags:
+
+```sh
+cargo install --locked --git https://github.com/blueshift-gg/afterglow --tag <sidecar-vX.Y.Z> afterglow-agave
+~/.cargo/bin/afterglow-agave version
+# To upgrade the service: it runs a root-owned copy, not the one in your home.
+sudo install -o root -g root -m 0755 ~/.cargo/bin/afterglow-agave /usr/local/bin/afterglow-agave
+sudo systemctl restart afterglow-agave
+```
+
+`afterglow-firedancer` installs the same way, but still needs the tap, which
+`install.sh --fd-src` builds. A first install is better done with `install.sh`
+from the same tag: cargo does not create the service user, the locked-down key
+directory, the config or the sandboxed unit.
+
 **`check`** verifies everything `run` needs and signs nothing: the config
 parses, the key files are a matching Falcon-512 pair, the key's directory
 takes a new file and its slot record parses, no sidecar holds the lock,
@@ -1325,3 +1342,7 @@ vote account is created with `InitializeAccount` + `Authorize(VoterWithBLS)`
 Loaded-accounts-data limit: the program's ProgramData (195 KB then, 292 KB
 now) counts against it, so `tx::DEFAULT_LOADED_DATA_LIMIT` is 512 KiB; 128 KiB
 failed live with `MaxLoadedAccountsDataSizeExceeded`.
+
+## License
+
+[MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.
