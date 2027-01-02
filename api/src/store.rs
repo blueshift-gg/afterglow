@@ -9,6 +9,10 @@
 //! instruction index)`, the order the program applied them, not by the
 //! order they were indexed in.
 //!
+//! Postgres is kept small: a checkpoint's signers are one bitmap on its row,
+//! and [`Store::prune`] forgets old transaction signatures and folds the
+//! history of a key with very many events.
+//!
 //! Each checkpoint stores its [`Derived`] values (locked stake, PQ-final),
 //! computed by the indexer. Anything that can change them marks the
 //! checkpoint *dirty*: its finalization or a later `Signed` event, its
@@ -125,6 +129,15 @@ pub trait Store: Send + Sync {
     /// The newest `limit` checkpoints, each with whether `vote` signed it:
     /// `None` when that epoch's stake set is unknown.
     async fn recent_for_vote(&self, vote: &Pubkey, limit: u32) -> Result<Vec<(u64, Option<bool>)>>;
+    /// Drops what is no longer needed: old transaction signatures, and the
+    /// oldest events of a key with very many. Memory keeps everything.
+    async fn prune(&self) -> Result<()> {
+        Ok(())
+    }
+    /// Size of the database on disk, if there is one.
+    async fn size_bytes(&self) -> Result<Option<u64>> {
+        Ok(None)
+    }
 
     /// `vote`'s key state at `slot` (see [`KeyHistory::state_at`]).
     async fn key_state_at(&self, vote: &Pubkey, slot: u64) -> Result<Option<KeyState>> {

@@ -568,7 +568,7 @@ async fn health(State(app): State<Arc<App>>) -> Response {
 
 async fn metrics(State(app): State<Arc<App>>) -> Response {
     let h = &app.health;
-    let body = format!(
+    let mut body = format!(
         "# TYPE afterglow_api_indexed_slot gauge\nafterglow_api_indexed_slot {}\n\
          # TYPE afterglow_api_chain_slot gauge\nafterglow_api_chain_slot {}\n\
          # TYPE afterglow_api_index_lag_seconds gauge\nafterglow_api_index_lag_seconds {}\n\
@@ -580,6 +580,10 @@ async fn metrics(State(app): State<Arc<App>>) -> Response {
             .unwrap_or_else(|| "NaN".into()),
         h.stream_up.load(Relaxed) as u8,
     );
+    // Absent, not an error, when Postgres is down: the rest still tells.
+    if let Ok(Some(n)) = app.store.size_bytes().await {
+        body += &format!("# TYPE afterglow_api_db_bytes gauge\nafterglow_api_db_bytes {n}\n");
+    }
     ([(header::CONTENT_TYPE, "text/plain; version=0.0.4")], body).into_response()
 }
 

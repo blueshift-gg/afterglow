@@ -821,6 +821,10 @@ Where its data comes from:
   collecting or final offchain.
 - **Postgres**, one database per network, so a restart resumes from the
   last processed transaction (migrations run at startup).
+  Mainnet takes about 0.7 GB a year, nearly all of it checkpoints, which are
+  kept for good. Transaction signatures are forgotten after two days, and a
+  key keeps its newest 650 events (30 days of rotating as often as the program
+  allows). `afterglow_api_db_bytes` on `/metrics` is the size.
 
 A key is **locked** when BLS recovery is off and no re-registration is
 pending. A checkpoint's `locked_stake` is the stake of its signers whose keys
