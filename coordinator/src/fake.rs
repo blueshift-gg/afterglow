@@ -563,17 +563,21 @@ impl FakeState {
                         )
                     }
                     SET_BLS_RECOVERY => {
-                        let enabled = *d.first().ok_or("BadInstruction")? == 1;
-                        let msg = recovery_message(&ID, &v, enabled, counter);
+                        if d.first() != Some(&0) {
+                            return Err("BadInstruction");
+                        }
+                        let msg = recovery_message(&ID, &v, false, counter);
                         if !falcon_valid(&prepared, &msg, &sig_at(d, 1)?) {
                             return Err("BadFalconSignature");
                         }
-                        let pending = if enabled { meta.pending } else { None };
+                        if !meta.bls_recovery {
+                            return Err("RecoveryDisabled");
+                        }
                         (
                             prepared,
                             KeyMeta {
-                                pending,
-                                bls_recovery: enabled,
+                                pending: None,
+                                bls_recovery: false,
                                 ..meta
                             },
                         )

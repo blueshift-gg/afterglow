@@ -345,7 +345,10 @@ pub fn finish_reregister(
     Ok(())
 }
 
-/// Accounts: falcon_key (writable). Data: `enabled u8 ‖ falcon_sig[666]`.
+/// Turns BLS recovery off, for good: nothing turns it back on, so whoever
+/// steals the Falcon key cannot reopen that way in. Accounts: falcon_key
+/// (writable). Data: `0u8 ‖ falcon_sig[666]` (the byte is the signed
+/// message's `enabled`). Fails `RecoveryDisabled` if it is already off.
 pub fn set_bls_recovery(
     program_id: &Address,
     accounts: &mut [AccountView],
@@ -354,19 +357,19 @@ pub fn set_bls_recovery(
     let [falcon_key, ..] = accounts else {
         return Err(ProgramError::NotEnoughAccountKeys);
     };
-    if data.len() != 1 + FALCON_SIG_LEN || data[0] > 1 {
+    if data.len() != 1 + FALCON_SIG_LEN || data[0] != 0 {
         return Err(Error::BadInstruction.into());
     }
-    let enabled = data[0] == 1;
     let (vote, counter) = load_key(program_id, falcon_key)?;
-    let msg = recovery_message(program_id.as_array(), &vote, enabled, counter);
+    let msg = recovery_message(program_id.as_array(), &vote, false, counter);
     verify_falcon(falcon_key, &msg, &data[1..])?;
 
     let mut d = falcon_key.try_borrow_mut()?;
-    d[FK_BLS_RECOVERY] = enabled as u8;
-    if !enabled {
-        d[FK_PENDING_HASH..FK_PENDING_HASH + 40].fill(0);
+    if d[FK_BLS_RECOVERY] == 0 {
+        return Err(Error::RecoveryDisabled.into());
     }
+    d[FK_BLS_RECOVERY] = 0;
+    d[FK_PENDING_HASH..FK_PENDING_HASH + 40].fill(0);
     bump_counter(&mut d, counter);
     Ok(())
 }

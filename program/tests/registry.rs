@@ -236,9 +236,7 @@ fn rotate_waits_for_the_cooldown() {
     env.register(&pk);
     let cooldown = afterglow::ROTATE_COOLDOWN;
     // Other actions neither wait nor restart the wait.
-    for on in [false, true] {
-        assert!(env.run(&env.recovery_ix(&sk, on)).program_result.is_ok());
-    }
+    assert!(env.run(&env.recovery_ix(&sk, false)).program_result.is_ok());
     // Neither a registered nor a rotated key can be replaced a slot too soon,
     // and the same signed rotation works once the time has passed.
     for (at, sk, new) in [(777, &sk, &pk2), (777 + cooldown, &sk2, &pk3)] {
@@ -469,12 +467,18 @@ fn request_rejected_when_recovery_disabled() {
         &env.run(&env.request_ix(&env.bls, &pk2)),
         Error::RecoveryDisabled,
     );
-    // Re-enabling restores it.
-    assert!(env.run(&env.recovery_ix(&sk, true)).program_result.is_ok());
-    assert!(env
-        .run(&env.request_ix(&env.bls, &pk2))
-        .program_result
-        .is_ok());
+    // One way: nothing turns it back on, and a rotated key keeps it off.
+    assert_err(&env.run(&env.recovery_ix(&sk, true)), Error::BadInstruction);
+    assert_err(
+        &env.run(&env.recovery_ix(&sk, false)),
+        Error::RecoveryDisabled,
+    );
+    env.cool_down();
+    assert!(env.run(&env.rotate_ix(&sk, &pk2)).program_result.is_ok());
+    assert_err(
+        &env.run(&env.request_ix(&env.bls, &pk)),
+        Error::RecoveryDisabled,
+    );
 }
 
 #[test]

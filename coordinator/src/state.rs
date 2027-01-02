@@ -155,7 +155,8 @@ pub struct Inner {
     pub resume: Option<(CandidateKey, u32)>,
     /// When `init_latest` may next be tried (it is missing).
     pub init_latest_after: Option<Instant>,
-    /// Paid submissions: (vote, who authorized it) → the epoch of the latest.
+    /// Paid submissions: (vote, who authorized it) → the epoch of the latest
+    /// ([`Auth::Falcon`]: of the one being submitted).
     pub paid: HashMap<(Pubkey, Auth), u64>,
     /// The live stream's channel (see [`crate::stream`]).
     pub events: Events,
@@ -173,11 +174,11 @@ pub enum Auth {
     /// `register`, `request_reregister`, and the permissionless
     /// `finish_reregister` that completes one.
     Bls,
-    /// `cancel_reregister`, `set_bls_recovery`.
+    /// `rotate`, `cancel_reregister`, turning BLS recovery off. Only held
+    /// while one is being submitted: none can be repeated at the payer's
+    /// expense (the program limits rotations, a cancel needs a new request,
+    /// and recovery is turned off once, for good).
     Falcon,
-    /// `rotate`. The program limits how often a key changes, so this is only
-    /// held while one is being submitted.
-    Rotate,
 }
 
 /// A quorum account this coordinator opened.

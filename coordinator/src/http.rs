@@ -205,6 +205,7 @@ impl PaidReject {
             | PaidReject::BadFalconKey
             | PaidReject::NoBlsKey
             | PaidReject::RecoveryDisabled
+            | PaidReject::OneWay
             | PaidReject::NoPending
             | PaidReject::PendingMismatch
             | PaidReject::TooEarly
@@ -228,6 +229,7 @@ impl PaidReject {
             PaidReject::BadFalconKey => "not a valid Falcon-512 public key",
             PaidReject::NoBlsKey => "vote account has no BLS key",
             PaidReject::RecoveryDisabled => "BLS recovery is disabled for this vote",
+            PaidReject::OneWay => "BLS recovery can only be turned off, for good",
             PaidReject::NoPending => "no re-registration is pending",
             PaidReject::PendingMismatch => "key differs from the pending re-registration",
             PaidReject::TooEarly => "too early: a re-registration finishes after two full epochs, a pending one is replaced from the next epoch, and a key can be rotated 10,000 slots (about an hour) after it was installed",

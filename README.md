@@ -113,7 +113,7 @@ that locks it ([lock prompt](#lock-prompt)).
 | `request_reregister` | BLS key of the vote account | Start a delayed replacement (fails if `bls_recovery = 0`) |
 | `cancel_reregister` | Falcon signature, current key | Clear the pending request |
 | `finish_reregister` | anyone, from `pending_epoch + 3` | Install the key matching the pending hash; `counter` increases |
-| `set_bls_recovery` | Falcon signature, current key | Turn BLS recovery off or on; off also clears any pending request |
+| `set_bls_recovery` | Falcon signature, current key | Turn BLS recovery off, for good; clears any pending request |
 
 Every signed message is `"pq-quorum-<action>-v1" ‖ program ‖ vote ‖ … ‖ counter`
 and the per-key `counter` increases on each signed action, so a signature
@@ -138,8 +138,9 @@ request.
 **Turning recovery off.** Registration can be submitted by anyone, so recovery
 starts enabled. Once a validator has seen its Falcon key work (for example, by
 signing some quorums), it can call `set_bls_recovery(false)`, signed by its
-Falcon key. From then on only `rotate` changes the key; a lost Falcon key is
-unrecoverable. BLS can never set this flag.
+Falcon key. This is one way: nothing turns recovery back on, not even the Falcon
+key, so a thief of it cannot reopen the BLS route. From then on only `rotate`
+changes the key; a lost Falcon key is unrecoverable.
 
 Measured: `register` about 275k-302k CU (1,852 B transaction; live, see
 [Live runs](#live-runs)), `rotate` about 231k CU (Mollusk).
@@ -496,13 +497,11 @@ afterglow-agave run --config /etc/afterglow/agave.toml
 The coordinator only registers votes in the current epoch's stake set (404
 `NotStaked` otherwise). Per vote per epoch it submits at most one
 BLS-authorized transaction (`register`, `request_reregister`, and the
-`finish_reregister` that completes one) and one `set_bls_recovery` or
-`cancel_reregister` (429 `EpochLimit`). `rotate` is only limited by the program,
-once per 10,000 slots (422 `TooEarly`). So registering and then disabling BLS
-recovery in the same epoch works, and nothing the BLS key signs can use up the Falcon key's
-allowance. Each transaction is simulated first, so one the program would reject
-costs nothing; one that still fails onchain uses the allowance up (the payer
-paid for it), and one that was never confirmed does not.
+`finish_reregister` that completes one; 429 `EpochLimit`). Falcon-signed
+actions have only the program's limits, such as one `rotate` per 10,000 slots
+(422 `TooEarly`), and nothing the BLS key signs can use them up. Each transaction is simulated first, so one the program would reject
+costs nothing. A BLS-authorized one that still fails onchain uses the allowance
+up (the payer paid for it); one that was never confirmed does not.
 
 Key commands, all signed by the current Falcon key and submitted through the
 coordinator (they read the `FalconKey` counter over `--rpc` and refuse to sign if
@@ -511,7 +510,6 @@ coordinator (they read the `FalconKey` counter over `--rpc` and refuse to sign i
 ```sh
 afterglow-agave rotate --falcon <name>.json --new-falcon new.json --vote <VOTE> --coordinator <URL> --rpc <RPC>
 afterglow-agave disable-bls-recovery --falcon <name>.json --vote <VOTE> --coordinator <URL> --rpc <RPC>
-afterglow-agave enable-bls-recovery  --falcon <name>.json --vote <VOTE> --coordinator <URL> --rpc <RPC>
 afterglow-agave cancel-reregister    --falcon <name>.json --vote <VOTE> --coordinator <URL> --rpc <RPC>
 ```
 

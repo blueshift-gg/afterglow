@@ -1078,7 +1078,7 @@ async fn http_ignores_xff_from_an_untrusted_peer() {
 
 // ---------------------------------------------------------------- finalizer
 
-use afterglow::{CLOSE, OPEN, REGISTER, ROTATE, SET_BLS_RECOVERY, VERIFY};
+use afterglow::{CLOSE, OPEN, REGISTER, REQUEST_REREGISTER, ROTATE, SET_BLS_RECOVERY, VERIFY};
 use afterglow_client::tx::{verify_cu, LIGHT_CU, REGISTER_CU};
 use afterglow_core::api::{KeyAction, KeyActionPost, SignedRegistration};
 
@@ -2088,13 +2088,11 @@ async fn registration_endpoint_rejects_unstaked_and_second_per_epoch() {
     )
     .await;
     let paid = app.state.lock().paid.clone();
-    assert!(!paid.contains_key(&(vote, Auth::Rotate)), "{paid:?}");
+    assert!(!paid.contains_key(&(vote, Auth::Falcon)), "{paid:?}");
 }
 
-/// Refuses a vote that races its own action onchain to make the payer pay
-/// for a failing copy again and again: a failed one uses the allowance up.
 #[tokio::test]
-async fn key_action_endpoint_checks_signatures_and_failed_ones_use_the_allowance() {
+async fn key_action_endpoint_checks_what_it_pays_for() {
     let e = Env::new(&[3, 1, 1, 1]);
     e.chain.with(|c| c.falcon_keys.remove(&e.vals[2].vote));
     let (r, app, vals) = paid_app(e, Some(payer()));
@@ -2145,7 +2143,7 @@ async fn key_action_endpoint_checks_signatures_and_failed_ones_use_the_allowance
     .await;
     assert_eq!(app.chain.with(|c| c.sends), 1);
     // While one is being submitted, a copy is not paid for too.
-    let busy = (vals[3].vote, Auth::Rotate);
+    let busy = (vals[3].vote, Auth::Falcon);
     app.state.lock().paid.insert(busy, 1);
     expect(
         &r,
@@ -2156,35 +2154,30 @@ async fn key_action_endpoint_checks_signatures_and_failed_ones_use_the_allowance
     .await;
     app.state.lock().paid.remove(&busy);
 
-    // A transaction the program rejects cost the payer its fee: it uses
-    // the allowance up, or a vote could make the payer pay every second.
-    let recovery = KeyActionPost {
-        vote: vals[1].vote.to_string(),
+    // BLS recovery is only turned off, once.
+    let recovery = |v: &Val, enabled, counter| KeyActionPost {
+        vote: v.vote.to_string(),
         action: KeyAction::SetBlsRecovery {
-            enabled: false,
-            signature: hex::encode(sign_recovery(&vals[1].sk, &vals[1].vote, false, 0)),
+            enabled,
+            signature: hex::encode(sign_recovery(&v.sk, &v.vote, enabled, counter)),
         },
     };
+    let v = &vals[1];
+    let on = paid_req(path, &recovery(v, true, 0));
+    expect(&r, on, unprocessable, "OneWay").await;
+    // One that fails onchain all the same can be tried again.
     app.chain.with(|c| {
         c.fail_tags.insert(SET_BLS_RECOVERY);
     });
-    expect(
-        &r,
-        paid_req(path, &recovery),
-        unprocessable,
-        "TransactionFailed",
-    )
-    .await;
+    let off = || paid_req(path, &recovery(v, false, 0));
+    expect(&r, off(), unprocessable, "TransactionFailed").await;
     app.chain.with(|c| c.fail_tags.clear());
-    expect(
-        &r,
-        paid_req(path, &recovery),
-        StatusCode::TOO_MANY_REQUESTS,
-        "EpochLimit",
-    )
-    .await;
+    let (s, body) = call(&r, off()).await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{body}");
+    let off_again = paid_req(path, &recovery(v, false, 1));
+    expect(&r, off_again, unprocessable, "RecoveryDisabled").await;
 
-    // One that is never confirmed does not: the retry goes through.
+    // One that is never confirmed can be retried too.
     let recovery = KeyActionPost {
         vote: vals[3].vote.to_string(),
         action: KeyAction::SetBlsRecovery {
@@ -2285,6 +2278,16 @@ async fn reregistration_actions_are_checked_offchain() {
     app.chain
         .with(|c| c.key_meta.entry(vote).or_default().bls_recovery = true);
     assert!(app.chain.with(|c| c.sent.is_empty()));
+    // A BLS-authorized one that fails onchain cost the payer its fee and uses
+    // the epoch's allowance up, or a vote could make it pay every second.
+    app.chain.with(|c| c.fail_tags.insert(REQUEST_REREGISTER));
+    let fails = paid_req(path, &request(0));
+    expect(&r, fails, unprocessable, "TransactionFailed").await;
+    app.chain.with(|c| c.fail_tags.clear());
+    let again = paid_req(path, &request(0));
+    expect(&r, again, StatusCode::TOO_MANY_REQUESTS, "EpochLimit").await;
+    app.state.lock().paid.clear();
+    app.chain.with(|c| c.sent.clear());
     let (s, body) = call(&r, paid_req(path, &request(0))).await;
     assert_eq!(s, StatusCode::ACCEPTED, "{body}");
     assert_eq!(

@@ -51,12 +51,8 @@ pub enum KeyCommand {
         #[arg(long)]
         new_falcon: PathBuf,
     },
-    /// Allow BLS-authorized (delayed) re-registration.
-    EnableBlsRecovery {
-        #[command(flatten)]
-        key: KeyCmd,
-    },
-    /// Forbid BLS-authorized re-registration (clears any pending request).
+    /// Forbid BLS-authorized re-registration, for good: it cannot be turned
+    /// back on, and a lost Falcon key cannot be replaced afterwards.
     DisableBlsRecovery {
         #[command(flatten)]
         key: KeyCmd,
@@ -154,11 +150,8 @@ impl KeyCommand {
             KeyCommand::Rotate { key, new_falcon } => {
                 commands::rotate(&key.into(), &new_falcon).await
             }
-            KeyCommand::EnableBlsRecovery { key } => {
-                commands::set_bls_recovery(&key.into(), true).await
-            }
             KeyCommand::DisableBlsRecovery { key } => {
-                commands::set_bls_recovery(&key.into(), false).await
+                commands::disable_bls_recovery(&key.into()).await
             }
             KeyCommand::CancelReregister { key } => commands::cancel_reregister(&key.into()).await,
             KeyCommand::RequestReregister {
