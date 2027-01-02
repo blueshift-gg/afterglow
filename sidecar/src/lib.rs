@@ -16,6 +16,7 @@ pub mod check;
 pub mod cli;
 pub mod commands;
 pub mod config;
+pub mod init;
 pub mod keyfile;
 pub mod poster;
 pub mod run;
@@ -23,3 +24,7 @@ pub mod signer;
 pub mod source;
 #[cfg(any(test, feature = "testutil"))]
 pub mod testutil;
+
+/// `<version> (<commit> <date>)`, or `(... , modified)` if it was built from
+/// uncommitted changes (`build.rs`).
+pub const VERSION: &str = env!("AFTERGLOW_VERSION");

@@ -301,7 +301,8 @@ const instructions = [
   ], [falconKeyAcc()], [bytesArg('newFalconPubkey', FALCON_PK_LEN, 'New Falcon Public Key')]),
   ix('setBlsRecovery', 5, 'Set BLS recovery', 'Set BLS recovery to ${data.enabled} for Falcon key account ${accounts.falconKey}', [
     'Enable or disable BLS re-registration. Signed by the current Falcon key over',
-    '"pq-quorum-recovery-v1" || program || vote || enabled || counter. Disabling clears any pending re-registration.',
+    '"pq-quorum-recovery-v1" || program || vote || enabled || counter. Turns BLS recovery off for good and clears any pending re-registration.',
+    'enabled must be 0: nothing turns it back on. Fails with recoveryDisabled if it is already off.',
   ], [falconKeyAcc()], [arg('enabled', booleanTypeNode(u8), 'BLS Recovery Enabled'), proofArg('signature', fixedBytes(FALCON_SIG_LEN))]),
   ix('open', 6, 'Open checkpoint quorum', 'Open checkpoint quorum ${accounts.quorum}, paid by ${accounts.payer}', [
     'Open a quorum for a checkpoint message against the epoch-stakes program\'s current or previous account,',

@@ -6,6 +6,15 @@ members = ["api", "loadgen", "crates/afterglow", "crates/afterglow-client", "cra
 edition = "2021"
 version = "0.1.0"
 license = "MIT OR Apache-2.0"
+repository = "https://github.com/blueshift-gg/afterglow"
 
 [workspace.dependencies]
+# Ours. The version is what the published crates ask crates.io for: keep it the
+# same as the package version above. `afterglow` is taken there, so that one is
+# published as `afterglow-interface`.
+afterglow = { package = "afterglow-interface", path = "crates/afterglow", version = "0.1.0" }
+afterglow-client = { path = "crates/afterglow-client", version = "0.1.0" }
+afterglow-core = { path = "crates/afterglow-core", version = "0.1.0" }
+afterglow-sidecar = { path = "sidecar", version = "0.1.0", default-features = false }
+
 solana-bls = "0.0.0"

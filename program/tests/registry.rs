@@ -102,6 +102,12 @@ impl Env {
         self.fk(|k| k.counter())
     }
 
+    /// Moves to the first slot at which the current key may be rotated.
+    fn cool_down(&mut self) {
+        let slot = self.fk(|k| k.registered_slot()) + afterglow::ROTATE_COOLDOWN;
+        self.m.warp_to_slot(slot);
+    }
+
     fn set_epoch(&mut self, epoch: u64) {
         let slot = self
             .m
@@ -204,6 +210,7 @@ fn rotate_replaces_key_and_bumps_counter() {
     let (pk, sk) = falcon_keypair();
     let (pk2, sk2) = falcon_keypair();
     env.register(&pk);
+    env.cool_down();
     let r = env.run(&env.rotate_ix(&sk, &pk2));
     assert!(r.program_result.is_ok(), "{:?}", r.program_result);
     println!("rotate: {} CU", r.compute_units_consumed);
@@ -214,8 +221,33 @@ fn rotate_replaces_key_and_bumps_counter() {
     });
     // The new key is now the one that authorizes.
     let (pk3, _) = falcon_keypair();
+    env.cool_down();
     assert!(env.run(&env.rotate_ix(&sk2, &pk3)).program_result.is_ok());
     assert_eq!(env.counter(), 3);
+}
+
+#[test]
+fn rotate_waits_for_the_cooldown() {
+    let mut env = Env::new();
+    let (pk, sk) = falcon_keypair();
+    let (pk2, sk2) = falcon_keypair();
+    let (pk3, _) = falcon_keypair();
+    env.m.warp_to_slot(777);
+    env.register(&pk);
+    let cooldown = afterglow::ROTATE_COOLDOWN;
+    // Other actions neither wait nor restart the wait.
+    assert!(env.run(&env.recovery_ix(&sk, false)).program_result.is_ok());
+    // Neither a registered nor a rotated key can be replaced a slot too soon,
+    // and the same signed rotation works once the time has passed.
+    for (at, sk, new) in [(777, &sk, &pk2), (777 + cooldown, &sk2, &pk3)] {
+        let ix = env.rotate_ix(sk, new);
+        env.m.warp_to_slot(at + cooldown - 1);
+        assert_err(&env.run(&ix), Error::TooEarly);
+        env.m.warp_to_slot(at + cooldown);
+        let r = env.run(&ix);
+        assert!(r.program_result.is_ok(), "{:?}", r.program_result);
+        assert_eq!(env.fk(|k| k.registered_slot()), at + cooldown);
+    }
 }
 
 #[test]
@@ -224,8 +256,10 @@ fn rotate_signature_replay_fails() {
     let (pk, sk) = falcon_keypair();
     let (pk2, _) = falcon_keypair();
     env.register(&pk);
+    env.cool_down();
     let ix = env.rotate_ix(&sk, &pk2);
     assert!(env.run(&ix).program_result.is_ok());
+    env.cool_down();
     assert_err(&env.run(&ix), Error::BadFalconSignature);
 }
 
@@ -236,6 +270,7 @@ fn rotate_rejects_bls_only() {
     let (pk2, _) = falcon_keypair();
     let (_, other_sk) = falcon_keypair();
     env.register(&pk);
+    env.cool_down();
     // Signed by a different Falcon key.
     assert_err(
         &env.run(&env.rotate_ix(&other_sk, &pk2)),
@@ -254,6 +289,7 @@ fn rotate_rejects_wrong_counter_and_bad_new_key() {
     let (pk, sk) = falcon_keypair();
     let (pk2, _) = falcon_keypair();
     env.register(&pk);
+    env.cool_down();
     assert_err(
         &env.run(&env.rotate_ix_with(&sk, &pk2, 7)),
         Error::BadFalconSignature,
@@ -268,6 +304,7 @@ fn rejects_foreign_falcon_key_account() {
     let (pk, sk) = falcon_keypair();
     let (pk2, _) = falcon_keypair();
     env.register(&pk);
+    env.cool_down();
     let mut ix = env.rotate_ix(&sk, &pk2);
     // A copy of the account at a non-canonical address.
     let fake = Pubkey::new_unique();
@@ -430,12 +467,18 @@ fn request_rejected_when_recovery_disabled() {
         &env.run(&env.request_ix(&env.bls, &pk2)),
         Error::RecoveryDisabled,
     );
-    // Re-enabling restores it.
-    assert!(env.run(&env.recovery_ix(&sk, true)).program_result.is_ok());
-    assert!(env
-        .run(&env.request_ix(&env.bls, &pk2))
-        .program_result
-        .is_ok());
+    // One way: nothing turns it back on, and a rotated key keeps it off.
+    assert_err(&env.run(&env.recovery_ix(&sk, true)), Error::BadInstruction);
+    assert_err(
+        &env.run(&env.recovery_ix(&sk, false)),
+        Error::RecoveryDisabled,
+    );
+    env.cool_down();
+    assert!(env.run(&env.rotate_ix(&sk, &pk2)).program_result.is_ok());
+    assert_err(
+        &env.run(&env.request_ix(&env.bls, &pk)),
+        Error::RecoveryDisabled,
+    );
 }
 
 #[test]
@@ -517,6 +560,7 @@ fn rotate_clears_pending() {
     let (pk2, _) = falcon_keypair();
     let (pk3, _) = falcon_keypair();
     env.register(&pk);
+    env.cool_down();
     assert!(env
         .run(&env.request_ix(&env.bls, &pk2))
         .program_result

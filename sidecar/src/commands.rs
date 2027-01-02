@@ -22,6 +22,12 @@ use crate::signer::FalconKeypair;
 /// (or none: the current one) gets `<key name>.json`; anything else is the
 /// file's exact path. Never overwrites. Returns the path written.
 pub fn keygen(out: Option<&Path>) -> Result<PathBuf> {
+    let path = new_key(out)?;
+    println!("{}", path.display());
+    Ok(path)
+}
+
+pub(crate) fn new_key(out: Option<&Path>) -> Result<PathBuf> {
     use pqcrypto_traits::sign::SecretKey as _;
     let kp = FalconKeypair::generate();
     let dir = out.unwrap_or(Path::new("."));
@@ -31,7 +37,6 @@ pub fn keygen(out: Option<&Path>) -> Result<PathBuf> {
         dir.to_path_buf()
     };
     crate::keyfile::write_json_secret(&path, kp.secret.as_bytes())?;
-    println!("{}", path.display());
     Ok(path)
 }
 
@@ -100,6 +105,14 @@ pub struct FalconKeyState {
 
 /// Fetch and parse `vote`'s `FalconKey` account.
 pub async fn fetch_falcon_key(rpc: &str, vote: &Pubkey) -> Result<FalconKeyState> {
+    find_falcon_key(rpc, vote).await?.with_context(|| {
+        let addr = afterglow_client::ix::falcon_key_address(vote);
+        format!("no FalconKey account {addr} for vote {vote}: register first")
+    })
+}
+
+/// [`fetch_falcon_key`], with `None` if `vote` has none.
+pub(crate) async fn find_falcon_key(rpc: &str, vote: &Pubkey) -> Result<Option<FalconKeyState>> {
     let addr = afterglow_client::ix::falcon_key_address(vote);
     let v = rpc_call(
         rpc,
@@ -109,7 +122,7 @@ pub async fn fetch_falcon_key(rpc: &str, vote: &Pubkey) -> Result<FalconKeyState
     .await?;
     let acct = &v["value"];
     if acct.is_null() {
-        bail!("no FalconKey account {addr} for vote {vote}: register first");
+        return Ok(None);
     }
     let owner = parse_hash(acct["owner"].as_str().context("account owner")?)?;
     let data = B64
@@ -120,14 +133,14 @@ pub async fn fetch_falcon_key(rpc: &str, vote: &Pubkey) -> Result<FalconKeyState
     if fk.vote() != &vote.to_bytes() {
         bail!("{addr} belongs to a different vote account");
     }
-    Ok(FalconKeyState {
+    Ok(Some(FalconKeyState {
         counter: fk.counter(),
         prepared_key: *fk.prepared_key(),
         bls_recovery: fk.bls_recovery(),
         pending_key_hash: fk.pending_key_hash().copied(),
         pending_epoch: fk.pending_epoch(),
         registered_slot: fk.registered_slot(),
-    })
+    }))
 }
 
 /// `status --config <path>`: the vote's onchain Falcon key state, against
@@ -283,19 +296,17 @@ fn switch_hint(new_falcon: &Path, new_public: &[u8]) -> String {
     }
 }
 
-/// `enable-bls-recovery` / `disable-bls-recovery`.
-pub async fn set_bls_recovery(a: &KeyArgs, enabled: bool) -> Result<()> {
+/// `disable-bls-recovery`, for good: nothing turns it back on.
+pub async fn disable_bls_recovery(a: &KeyArgs) -> Result<()> {
     let falcon = FalconKeypair::load(&a.falcon)?;
     let st = current_key(&a.rpc, &a.vote, &falcon).await?;
-    if st.bls_recovery == enabled {
-        println!(
-            "BLS recovery is already {}; submitting anyway",
-            if enabled { "enabled" } else { "disabled" }
-        );
+    if !st.bls_recovery {
+        println!("BLS recovery is already disabled");
+        return Ok(());
     }
-    let sig = sign_recovery(&falcon.secret, &a.vote, enabled, st.counter);
+    let sig = sign_recovery(&falcon.secret, &a.vote, false, st.counter);
     let action = KeyAction::SetBlsRecovery {
-        enabled,
+        enabled: false,
         signature: hex::encode(sig),
     };
     submit_key_action(&a.coordinator, &a.vote, action).await?;
@@ -423,7 +434,11 @@ fn http(secs: u64) -> reqwest::Client {
 }
 
 /// POST `body` as JSON to `<coordinator><path>`; the response body on 2xx.
-async fn post_json(coordinator: &str, path: &str, body: &impl serde::Serialize) -> Result<String> {
+pub(crate) async fn post_json(
+    coordinator: &str,
+    path: &str,
+    body: &impl serde::Serialize,
+) -> Result<String> {
     let url = format!("{}{path}", coordinator.trim_end_matches('/'));
     // The coordinator answers once the transaction is confirmed or given up on.
     let r = http(90)
@@ -632,7 +647,7 @@ mod tests {
             rpc,
         };
 
-        set_bls_recovery(&args, false).await.unwrap();
+        disable_bls_recovery(&args).await.unwrap();
         rotate(&args, &new).await.unwrap();
 
         let posts = posts.lock().unwrap().clone();
@@ -666,7 +681,7 @@ mod tests {
             falcon: new.clone(),
             ..args
         };
-        let e = set_bls_recovery(&wrong, true).await.unwrap_err();
+        let e = disable_bls_recovery(&wrong).await.unwrap_err();
         assert!(e.to_string().contains("not the key registered"), "{e}");
     }
 
@@ -1126,7 +1141,7 @@ mod tests {
             coordinator,
             rpc,
         };
-        let e = set_bls_recovery(&args, false).await.unwrap_err();
+        let e = disable_bls_recovery(&args).await.unwrap_err();
         assert!(e.to_string().contains("register first"), "{e}");
     }
 }

@@ -148,6 +148,9 @@ pub const FALCON_SIG_LEN: usize = 666;
 pub const BLS_SIG_LEN: usize = 96;
 pub const HINTS_LEN: usize = 576;
 pub const MAX_VERIFY: usize = 5;
+/// Slots after a key was installed before `rotate` may replace it, about an
+/// hour: bounds how many keys per validator an indexer has to keep.
+pub const ROTATE_COOLDOWN: u64 = 10_000;
 pub const THRESHOLD_BPS: u64 = 6000;
 /// Full epochs between a re-registration request and the earliest finish:
 /// a request in epoch `E` can finish from epoch `E + 3`.

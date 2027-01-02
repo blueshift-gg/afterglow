@@ -109,11 +109,11 @@ that locks it ([lock prompt](#lock-prompt)).
 | Instruction | Authorized by | Effect |
 |---|---|---|
 | `register` | BLS key of the vote account | First registration; `bls_recovery = 1` |
-| `rotate` | Falcon signature, current key | Replace the key now; clears any pending re-registration |
+| `rotate` | Falcon signature, current key | Replace the key now, at most once per 10,000 slots (counted from when the current key was installed, registration included); clears any pending re-registration |
 | `request_reregister` | BLS key of the vote account | Start a delayed replacement (fails if `bls_recovery = 0`) |
 | `cancel_reregister` | Falcon signature, current key | Clear the pending request |
 | `finish_reregister` | anyone, from `pending_epoch + 3` | Install the key matching the pending hash; `counter` increases |
-| `set_bls_recovery` | Falcon signature, current key | Turn BLS recovery off or on; off also clears any pending request |
+| `set_bls_recovery` | Falcon signature, current key | Turn BLS recovery off, for good; clears any pending request |
 
 Every signed message is `"pq-quorum-<action>-v1" ‖ program ‖ vote ‖ … ‖ counter`
 and the per-key `counter` increases on each signed action, so a signature
@@ -138,8 +138,9 @@ request.
 **Turning recovery off.** Registration can be submitted by anyone, so recovery
 starts enabled. Once a validator has seen its Falcon key work (for example, by
 signing some quorums), it can call `set_bls_recovery(false)`, signed by its
-Falcon key. From then on only `rotate` changes the key; a lost Falcon key is
-unrecoverable. BLS can never set this flag.
+Falcon key. This is one way: nothing turns recovery back on, not even the Falcon
+key, so a thief of it cannot reopen the BLS route. From then on only `rotate`
+changes the key; a lost Falcon key is unrecoverable.
 
 Measured: `register` about 275k-302k CU (1,852 B transaction; live, see
 [Live runs](#live-runs)), `rotate` about 231k CU (Mollusk).
@@ -192,7 +193,10 @@ point sidecars at it; the program does not care.
    cranks do not fail. Verifying after finalization is allowed and adds
    signers. The batch that reaches 60% advances `Latest` if the slot is newer.
 4. `close`: once `Latest` has a newer slot, anyone can close a quorum; rent
-   returns to its opener. Registry accounts and `Latest` are never closed.
+   returns to its opener. It can never be opened again: `open`
+   refuses a slot at or below `Latest`'s. Until something newer is final, an
+   unfinished quorum stays open and can still finalize: `open` already checked
+   its bank hash. Registry accounts and `Latest` are never closed.
 
 Several quorums can exist for one slot (different messages). With a 60%
 threshold two can both finalize only if more than 20% of stake equivocated.
@@ -295,6 +299,55 @@ edits included; delete the unit first to get the packaged one. The units
 every key explained are in `packaging/config/`. The Firedancer unit has
 `ProtectHome=read-only`, not `yes`, because Firedancer keeps its ledger, with
 the `genesis.bin` the tap reads, under `/home` by default.
+
+**In one directory, without systemd or root** (Agave; to try it out, or to run
+it under your own supervisor). Run it as the user that will run the sidecar:
+
+```sh
+mkdir afterglow && cd afterglow
+afterglow-agave init      # asks for your node's RPC URL, vote account and voter keypair
+afterglow-agave check
+afterglow-agave run
+```
+
+`init` asks your node which network it is on, makes the Falcon key, writes
+`agave.toml` and, given the voter keypair, registers the key. It checks
+everything first and never overwrites a config or key. For scripts, every
+question is a flag, and `--json` prints one JSON object (`config`, `falcon_key`,
+`key_name`, `network`, `coordinator`, `vote`, `registered`,
+`registration_error`) and asks nothing:
+
+```sh
+afterglow-agave init --dir /srv/afterglow --rpc http://127.0.0.1:8899 --vote <VOTE> --voter <authorized-voter.json> --json
+```
+
+It exits non-zero if anything fails, including a registration that was asked
+for. Without `--config`, the commands use the `agave.toml` in the current
+directory if it belongs to you, or else `/etc/afterglow/agave.toml`.
+
+**With cargo only.** The binary alone, without a clone, from crates.io or from
+GitHub (the same code; `version` prints the commit either way). Pick a GitHub
+release from the `sidecar-v*` tags:
+
+```sh
+cargo install --locked afterglow-agave
+# or
+cargo install --locked --git https://github.com/blueshift-gg/afterglow --tag <sidecar-vX.Y.Z> afterglow-agave
+```
+
+Then set it up with `init` (above), or use it to upgrade an installed service:
+
+```sh
+~/.cargo/bin/afterglow-agave version
+# To upgrade the service: it runs a root-owned copy, not the one in your home.
+sudo install -o root -g root -m 0755 ~/.cargo/bin/afterglow-agave /usr/local/bin/afterglow-agave
+sudo systemctl restart afterglow-agave
+```
+
+`afterglow-firedancer` installs the same way, but still needs the tap, which
+`install.sh --fd-src` builds. A first install is better done with `install.sh`
+from the same tag: cargo does not create the service user, the locked-down key
+directory, the config or the sandboxed unit.
 
 **`check`** verifies everything `run` needs and signs nothing: the config
 parses, the key files are a matching Falcon-512 pair, the key's directory
@@ -466,6 +519,12 @@ unit), e.g. `sudo -u afterglow ...`. A JSON key holds its public key inside the 
 these commands read the secret file; there is no separate public file to read
 as another user. A raw key with its `.pub` behaves as before.
 
+**Reporting a problem?** Include the output of `afterglow-agave version` (or
+`afterglow-firedancer version`), such as `afterglow-agave 0.1.0 (ce34794464
+2027-01-02)`: the version, commit and its date, with `modified` if it was built
+from uncommitted changes. `run` logs the same line first. A build without a git
+checkout says `unknown commit` unless `AFTERGLOW_COMMIT` was set for it.
+
 Both binaries have the same key commands; `afterglow-agave` is shown below,
 and `afterglow-firedancer` takes the same arguments. By hand, without
 `install.sh`:
@@ -493,11 +552,11 @@ afterglow-agave run --config /etc/afterglow/agave.toml
 The coordinator only registers votes in the current epoch's stake set (404
 `NotStaked` otherwise). Per vote per epoch it submits at most one
 BLS-authorized transaction (`register`, `request_reregister`, and the
-`finish_reregister` that completes one) and one Falcon-signed key action
-(429 `EpochLimit`), so registering and then disabling BLS recovery in the
-same epoch works, and nothing the BLS key signs can use up the Falcon key's
-allowance. A transaction the program rejects uses the allowance up (the
-payer paid for it); one that was never confirmed does not.
+`finish_reregister` that completes one; 429 `EpochLimit`). Falcon-signed
+actions have only the program's limits, such as one `rotate` per 10,000 slots
+(422 `TooEarly`), and nothing the BLS key signs can use them up. Each transaction is simulated first, so one the program would reject
+costs nothing. A BLS-authorized one that still fails onchain uses the allowance
+up (the payer paid for it); one that was never confirmed does not.
 
 Key commands, all signed by the current Falcon key and submitted through the
 coordinator (they read the `FalconKey` counter over `--rpc` and refuse to sign if
@@ -506,7 +565,6 @@ coordinator (they read the `FalconKey` counter over `--rpc` and refuse to sign i
 ```sh
 afterglow-agave rotate --falcon <name>.json --new-falcon new.json --vote <VOTE> --coordinator <URL> --rpc <RPC>
 afterglow-agave disable-bls-recovery --falcon <name>.json --vote <VOTE> --coordinator <URL> --rpc <RPC>
-afterglow-agave enable-bls-recovery  --falcon <name>.json --vote <VOTE> --coordinator <URL> --rpc <RPC>
 afterglow-agave cancel-reregister    --falcon <name>.json --vote <VOTE> --coordinator <URL> --rpc <RPC>
 ```
 
@@ -930,6 +988,19 @@ pinned Firedancer commit (no link), shellcheck on the scripts, both
 
 ## Deploying the services
 
+The sidecar is released to crates.io and as a GitHub tag, from the same commit.
+Set the new version in the root `Cargo.toml` (the package version and the four
+`afterglow*` dependencies), commit, tag it `sidecar-vX.Y.Z`, and from a clean
+checkout of the tag publish the six crates together (cargo orders them):
+
+```sh
+cargo publish --locked -p afterglow-interface -p afterglow-client -p afterglow-core \
+  -p afterglow-sidecar -p afterglow-agave -p afterglow-firedancer
+```
+
+A published version cannot be replaced, only yanked. `afterglow` is someone
+else's crate, so `crates/afterglow` is published as `afterglow-interface`.
+
 The coordinator and the API are released and deployed separately, per network:
 see [`k8s/README.md`](k8s/README.md).
 
@@ -1330,3 +1401,7 @@ vote account is created with `InitializeAccount` + `Authorize(VoterWithBLS)`
 Loaded-accounts-data limit: the program's ProgramData (195 KB then, 292 KB
 now) counts against it, so `tx::DEFAULT_LOADED_DATA_LIMIT` is 512 KiB; 128 KiB
 failed live with `MaxLoadedAccountsDataSizeExceeded`.
+
+## License
+
+[MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.

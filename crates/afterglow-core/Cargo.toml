@@ -4,15 +4,15 @@ description = "Afterglow shared types: attestation message, checkpoint rule, HTT
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-publish = false
+repository.workspace = true
 
 [features]
 # Derives `utoipa::ToSchema` on the wire types, for the coordinator's OpenAPI document.
 openapi = ["dep:utoipa", "dep:serde_json", "afterglow-client/openapi"]
 
 [dependencies]
-afterglow = { path = "../afterglow" }
-afterglow-client = { path = "../afterglow-client" }
+afterglow.workspace = true
+afterglow-client.workspace = true
 serde = { version = "1", features = ["derive"] }
 utoipa = { version = "6", optional = true }
 serde_json = { version = "1", optional = true }

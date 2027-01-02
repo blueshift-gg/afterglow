@@ -2,12 +2,13 @@
 //! validators' behalf.
 //!
 //! Paid submissions are only for votes in the current stake set, at most one
-//! BLS-authorized and one Falcon-signed per vote per epoch (one that fails or
-//! is not confirmed gives the allowance back), within a per-IP and a global
-//! rate. Everything the program checks is checked here
+//! BLS-authorized per vote per epoch (one that is refused or not confirmed
+//! gives the allowance back), within a per-IP and a global rate. Falcon-signed
+//! actions are as frequent as the program allows, no less: anyone can send one
+//! without us. Everything the program checks is checked here
 //! first (BLS and Falcon signatures, BLS hints, key state, re-registration
-//! delay), so a request the program would reject costs no fee and cannot
-//! use up the vote's allowance. The global token is taken last, right
+//! delay), and the transaction is then simulated, so a request the program
+//! would reject costs no fee and cannot use up the vote's allowance. The global token is taken last, right
 //! before sending, so refused requests don't spend it.
 
 use std::str::FromStr;
@@ -25,9 +26,9 @@ use solana_instruction::Instruction;
 use solana_pubkey::Pubkey;
 use solana_signature::Signature;
 
-use crate::chain::{Chain, FalconKeyInfo};
+use crate::chain::{Chain, FalconKeyInfo, TxStatus};
 use crate::state::{Auth, Inner, State};
-use crate::tx::{send, Payer, Sent};
+use crate::tx::{send, simulate, Payer, Sent};
 use crate::verify::{bls_valid, falcon_valid, prepare_falcon};
 
 /// Why a paid submission was refused. `code()` is the wire code.
@@ -47,15 +48,18 @@ pub enum PaidReject {
     BadFalconKey,
     /// The vote account has no BLS key (not a V4 vote account).
     NoBlsKey,
-    /// `request_reregister` while BLS recovery is disabled.
+    /// `request_reregister`, or disabling BLS recovery, while it is disabled.
     RecoveryDisabled,
+    /// Enabling BLS recovery: once off, it stays off.
+    OneWay,
     /// `cancel_reregister` / `finish_reregister` with nothing pending.
     NoPending,
     /// `finish_reregister` with a key other than the pending one.
     PendingMismatch,
-    /// `finish_reregister` before the re-registration delay has passed.
+    /// `finish_reregister` before the re-registration delay has passed, or
+    /// `rotate` too soon after the last key change.
     TooEarly,
-    /// The program rejected the transaction.
+    /// The program rejected the transaction, simulated or sent.
     TransactionFailed,
     RateLimited,
     /// This vote already had a submission with this authorization this epoch.
@@ -79,6 +83,7 @@ impl PaidReject {
             PaidReject::BadFalconKey => "BadFalconKey",
             PaidReject::NoBlsKey => "NoBlsKey",
             PaidReject::RecoveryDisabled => "RecoveryDisabled",
+            PaidReject::OneWay => "OneWay",
             PaidReject::NoPending => "NoPending",
             PaidReject::PendingMismatch => "PendingMismatch",
             PaidReject::TooEarly => "TooEarly",
@@ -177,16 +182,24 @@ async fn check_bls(
 /// the RPC reads and signature checks too, so a refused vote costs nothing.
 fn allowance_left(g: &Inner, who: (Pubkey, Auth), epoch: u64) -> Result<(), PaidReject> {
     if g.paid.get(&who) == Some(&epoch) {
-        return Err(PaidReject::EpochLimit);
+        return Err(match who.1 {
+            // Another action of this key is being submitted.
+            Auth::Falcon => PaidReject::RateLimited,
+            Auth::Bls => PaidReject::EpochLimit,
+        });
     }
     Ok(())
 }
 
-/// Sends `ixs`, using up the `(vote, authorization)` allowance `who` for
+/// The program's `TooEarly`.
+const TOO_EARLY: u32 = 12;
+
+/// Simulates `ixs`, then sends them, using up the `(vote, authorization)` allowance `who` for
 /// `epoch` unless the transaction is not confirmed or cannot be sent. One
 /// that fails onchain cost the payer its fee, so it uses the allowance up:
 /// otherwise a vote could race its own action onchain and make the payer
-/// pay for a failing copy every second.
+/// pay for a failing copy every second. A Falcon-signed action only holds its
+/// allowance until it has ended: the next one is the program's to refuse.
 async fn submit(
     state: &State,
     chain: &impl Chain,
@@ -208,11 +221,29 @@ async fn submit(
             g.paid.remove(&who);
         }
     };
+    match simulate(state, chain, payer, ixs, cu_limit).await {
+        Ok(TxStatus::Failed(code)) => {
+            release();
+            return Err(match code {
+                Some(TOO_EARLY) => PaidReject::TooEarly,
+                _ => PaidReject::TransactionFailed,
+            });
+        }
+        Ok(_) => {}
+        Err(e) => {
+            release();
+            return Err(unavailable(e));
+        }
+    }
     if !state.paid_limiter.try_take(&(), Instant::now()) {
         release();
         return Err(PaidReject::RateLimited);
     }
-    match send(state, chain, payer, ixs, cu_limit).await {
+    let sent = send(state, chain, payer, ixs, cu_limit).await;
+    if who.1 == Auth::Falcon {
+        release();
+    }
+    match sent {
         Ok(Sent::Ok(signature)) => Ok(Submitted {
             signature,
             confirmed: true,
@@ -263,7 +294,7 @@ pub async fn register(
 /// A parsed key action.
 enum Action {
     Rotate(Vec<u8>, [u8; FALCON_SIG_LEN]),
-    SetBlsRecovery(bool, [u8; FALCON_SIG_LEN]),
+    DisableBlsRecovery([u8; FALCON_SIG_LEN]),
     CancelReregister([u8; FALCON_SIG_LEN]),
     FinishReregister(Vec<u8>),
     RequestReregister(Box<SignedRegistration>),
@@ -273,7 +304,7 @@ impl Action {
     /// Whose allowance the action uses.
     fn auth(&self) -> Auth {
         match self {
-            Action::Rotate(..) | Action::SetBlsRecovery(..) | Action::CancelReregister(..) => {
+            Action::Rotate(..) | Action::DisableBlsRecovery(..) | Action::CancelReregister(..) => {
                 Auth::Falcon
             }
             Action::FinishReregister(..) | Action::RequestReregister(..) => Auth::Bls,
@@ -288,7 +319,10 @@ fn parse_action(vote: &Pubkey, a: KeyAction) -> Result<Action, PaidReject> {
             signature,
         } => Action::Rotate(falcon_pk(&new_falcon_pubkey)?, hex_array(&signature)?),
         KeyAction::SetBlsRecovery { enabled, signature } => {
-            Action::SetBlsRecovery(enabled, hex_array(&signature)?)
+            if enabled {
+                return Err(PaidReject::OneWay);
+            }
+            Action::DisableBlsRecovery(hex_array(&signature)?)
         }
         KeyAction::CancelReregister { signature } => {
             Action::CancelReregister(hex_array(&signature)?)
@@ -329,9 +363,12 @@ async fn check_action(
             falcon(&rotate_message(&ID, &v, &sha256(&pk), key.counter), &sig)?;
             (ix::rotate(vote, &pk, &sig), ROTATE_CU)
         }
-        Action::SetBlsRecovery(enabled, sig) => {
-            falcon(&recovery_message(&ID, &v, enabled, key.counter), &sig)?;
-            (ix::set_bls_recovery(vote, enabled, &sig), LIGHT_CU)
+        Action::DisableBlsRecovery(sig) => {
+            if !key.bls_recovery {
+                return Err(PaidReject::RecoveryDisabled);
+            }
+            falcon(&recovery_message(&ID, &v, false, key.counter), &sig)?;
+            (ix::set_bls_recovery(vote, false, &sig), LIGHT_CU)
         }
         Action::CancelReregister(sig) => {
             let (hash, _) = pending?;
@@ -402,6 +439,7 @@ mod tests {
             BadFalconKey,
             NoBlsKey,
             RecoveryDisabled,
+            OneWay,
             NoPending,
             PendingMismatch,
             TooEarly,

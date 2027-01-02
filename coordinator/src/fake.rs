@@ -124,7 +124,7 @@ pub struct FakeState {
     /// Program-owned accounts (quorums).
     pub accounts: HashMap<Pubkey, Vec<u8>>,
     pub statuses: HashMap<Signature, TxStatus>,
-    /// Instructions with these tags fail.
+    /// Instructions with these tags fail once sent (not when simulated).
     pub fail_tags: HashSet<u8>,
     /// Slots whose SlotHashes entry is missing (or holds another bank
     /// hash): `open` fails `UnknownSlotHash`. Slots 512 or more behind
@@ -342,6 +342,16 @@ impl FakeState {
             .ok_or("NotRegistered")
     }
 
+    /// A copy of what transactions change.
+    fn world(&self) -> World {
+        World {
+            accounts: self.accounts.clone(),
+            latest: self.latest,
+            falcon_keys: self.falcon_keys.clone(),
+            key_meta: self.key_meta.clone(),
+        }
+    }
+
     /// Runs one instruction against `w`.
     fn exec(&self, ix: &FakeIx, w: &mut World) -> Result<(), &'static str> {
         if ix.program.to_bytes() != ID {
@@ -521,6 +531,9 @@ impl FakeState {
                 let (new_key, new_meta) = match tag {
                     ROTATE => {
                         let pk = d.get(..FALCON_PK_LEN).ok_or("BadInstruction")?;
+                        if self.slot < meta.registered_slot + afterglow::ROTATE_COOLDOWN {
+                            return Err("TooEarly");
+                        }
                         let new = prepare_falcon(pk).ok_or("BadFalconKey")?;
                         let msg = rotate_message(&ID, &v, &sha256(pk), counter);
                         if !falcon_valid(&prepared, &msg, &sig_at(d, FALCON_PK_LEN)?) {
@@ -550,17 +563,21 @@ impl FakeState {
                         )
                     }
                     SET_BLS_RECOVERY => {
-                        let enabled = *d.first().ok_or("BadInstruction")? == 1;
-                        let msg = recovery_message(&ID, &v, enabled, counter);
+                        if d.first() != Some(&0) {
+                            return Err("BadInstruction");
+                        }
+                        let msg = recovery_message(&ID, &v, false, counter);
                         if !falcon_valid(&prepared, &msg, &sig_at(d, 1)?) {
                             return Err("BadFalconSignature");
                         }
-                        let pending = if enabled { meta.pending } else { None };
+                        if !meta.bls_recovery {
+                            return Err("RecoveryDisabled");
+                        }
                         (
                             prepared,
                             KeyMeta {
-                                pending,
-                                bls_recovery: enabled,
+                                pending: None,
+                                bls_recovery: false,
                                 ..meta
                             },
                         )
@@ -705,12 +722,7 @@ impl Chain for FakeChain {
             if s.statuses.contains_key(&sig) {
                 return; // already processed
             }
-            let mut w = World {
-                accounts: s.accounts.clone(),
-                latest: s.latest,
-                falcon_keys: s.falcon_keys.clone(),
-                key_meta: s.key_meta.clone(),
-            };
+            let mut w = s.world();
             let r = sent.ixs.iter().try_for_each(|ix| s.exec(ix, &mut w));
             sent.ok = r.is_ok();
             sent.error = r.err();
@@ -731,6 +743,21 @@ impl Chain for FakeChain {
             s.sent.push(sent);
         });
         Ok(sig)
+    }
+
+    async fn simulate_v1(&self, tx: Vec<u8>) -> Result<TxStatus> {
+        let (tx, _) = decode(&tx);
+        Ok(self.with(|s| {
+            // Injected failures only happen once sent.
+            let fail_tags = std::mem::take(&mut s.fail_tags);
+            let mut w = s.world();
+            let r = tx.ixs.iter().try_for_each(|ix| s.exec(ix, &mut w));
+            s.fail_tags = fail_tags;
+            match r {
+                Ok(()) => TxStatus::Ok,
+                Err(e) => TxStatus::Failed(program_error_code(e)),
+            }
+        }))
     }
 
     async fn confirm(&self, sigs: &[Signature]) -> Result<Vec<TxStatus>> {
