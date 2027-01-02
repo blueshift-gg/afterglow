@@ -1141,11 +1141,14 @@ mod tests {
         ]);
         let rpc = node.serve().await;
         r.drive(&rpc, async {
-            wait_until("rooted checks", || async { node.calls("getBlocks") >= 3 }).await;
+            // Not the node's own count: that rises before the answer is handled.
+            wait_until("rooted checks", || async {
+                m.rooted_check_waits.load(Relaxed) >= 3
+            })
+            .await;
         })
         .await;
         assert_eq!(r.signed(), 0);
-        assert!(m.rooted_check_waits.load(Relaxed) >= 3);
         assert_ne!(m.rooted_waiting_since_ms.load(Relaxed), 0);
         assert_eq!(m.last_root_slot.load(Relaxed), 417);
         // After a restart the node still answers with the newer read: the
